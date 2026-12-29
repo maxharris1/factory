@@ -32,6 +32,7 @@ from pathlib import Path
 
 from lib import cloud_telemetry_collector, telemetry
 from lib.artifact_store import AppBootDecision, AppBootInput, decide_app_boot
+from lib.brief.crm_evidence import isolated_evidence
 from lib.factory_md import FactoryConfig, QaConfig, QaLane
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import parse_gate_lines
@@ -590,6 +591,7 @@ def _render_cloud_code_brief(
             "",
             f"- Action: `{action}`",
             f"- Base branch: `{factory.base_branch}` (starting ref: `{base_ref}`)",
+            *isolated_evidence(job.request.repo, pr_num, "builder"),
             pr_line,
             f"- Bot identity: `{bot_name}`",
             f"- App boot decision: `{boot_decision.requirement}` (`{boot_decision.reason}`, degrade: `{boot_decision.degrade_contract}`)",

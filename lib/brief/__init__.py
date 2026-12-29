@@ -52,6 +52,7 @@ from pathlib import Path
 
 from lib.brief import build, fix, merge_only, plan, rebase, review, skills
 from lib.brief.qa import render_qa_brief
+from lib.brief.crm_evidence import isolated_evidence
 from lib.brief.common import (
     BOTS,
     TEXT_LIMIT,
@@ -173,6 +174,7 @@ def render_brief(
             *([skills.section(router)] if router is not None else []),
             *(review.evidence_sections(detail, facts) if kind == "review" else []),
             *([ticket] if ticket is not None else []),
+            *(isolated_evidence(facts["repo"], facts["pr"], role) if not _is_plan(job, kind) else []),
             *_knowledge_sections(detail),
             *_quoted_sections(facts),
             *([decided] if decided is not None else []),

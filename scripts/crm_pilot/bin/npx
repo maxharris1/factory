@@ -6,9 +6,14 @@ if [[ $# != 5 || $1 != --no-install || $2 != supabase || $3 != start ||
       $4 != --workdir || $5 != .supabase-e2e ]]; then
   exec "${PILOT_NPX:?}" "$@"
 fi
-[[ $PWD == "$CRM_PILOT_ROOT" && $FACTORY_LANE_SLOT == 4 ]]
+[[ $PWD == "$CRM_PILOT_ROOT" ]]
+case "$FACTORY_LANE_SLOT" in
+  4) project=atomic-crm-e2e-lane-4 ;;
+  0) [[ ${CRM_PR_HEAD:-} =~ ^[0-9a-f]{40}$ ]]; project=atomic-crm-e2e ;;
+  *) exit 2 ;;
+esac
 [[ -S ${DOCKER_HOST#unix://} && -O ${DOCKER_HOST#unix://} ]]
-grep -qx 'project_id = "atomic-crm-e2e-lane-4"' .supabase-e2e/supabase/config.toml
+grep -Fxq "project_id = \"$project\"" .supabase-e2e/supabase/config.toml
 # Keep database, auth, API gateway, REST, realtime, storage, local mail and Edge.
 # Never pass --ignore-health-check. Only the diagnostic category leaves this VM.
 rc=0

@@ -1,7 +1,9 @@
 // Local unauthenticated requests. Never follow a redirect or emit response bodies.
 import { request } from "node:http";
-const target="http://127.0.0.1:54421";
-if(process.env.VITE_SUPABASE_URL!==target || process.env.FACTORY_LANE_SLOT!=="4"){
+const slot = process.env.FACTORY_LANE_SLOT;
+const port = slot === "0" ? 54341 : 54421;
+const target = `http://127.0.0.1:${port}`;
+if(process.env.VITE_SUPABASE_URL!==target || !["0","4"].includes(slot)){
   console.error("edge_target=refused");
   process.exit(2);
 }
@@ -10,7 +12,7 @@ async function probe(name) {
   const timer=setTimeout(()=>controller.abort(),60000);
   try {
     return await new Promise(resolve=>{
-      const r=request({hostname:"127.0.0.1",port:54421,path:"/functions/v1/"+name,
+      const r=request({hostname:"127.0.0.1",port,path:"/functions/v1/"+name,
         method:"GET",signal:controller.signal,agent:false},res=>{
           const status=res.statusCode;
           let body="";

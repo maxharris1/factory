@@ -7,6 +7,12 @@ umask 077
 exec 2>/dev/null
 root=$(cd "$(dirname "$0")" && pwd -P)
 revision=1f8d1123b274f7308ea60a976a5cf40dffcbbb58
+slot=4
+if [[ -v CRM_PR_HEAD ]]; then
+  [[ $CRM_PR_HEAD =~ ^[0-9a-f]{40}$ ]]
+  revision=$CRM_PR_HEAD
+  slot=0
+fi
 [[ $(id -un) == crmproof && $HOME == /home/crmproof && $PWD == "$HOME" ]]
 [[ ! -r /var/run/docker.sock && ! -w /var/run/docker.sock ]]
 [[ $XDG_RUNTIME_DIR == "$HOME/runtime" && -O $XDG_RUNTIME_DIR && -d $XDG_RUNTIME_DIR && ! -L $XDG_RUNTIME_DIR ]]
@@ -87,7 +93,8 @@ done
 docker info --format '{{json .SecurityOptions}}' | grep -q rootless
 [[ $(docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}') == 'systemd 2' ]]
 echo cgroup_driver=systemd-v2
-[[ $(docker info --format '{{.DockerRootDir}}') == "$data_root" ]]
+reported_root=$(docker info --format '{{.DockerRootDir}}')
+[[ $reported_root == "$data_root" ]]
 if ! driver=$(docker info --format '{{.Driver}}'); then
   echo storage_driver=failed
   exit 1
@@ -118,11 +125,16 @@ echo 'stage=pinned-source'
 umask 022
 git init -q crm
 cd crm
-git fetch -q --depth=1 https://github.com/aut0-code/aut0-crm.git "$revision"
+if [[ $slot == 0 ]]; then
+  git fetch -q --no-tags --depth=1 https://github.com/aut0-code/aut0-crm.git refs/pull/414/head
+  bash "$root/check-source.sh" "$revision" || { echo source=refused; exit 1; }
+else
+  git fetch -q --depth=1 https://github.com/aut0-code/aut0-crm.git "$revision"
+fi
 git checkout -q --detach FETCH_HEAD
 [[ $(git rev-parse HEAD) == "$revision" ]]
 echo "revision=$revision"
-export CRM_PILOT_ROOT="$PWD" FACTORY_LANE_SLOT=4 CHECK_LOCAL_CRM_TIMEOUT=1500 CI=true HUSKY=0 NO_COLOR=1
+export CRM_PILOT_ROOT="$PWD" FACTORY_LANE_SLOT="$slot" CHECK_LOCAL_CRM_TIMEOUT=1500 CI=true HUSKY=0 NO_COLOR=1
 # Keep the tracked checkout intact. Bind the narrow launcher to this process only.
 export PILOT_NPX
 PILOT_NPX=$(command -v npx)
@@ -132,7 +144,7 @@ echo 'stage=isolated-browser'
 result=0
 sh scripts/check-local-crm.sh bash "$root/exercise.sh" >../proof.txt 2>../private.log || result=$?
 # Keep raw service, test and environment output off the public Actions log.
-grep -Ex '(edge_(users|google_connect)=(ready|boot-error|connection-error|response-error|timeout|oversize|unexpected-http-[0-9]{3})|browser_cases=16|synthetic_rows=24|reset_readback=ok|reseed_cases=2|reseed_rows=6|teardown=(failed|stopped|not-started))' ../proof.txt || true
+grep -Ex '(edge_(users|google_connect)=(ready|boot-error|connection-error|response-error|timeout|oversize|unexpected-http-[0-9]{3})|google_(1280|390)=(passed|failed|blocked)|browser_cases=16|synthetic_rows=24|reset_readback=ok|reseed_cases=2|reseed_rows=6|teardown=(failed|stopped|not-started))' ../proof.txt || true
 bash "$root/diagnose.sh" ../proof.txt "$HOME/stack.log"
 if [[ $result == 4 ]]; then
   bash "$root/boot-status.sh" "$HOME/stack.log" || echo service_events=unavailable
@@ -141,8 +153,14 @@ echo "supervisor_exit=$result"
 empty_daemon
 echo daemon_empty=yes
 [[ $result == 0 ]]
-for line in result=PASS "revision=$revision" lane_slot=4 edge_users=ready edge_google_connect=ready \
+for line in result=PASS "revision=$revision" "lane_slot=$slot" edge_users=ready edge_google_connect=ready \
   browser_cases=16 synthetic_rows=24 reset_readback=ok reseed_cases=2 reseed_rows=6 teardown=stopped; do
   grep -Fxq "$line" ../proof.txt
 done
 [[ -f "$HOME/stack.log" ]]
+if [[ $slot == 0 ]]; then
+  for width in 1280 390; do
+    grep -Fxq "google_${width}=passed" ../proof.txt
+  done
+  [[ $(git ls-remote --exit-code https://github.com/aut0-code/aut0-crm.git refs/pull/414/head | cut -f1) == "$revision" ]]
+fi
