@@ -8,6 +8,7 @@ drawing the same.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import re
@@ -17,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import dashboard_telemetry, telemetry
+from lib import cloud_dev, cloud_telemetry, dashboard_telemetry, telemetry
 from lib.dashboard import NO_SPEND, collect_snapshot, redact, render_pages, write_snapshot_pages
 from lib.dashboard_pages import report
 from tests.test_dashboard import GH_CLASSIC, NOW, add_job, add_ticket, make_db, seeded
@@ -32,6 +33,10 @@ from tests.dashboard_test_support import (
     _strict,
     add_telemetry,
     needs_node,
+)
+from tests.test_cloud_telemetry import (  # noqa: F401
+    CursorHook, CursorSandbox, PostedStorage, Sandbox, _claude_strict_parity_fixtures, _cursor_strict_parity_fixtures,
+    _install_session_clock, _new_host, s3,
 )
 from tests.test_dashboard_report import IDS as REPORT_IDS
 from tests.test_telemetry import _todos, _use, readable
@@ -960,3 +965,143 @@ def test_a_local_docker_lane_full_row_publishes_a_scrubbed_summary(tmp_path: Pat
     assert live["attention"]["stuck"] is False
     for fragment in ("LANE_SENTINEL", "ghp_A1", str(tmp_path / "state")):
         assert fragment not in status
+
+
+PARITY_CUTS = {"claude": '"tool_use_id": "toolu_05"', "cursor": '"hc-todo-2"'}
+
+
+def _cut(harness: str, events: list) -> tuple[list, list]:
+    end = max(n for n, event in enumerate(events, 1) if PARITY_CUTS[harness] in json.dumps(event))
+    return events[:end], events[end:]
+
+
+class ParityRun:
+    """One agent run in two parts, each printed by a local CLI and uploaded by the cloud sandbox's collector."""
+
+    def __init__(self, harness: str, tmp_path: Path, s3) -> None:  # noqa: F811
+        self.harness, self.bot, self._storage = harness, f"{harness}-bot", PostedStorage(s3)
+        folder = tmp_path / "sandbox"
+        folder.mkdir()
+        if harness == "claude":
+            printed, transcript = _claude_strict_parity_fixtures()
+            self._box, self._session = Sandbox(folder, s3), "one"
+            self._uploads = [(records, []) for records in _cut(harness, transcript)]
+        else:
+            printed, hooks, (prompt, *replies) = _cursor_strict_parity_fixtures()
+            local_call_id, hook_call_id = b'"lc-', b'"hc-'
+            printed = printed.replace(local_call_id, hook_call_id)
+            self._box, self._session = CursorSandbox(folder, s3), "parity/parity"
+            self._hook = CursorHook(tmp_path, config=self._box.config)
+            self._uploads = list(zip(([prompt], replies), _cut(harness, hooks)))
+        self._printed = _cut(harness, [json.loads(line) for line in printed.splitlines()])
+
+    def start(self, local_host, local_job: str, cloud_host) -> None:
+        local = telemetry.start_session(
+            connect=lambda: sqlite3.connect(local_host.db), database=local_host.db, job_id=local_job, bot=self.bot,
+            repo="acme/demo", command=cloud_telemetry._HARNESS_COMMANDS[self.harness], log=local_host.log.append,
+            environ={"ORCH_REPLAY_ROOT": str(local_host.root), "ORCH_JOB_STATE_DIR": "/nonexistent"},
+            stdout=io.BytesIO(),
+        )
+        assert local is not None
+        self._local = local
+        self._cloud = cloud_host.started(self._storage, bot=self.bot, harness=self.harness)
+
+    def feed(self, part: int) -> None:
+        self._local.consume(io.BytesIO("".join(json.dumps(event) + "\n" for event in self._printed[part]).encode()))
+        self._local.flush()
+        records, hooks = self._uploads[part]
+        path = self._box.write(*records, session=self._session)
+        for event, payload in hooks:
+            self._hook.fire(event, payload | {
+                "conversation_id": "parity", "generation_id": "gen-1", "transcript_path": str(path)})
+        assert self._box.collector().pump(final=part == 1)
+        assert self._cloud.poll_once() > 0
+
+    def finish(self, code: int, reason: str) -> None:
+        self._local.finish(code, reason)
+        assert self._cloud.finish(code, reason)
+
+
+LOCATION = {"venue", "cloud_runner", "device", "elapsed_from"}
+
+
+def _without_location(status: dict) -> dict:
+    rows = {name: [{key: value for key, value in row.items() if key not in LOCATION} for row in status[name]]
+            for name in ("queued", "running")}
+    return {key: value for key, value in status.items() if key not in ("cloud_dev", "slots")} | rows
+
+
+@pytest.mark.parametrize(("code", "reason", "state"), [(0, "finished", "done"), (1, "failed", "failed")])
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+def test_cloud_uploads_publish_the_status_rollup_and_totals_of_a_local_run(
+    tmp_path: Path, monkeypatch, s3, harness: str, code: int, reason: str, state: str,  # noqa: F811
+) -> None:
+    clock = _install_session_clock(monkeypatch)
+    clock.wall = NOW
+    run, hosts, ticket = ParityRun(harness, tmp_path, s3), {}, ("acme/demo", "21")
+
+    def execute(statement: str, *args: object, venues: tuple[str, ...] = ("local", "cloud")) -> None:
+        for venue in venues:
+            with sqlite3.connect(hosts[venue].db) as connection:
+                connection.execute(statement, args)
+
+    def published(venue: str) -> tuple[dict, dict]:
+        snapshot = collect_snapshot(hosts[venue].db, tmp_path / venue / "poller.log", now=clock.wall)
+        status = write_snapshot_pages(tmp_path / venue / "out", snapshot)[0].read_text()
+        with sqlite3.connect(hosts[venue].db) as connection:
+            connection.row_factory = sqlite3.Row
+            return _strict(status), dashboard_telemetry.ticket_totals(connection)
+
+    def same() -> tuple[dict, dict]:
+        (local, local_totals), (cloud, cloud_totals) = published("local"), published("cloud")
+        assert _without_location(cloud) == _without_location(local)
+        assert cloud_totals == local_totals
+        return cloud, cloud_totals[ticket]
+
+    with contextlib.ExitStack() as stack:
+        for venue in ("local", "cloud"):
+            hosts[venue] = _new_host(stack, tmp_path / venue, run.bot)
+            seeded(tmp_path / venue)
+            with sqlite3.connect(hosts[venue].db) as connection:
+                add_ticket(connection, *ticket, state="building")
+                add_job(connection, "job", recipient=harness, repo=ticket[0], ticket_id=ticket[1],
+                        detail=json.dumps({"venue": venue}))
+        [queued] = [row for row in same()[0]["queued"] if row["ticket_id"] == "21"]
+        assert (queued["venue"], queued["telemetry"]) == ("cloud", None)
+
+        execute("UPDATE jobs SET state = 'running' WHERE id = 'job'")
+        execute(cloud_dev._SCHEMA, venues=("cloud",))
+        execute("INSERT INTO cloud_dev_runs (job_id, repo, ticket_id, action, recipient, runner, environment, state,"
+                " artifact_prefix, started_at, updated_at)"
+                " VALUES ('job', ?, ?, 'build', ?, ?, 'demo', 'launched', 'dev/demo/job/', ?, ?)",
+                *ticket, harness, f"{harness}-cloud", NOW - 600, NOW - 600, venues=("cloud",))
+        run.start(hosts["local"], "job", hosts["cloud"])
+        before = _running(same()[0])["21"]
+        assert (before["cloud_runner"], before["telemetry"]) == (f"{harness}-cloud", None)
+
+        seen = []
+        for part in (0, 1):
+            clock.advance(5)
+            run.feed(part)
+            seen.append(_running(same()[0])["21"]["telemetry"])
+            assert seen[-1]["has_stream"] is True and seen[-1]["finished"] is False
+            assert seen[-1]["plan"] and seen[-1]["steps"] and seen[-1]["live_activity"]
+        first, last = seen
+        assert 0 < first["events"] < last["events"] and first["tool_calls_total"] < last["tool_calls_total"]
+        assert last["test_runs"] and last["subagents"] and last["tokens_known"] is True
+
+        clock.advance(5)
+        run.finish(code, reason)
+        ended = _running(same()[0])["21"]["telemetry"]
+        assert (ended["finished"], ended["exit_code"], ended["exit_reason"]) == (True, code, f"{reason}; exit {code}")
+
+        execute("UPDATE jobs SET state = ? WHERE id = 'job'", state)
+        status, spend = same()
+    assert "21" not in _running(status)
+    rollup = status["telemetry"]
+    assert rollup["recent"] == [ended]
+    assert [bucket["name"] for bucket in rollup["by_harness"]] == [harness]
+    assert rollup["totals"]["tokens_in"] == spend["tokens_in"] == last["tokens_in"] > 0
+    assert rollup["totals"]["tokens_out"] == spend["tokens_out"] == last["tokens_out"] > 0
+    paid, unpaid = ("productive_usd", "wasted_usd") if code == 0 else ("wasted_usd", "productive_usd")
+    assert rollup["spend"][paid] == rollup["spend"]["estimated_total_usd"] > 0 == rollup["spend"][unpaid]
