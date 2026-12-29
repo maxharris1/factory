@@ -9,12 +9,25 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import NoReturn
 
+from lib.artifact_store import ArtifactRefused, scan_public_text
+
 SCHEMA_NAME = "factory-contract-packet"
 PACKET_ORIGIN = "synthetic"
+MAX_SYNTHETIC_TEXT_LEN = 48
+MAX_SCAN_LEN = 4096
+PRIORITY_MIN = 1
+PRIORITY_MAX = 5
 
 _CONTRACT = re.compile(r"[a-z][a-z0-9-]{0,63}")
+_SYNTHETIC_TEXT = re.compile(r"syn-[a-z]{2,16}(?:-[a-z]{2,16}){0,3}")
+_HEX_RUN = re.compile(r"[0-9a-f]{16,}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REVISION = re.compile(r"[0-9a-f]{40}")
+
+_STATES = ("syn-open", "syn-triaged", "syn-active", "syn-blocked", "syn-closed")
+_CATEGORIES = ("syn-defect", "syn-feature", "syn-chore", "syn-audit", "syn-incident")
+_LABEL_BASES = ("syn-alpha", "syn-beta", "syn-gamma", "syn-delta", "syn-epsilon", "syn-zeta")
+_LABEL_SUFFIXES = ("sample", "fixture", "probe", "case")
 
 
 @dataclass(frozen=True)
@@ -51,6 +64,27 @@ class PrivateEvidenceRecord:
     consumer: str = field(repr=False)
     packet_digest: str = field(repr=False)
     evidence_sha256: str = field(repr=False)
+
+
+def generate_synthetic_example(contract: str, *, seed: int = 0, version: int = 1) -> dict[str, object]:
+    _version_spec(version)
+    _check_contract(contract)
+    if type(seed) is not int or seed < 0:
+        raise PacketRefused("invalid seed", "seed")
+    try:
+        material = f"v{version}:{contract}:{seed}"
+    except ValueError:
+        raise PacketRefused("invalid seed", "seed") from None
+    digest = hashlib.sha256(material.encode("ascii")).digest()
+    base = _LABEL_BASES[digest[2] % len(_LABEL_BASES)]
+    suffix = _LABEL_SUFFIXES[digest[5] % len(_LABEL_SUFFIXES)]
+    return {
+        "state": _STATES[digest[0] % len(_STATES)],
+        "category": _CATEGORIES[digest[1] % len(_CATEGORIES)],
+        "label": f"{base}-{suffix}",
+        "priority": PRIORITY_MIN + digest[3] % (PRIORITY_MAX - PRIORITY_MIN + 1),
+        "actionable": bool(digest[4] & 1),
+    }
 
 
 def export_packet(example: Mapping[str, object], *, contract: str, version: int = 1, **extra: object) -> str:
@@ -151,19 +185,46 @@ def _version_spec(version: object) -> VersionSpec:
     return VERSIONS[version]
 
 
+def _scan_public(value: str, field_name: str) -> None:
+    if len(value) > MAX_SCAN_LEN:
+        raise PacketRefused("too long", field_name)
+    try:
+        scan_public_text(value, field_name=field_name)
+    except ArtifactRefused as exc:
+        raise PacketRefused(exc.reason, field_name) from None
+
+
+def _check_contract(value: object) -> None:
+    if type(value) is not str:
+        raise PacketRefused("wrong type", "contract")
+    _scan_public(value, "contract")
+    if not _CONTRACT.fullmatch(value) or _HEX_RUN.search(value):
+        raise PacketRefused("invalid contract slug", "contract")
+
+
 def _check_payload(payload: Mapping[str, object], spec: VersionSpec) -> None:
     if payload["schema"] != SCHEMA_NAME:
         raise PacketRefused("unknown schema", "schema")
     if payload["origin"] != PACKET_ORIGIN:
         raise PacketRefused("not synthetic", "origin")
-    if not _matches(_CONTRACT, payload["contract"]):
-        raise PacketRefused("not a lowercase slug", "contract")
+    _check_contract(payload["contract"])
     example = payload["example"]
-    if not isinstance(example, dict) or example.keys() != spec.example_fields.keys():
+    if (
+        not isinstance(example, dict)
+        or any(type(key) is not str for key in example)
+        or example.keys() != spec.example_fields.keys()
+    ):
         raise PacketRefused("fields differ from the version's allowlist", "example")
     for name, expected in spec.example_fields.items():
-        if type(example[name]) is not expected:
+        value = example[name]
+        if type(value) is not expected:
             raise PacketRefused("wrong type", name)
+        if isinstance(value, str):
+            _scan_public(value, name)
+            if len(value) > MAX_SYNTHETIC_TEXT_LEN or not _SYNTHETIC_TEXT.fullmatch(value) or _HEX_RUN.search(value):
+                raise PacketRefused("not a synthetic value", name)
+        elif name == "priority" and not PRIORITY_MIN <= value <= PRIORITY_MAX:
+            raise PacketRefused("out of range", name)
 
 
 def _check_provenance(evidence: object, source_revision: object, consumer: object) -> None:

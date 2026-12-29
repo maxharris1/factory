@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from lib.artifact_store import ArtifactRefused, scan_public_text
 from lib.contract_packet import (
     VERSIONS,
     PacketRefused,
@@ -13,10 +14,12 @@ from lib.contract_packet import (
     bind_private_record,
     check_binding,
     export_packet,
+    generate_synthetic_example,
     verify_packet,
 )
 
-EXAMPLE = {"state": "open", "category": "defect", "label": "sample", "priority": 2, "actionable": True}
+EXAMPLE = generate_synthetic_example("issue-state", seed=1)
+OTHER_PRIORITY = 1 if EXAMPLE["priority"] != 1 else 2
 EVIDENCE = b"private-evidence-body"
 REVISION = "a1" * 20
 SOURCE_REPO = "private-owner/private-source"
@@ -45,6 +48,52 @@ def _bind(packet: str) -> PrivateEvidenceRecord:
     )
 
 
+def test_generated_examples_round_trip():
+    examples = []
+    for seed in range(32):
+        example = generate_synthetic_example("issue-state", seed=seed)
+        assert example == generate_synthetic_example("issue-state", seed=seed, version=1)
+        assert all(example[key].startswith("syn-") for key in ("state", "category", "label"))
+        assert 1 <= example["priority"] <= 5
+        assert type(example["actionable"]) is bool
+        text = export_packet(example, contract="issue-state")
+        assert verify_packet(text)["example"] == example
+        examples.append(example)
+    assert examples[0] == generate_synthetic_example("issue-state")
+    assert examples[0] != generate_synthetic_example("other-contract")
+    assert any(example != examples[0] for example in examples)
+
+
+@pytest.mark.parametrize("seed", [-1, True, 1.0, "1", None])
+def test_generation_refuses_invalid_seed(seed):
+    with pytest.raises(PacketRefused, match="^seed: invalid seed$"):
+        generate_synthetic_example("issue-state", seed=seed)
+
+
+@pytest.mark.parametrize("contract", [
+    None, "Not A Slug", REVISION, "issue-" + REVISION, "a1" * 32, "node.ts.net", "x" * 65,
+])
+def test_contract_refused_at_every_boundary(contract):
+    with pytest.raises(PacketRefused) as refused:
+        generate_synthetic_example(contract)
+    assert refused.value.field == "contract"
+    assert str(contract) not in str(refused.value)
+    with pytest.raises(PacketRefused) as exported:
+        export_packet(EXAMPLE, contract=contract)
+    with pytest.raises(PacketRefused) as verified:
+        verify_packet(_resigned(contract=contract))
+    assert str(exported.value) == str(verified.value) == str(refused.value)
+
+
+def test_scan_public_text():
+    scan_public_text("syn-open")
+    for value in (None, "host%2Ets%2Enet"):
+        with pytest.raises(ArtifactRefused) as refused:
+            scan_public_text(value)
+        assert "text" in refused.value.detail
+        assert str(value) not in str(refused.value)
+
+
 def test_export_emits_exactly_the_v1_allowlist():
     packet = json.loads(_export())
 
@@ -60,20 +109,26 @@ def test_export_emits_exactly_the_v1_allowlist():
 
 
 def test_consumer_reproduces_digest_independently():
-    text = _export(label="caf\u00e9")
+    text = _export(label="syn-new-vocabulary")
     packet = json.loads(text)
 
     assert packet["digest"] == _reproduce_digest(packet)
     assert verify_packet(text) == packet
     assert verify_packet(json.dumps(dict(reversed(packet.items())), indent=2)) == packet
+
+
+def test_verify_refuses_tampering():
+    packet = json.loads(_export())
     for tampered in (
         {**packet, "digest": "sha256:" + "0" * 64},
         {**packet, "contract": "other-contract"},
-        {**packet, "example": {**packet["example"], "priority": 3}},
+        {**packet, "example": {**packet["example"], "priority": OTHER_PRIORITY}},
     ):
         with pytest.raises(PacketRefused) as refused:
             verify_packet(json.dumps(tampered))
         assert (refused.value.reason, refused.value.field) == ("tampered", "digest")
+    with pytest.raises(PacketRefused, match="^digest: malformed$"):
+        verify_packet(json.dumps({**packet, "digest": LEAK}))
 
 
 @pytest.mark.parametrize("version", [0, 2, "1", 1.0, True, None])
@@ -81,6 +136,8 @@ def test_verify_refuses_unknown_version(version):
     with pytest.raises(PacketRefused) as refused:
         verify_packet(_resigned(version=version))
     assert refused.value.field == "version"
+    with pytest.raises(PacketRefused, match="^version: unknown version$"):
+        generate_synthetic_example("issue-state", version=version)
     with pytest.raises(PacketRefused) as refused:
         export_packet(EXAMPLE, contract="issue-state", version=version)
     assert refused.value.field == "version"
@@ -109,8 +166,6 @@ def test_verify_refuses_correctly_signed_packet_outside_the_allowlist(changes):
     f'["{LEAK}"]',
     "[" * 200_000,
     '{"version":' + "9" * 5000 + "}",
-    _export().replace('"priority":2', '"priority":NaN'),
-    _export().replace('"priority":2', '"priority":3,"priority":2'),
     _export().encode(),
 ])
 def test_verify_refuses_text_that_is_not_strict_json(text):
@@ -119,13 +174,20 @@ def test_verify_refuses_text_that_is_not_strict_json(text):
     assert LEAK not in str(refused.value)
 
 
+@pytest.mark.parametrize("replacement", ["NaN", "Infinity", "-Infinity", '3,"priority":1'])
+def test_verify_refuses_nonfinite_numbers_and_duplicate_keys(replacement):
+    text = _export(priority=1).replace('"priority":1', f'"priority":{replacement}')
+    with pytest.raises(PacketRefused, match="^not strict JSON$"):
+        verify_packet(text)
+
+
 @pytest.mark.parametrize(("example", "options"), [
     ({**EXAMPLE, LEAK: LEAK}, {}),
-    ({"state": "open"}, {}),
+    ({"state": EXAMPLE["state"]}, {}),
     ({**EXAMPLE, "priority": True}, {}),
     ({**EXAMPLE, "label": [LEAK]}, {}),
     ([LEAK], {}),
-    (EXAMPLE, {"contract": "Not A Slug"}),
+    ({**EXAMPLE, "label": {LEAK: LEAK}}, {}),
     (EXAMPLE, {"digest": LEAK}),
     (EXAMPLE, {"origin": LEAK}),
     (EXAMPLE, {LEAK: LEAK}),
@@ -134,6 +196,61 @@ def test_export_refuses_input_outside_the_allowlist(example, options):
     with pytest.raises(PacketRefused) as refused:
         export_packet(example, **{"contract": "issue-state", **options})
     assert LEAK not in str(refused.value)
+
+
+def test_export_refuses_key_that_serializes_as_a_different_name():
+    class LabelAlias(str):
+        def __hash__(self):
+            return hash("label")
+
+        def __eq__(self, other):
+            return other == "label"
+
+    example = EXAMPLE.copy()
+    example[LabelAlias(LEAK)] = example.pop("label")
+    with pytest.raises(PacketRefused) as refused:
+        export_packet(example, contract="issue-state")
+    assert LEAK not in str(refused.value)
+
+
+@pytest.mark.parametrize(("changes", "error"), [
+    ({"state": "open"}, "state: not a synthetic value"),
+    ({"category": "owner/repo#123"}, "category: not a synthetic value"),
+    ({"category": "TEAM-123"}, "category: not a synthetic value"),
+    ({"state": REVISION}, "state: not a synthetic value"),
+    ({"label": "a1" * 32}, "label: not a synthetic value"),
+    ({"label": "syn-" + "a" * 16}, "label: not a synthetic value"),
+    ({"label": "syn-sk-" + "z" * 10 + "-" + "z" * 10}, "label: secret-detected"),
+    ({"label": "user@example.org"}, "label: not a synthetic value"),
+    ({"label": "192.0.2.1"}, "label: not a synthetic value"),
+    ({"label": "2001:db8::1"}, "label: not a synthetic value"),
+    ({"label": "node.ts.net"}, "label: private-tailnet-url-detected"),
+    ({"label": "100.64.0.1"}, "label: private-tailnet-url-detected"),
+    ({"label": "/home/user/repo/file"}, "label: private-host-path-detected"),
+    ({"label": "https://example.org"}, "label: not a synthetic value"),
+    ({"label": "www.example.org"}, "label: not a synthetic value"),
+    ({"label": "mailto:user@example.org"}, "label: not a synthetic value"),
+    ({"label": "https://example.org/?sig=fixture"}, "label: presigned-url-detected"),
+    ({"label": "Issue was updated"}, "label: not a synthetic value"),
+    ({"label": "syn-open\nprovider text"}, "label: not a synthetic value"),
+    ({"label": "syn-caf\u00e9"}, "label: not a synthetic value"),
+    ({"label": "syn-probe-123"}, "label: not a synthetic value"),
+    ({"label": "syn-a"}, "label: not a synthetic value"),
+    ({"label": "syn-xx-xx-xx-xx-xx"}, "label: not a synthetic value"),
+    ({"label": "syn-" + "z" * 17}, "label: not a synthetic value"),
+    ({"label": "syn-" + "z" * 16 + "-" + "y" * 16 + "-" + "x" * 11}, "label: not a synthetic value"),
+    ({"label": "z" * 4097}, "label: too long"),
+    ({"priority": 0}, "priority: out of range"),
+    ({"priority": 6}, "priority: out of range"),
+    ({"actionable": 1}, "actionable: wrong type"),
+])
+def test_export_refuses(changes, error):
+    with pytest.raises(PacketRefused) as refused:
+        _export(**changes)
+    assert str(refused.value) == error
+    with pytest.raises(PacketRefused) as refused:
+        verify_packet(_resigned(example={**EXAMPLE, **changes}))
+    assert str(refused.value) == error
 
 
 def test_private_record_binds_revision_and_consumer():
@@ -154,7 +271,7 @@ def test_private_record_binds_revision_and_consumer():
         ({"consumer": "autre-caf\u00e9"}, "consumer"),
         ({"source_revision": "b2" * 20}, "source_revision"),
         ({"evidence": b"other-evidence"}, "evidence"),
-        ({"packet_text": _export(priority=3)}, "digest"),
+        ({"packet_text": _export(priority=OTHER_PRIORITY)}, "digest"),
     ):
         with pytest.raises(PacketRefused) as refused:
             check_binding(record, **{**expected, **changes})
