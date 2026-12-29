@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -121,6 +122,8 @@ def _read_text(path: str | Path) -> str:
     if len(raw) <= CONFIG_CAP and b"\0" not in raw:
         with contextlib.suppress(UnicodeDecodeError):
             return raw.decode("utf-8")
+    # A refusal's traceback keeps this frame's locals.
+    del raw
     raise ProbeRefusal("config_invalid")
 
 
@@ -179,31 +182,45 @@ def load_orch(path: str | Path) -> dict[Vantage, Origin]:
     return {"remote": origins.pop()}
 
 
-def load_http_env(path: str | Path) -> dict[Vantage, Origin]:
-    """Read TAILNET_IP and DASHBOARD_PORT, refusing any line systemd could join to the next."""
+def _env_settings(text: str) -> dict[str, str] | None:
+    """Return TAILNET_IP and DASHBOARD_PORT, or None if any line is malformed or could join the next.
+
+    It returns None, not a refusal, because a traceback would keep the other settings in this frame.
+    """
     kept: dict[str, str] = {}
-    names: set[str] = set()
-    for line in _read_text(path).split("\n"):
+    seen: set[bytes] = set()
+    for line in text.split("\n"):
         line = line.removesuffix("\r")
         if _ENV_FORBIDDEN.search(line):
-            raise ProbeRefusal("config_invalid")
-        text = line.strip(" \t")
-        if not text:
+            return None
+        stripped = line.strip(" \t")
+        if not stripped:
             continue
-        if text[0] in "#;":
+        if stripped[0] in "#;":
             if line.endswith("\\"):
-                raise ProbeRefusal("config_invalid")
+                return None
             continue
         key, equals, value = line.partition("=")
         key = key.strip(" \t")
-        if key in names or not _ENV_NAME.fullmatch(key) or not equals or not _ENV_VALUE.fullmatch(value):
-            raise ProbeRefusal("config_invalid")
-        names.add(key)
+        if not _ENV_NAME.fullmatch(key) or not equals or not _ENV_VALUE.fullmatch(value):
+            return None
+        digest = hashlib.sha256(key.encode()).digest()
+        if digest in seen:
+            return None
+        seen.add(digest)
         if key in ("TAILNET_IP", "DASHBOARD_PORT"):
             plain = _ENV_ADDRESS.fullmatch(value.strip(" \t"))
             if not plain:
-                raise ProbeRefusal("config_invalid")
+                return None
             kept[key] = plain[2]
+    return kept
+
+
+def load_http_env(path: str | Path) -> dict[Vantage, Origin]:
+    """Read TAILNET_IP and DASHBOARD_PORT, refusing any line systemd could join to the next."""
+    kept = _env_settings(_read_text(path))
+    if kept is None:
+        raise ProbeRefusal("config_invalid")
     port = kept.get("DASHBOARD_PORT", "8787")
     if not _PORT.fullmatch(port):
         raise ProbeRefusal("config_invalid")

@@ -8,6 +8,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -374,6 +375,7 @@ trusted_logins:
 projects:
 """
 ENV = b"TAILNET_IP=100.64.0.9\n"
+OTHERS = b"OTHER_ONE=canary\nOTHER_TWO=canary\n"
 
 
 def _project(repo: str, url: str | None) -> bytes:
@@ -581,6 +583,35 @@ def test_http_env_loader(raw: bytes, expected: Origin | str, tmp_path: Path) -> 
         _refused(expected, load_http_env, path)
     else:
         assert load_http_env(path) == {"local": expected}
+
+
+@pytest.mark.parametrize("raw", [
+    OTHERS + ENV + b"DASHBOARD_PORT=bad\n",
+    ENV + b"DASHBOARD_PORT=008787\n" + OTHERS,
+    OTHERS + b"TAILNET_IP=bad\n",
+    OTHERS + b"TAILNET_IP='1' bad\n",
+    OTHERS,
+    b"TAILNET_IP=8.8.8.8\n" + OTHERS,
+    ENV + OTHERS * 2,
+    ENV + OTHERS + b"OTHER_THREE=canary\\\n",
+    ENV + OTHERS + b"OTHER_THREE=canary\r#\n",
+    ENV + OTHERS + b"# OTHER_THREE=canary\\\n",
+    ENV + OTHERS + b"OTHER_THREE\n",
+    ENV + OTHERS + b"\0",
+    ENV + OTHERS + b"\xff",
+    ENV + OTHERS + b"#" * CONFIG_CAP,
+])
+def test_http_env_refusal_keeps_no_other_setting(raw: bytes, tmp_path: Path) -> None:
+    path = tmp_path / "http.env"
+    path.write_bytes(raw)
+    with pytest.raises(ProbeRefusal) as refused:
+        load_http_env(path)
+    frames = [frame for frame, _ in traceback.walk_tb(refused.value.__traceback__)]
+    kept = [frame.f_locals for frame in frames if frame.f_code.co_filename == route_probe.__file__]
+    assert kept
+    assert "OTHER" not in repr(kept)
+    assert "canary" not in repr(kept)
+    assert refused.value.__context__ is None
 
 
 def test_sources_conflict(tmp_path: Path) -> None:
