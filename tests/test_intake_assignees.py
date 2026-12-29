@@ -14,7 +14,10 @@ from lib.dispatcher import TicketRef
 from lib.feeder.gates import assignee_allowed
 from lib.intake_live import (
     LINEAR_ASSIGNED_INTAKE_QUERY,
+    LINEAR_INTAKE_MAX_PAGES,
     LINEAR_INTAKE_QUERY,
+    LINEAR_RELATIONS_QUERY,
+    GitHubAdapterError,
     GitHubIntakeClient,
     LinearIntakeClient,
 )
@@ -297,6 +300,182 @@ def test_without_an_allowlist_one_unfiltered_query_reads_every_project() -> None
     assert [(doc["query"], doc["variables"]["projects"]) for doc in source.documents] == [
         (LINEAR_INTAKE_QUERY, ["proj-1", "proj-2"]),
     ]
+
+
+OPEN_GROUP: tuple[str, ...] = ()
+
+
+class GroupedLinearSource:
+    def __init__(
+        self,
+        pages: dict[tuple[str, ...], list[list[dict]]],
+        *,
+        endless: tuple[str, ...] | None = None,
+        cursorless: tuple[str, ...] | None = None,
+    ):
+        self.pages = pages
+        self.endless = endless
+        self.cursorless = cursorless
+        self.documents: list[dict] = []
+
+    def reads(self, group: tuple[str, ...]) -> list[str | None]:
+        return [doc["variables"]["after"] for doc in self.documents
+                if tuple(doc["variables"].get("assignees", OPEN_GROUP)) == group]
+
+    def _linear_request(self, document: dict) -> dict:
+        self.documents.append(document)
+        variables = document["variables"]
+        if document["query"] == LINEAR_RELATIONS_QUERY:
+            return {"data": {"issue": {"inverseRelations": {"nodes": [blocker("AUT-99")]}}}}
+        group = tuple(variables.get("assignees", OPEN_GROUP))
+        name = group[0] if group else "open"
+        index = 0 if variables["after"] is None else int(variables["after"].removeprefix(f"{name}-"))
+        pages = self.pages[group]
+        more = group in (self.endless, self.cursorless) or index + 1 < len(pages)
+        cursor = f"{name}-{index + 1}" if more and group != self.cursorless else None
+        return {"data": {"issues": {
+            "nodes": pages[index] if index < len(pages) else [],
+            "pageInfo": {"hasNextPage": more, "endCursor": cursor},
+        }}}
+
+
+def blocker(identifier: str) -> dict:
+    return {"type": "blocks", "issue": {"identifier": identifier, "state": {"type": "started"}}}
+
+
+def owned_node(number: int, project: str, assignee: str, **fields) -> dict:
+    return {**linear_node(number), "project": {"id": project}, "assignee": {"id": assignee}, **fields}
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+def test_identical_allowlists_share_one_assigned_query(backwards: bool) -> None:
+    source = PagedLinearSource([[]])
+    projects = ["proj-1", "proj-2", "proj-3", "proj-4", "proj-5"]
+    shared, overlapping = [OURS, ALSO_OURS], [ALSO_OURS, THEIRS]
+    allowlists = [("proj-4", shared), ("proj-1", shared), ("proj-2", overlapping), ("proj-3", shared)]
+    if backwards:
+        allowlists = [(project, users[::-1]) for project, users in reversed(allowlists)]
+    client = LinearIntakeClient(source, dict.fromkeys(projects, "acme/app"))
+
+    client.linear_intake(
+        frozenset(projects), "In Progress", {project: frozenset(users) for project, users in allowlists}
+    )
+
+    assert [(doc["query"], doc["variables"]) for doc in source.documents] == [
+        (LINEAR_INTAKE_QUERY, {"projects": ["proj-5"], "state": "In Progress", "after": None}),
+        (LINEAR_ASSIGNED_INTAKE_QUERY,
+         {"projects": ["proj-1", "proj-3", "proj-4"], "state": "In Progress",
+          "assignees": [OURS, ALSO_OURS], "after": None}),
+        (LINEAR_ASSIGNED_INTAKE_QUERY,
+         {"projects": ["proj-2"], "state": "In Progress", "assignees": [ALSO_OURS, THEIRS], "after": None}),
+    ]
+
+
+def test_an_empty_allowlist_makes_no_request() -> None:
+    source = PagedLinearSource([[owned_node(7, "proj-2", OURS)]])
+    client = LinearIntakeClient(source, {"proj-1": "acme/app", "proj-2": "acme/app"})
+    allowlists = {"proj-1": frozenset(), "proj-2": frozenset({OURS})}
+
+    assert client.linear_intake(frozenset({"proj-1"}), "In Progress", allowlists) == []
+    assert source.documents == []
+
+    found = client.linear_intake(frozenset({"proj-1", "proj-2"}), "In Progress", allowlists)
+    assert [item.key for item in found] == ["AUT-7"]
+    assert [doc["variables"]["projects"] for doc in source.documents] == [["proj-2"]]
+
+
+def test_projects_of_different_repos_are_refused_before_any_read() -> None:
+    source = PagedLinearSource([[]])
+    client = LinearIntakeClient(source, {"proj-1": "acme/app", "proj-2": "acme/other"})
+    allowlists = {"proj-1": frozenset({OURS}), "proj-2": frozenset({OURS})}
+
+    with pytest.raises(GitHubAdapterError, match="one repo"):
+        client.linear_intake(frozenset(allowlists), "In Progress", allowlists)
+    assert source.documents == []
+
+
+THREE_GROUPS = dict.fromkeys(["proj-1", "proj-2", "proj-3", "proj-4"], "acme/app")
+THREE_ALLOWLISTS = {
+    "proj-1": frozenset({OURS}), "proj-2": frozenset({THEIRS}), "proj-3": frozenset({OURS}),
+}
+
+
+def test_each_group_pages_independently() -> None:
+    source = GroupedLinearSource({
+        OPEN_GROUP: [[owned_node(1, "proj-4", ALSO_OURS)]],
+        (OURS,): [[owned_node(2, "proj-1", OURS)], [owned_node(3, "proj-3", OURS)]],
+        (THEIRS,): [[owned_node(4, "proj-2", THEIRS)]],
+    })
+
+    found = LinearIntakeClient(source, THREE_GROUPS).linear_intake(
+        frozenset(THREE_GROUPS), "In Progress", THREE_ALLOWLISTS
+    )
+
+    assert [item.key for item in found] == ["AUT-1", "AUT-2", "AUT-3", "AUT-4"]
+    assert source.reads(OPEN_GROUP) == [None]
+    assert source.reads((OURS,)) == [None, f"{OURS}-1"]
+    assert source.reads((THEIRS,)) == [None]
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"), [("cursorless", "endCursor"), ("endless", "over 40 pages")]
+)
+def test_a_failed_group_feeds_nothing(fault: str, message: str) -> None:
+    source = GroupedLinearSource({
+        OPEN_GROUP: [[owned_node(1, "proj-4", ALSO_OURS)]],
+        (OURS,): [[owned_node(2, "proj-1", OURS)]],
+        (THEIRS,): [[owned_node(4, "proj-2", THEIRS)]],
+    }, **{fault: (THEIRS,)})
+
+    with pytest.raises(GitHubAdapterError, match=message):
+        LinearIntakeClient(source, THREE_GROUPS).linear_intake(
+            frozenset(THREE_GROUPS), "In Progress", THREE_ALLOWLISTS
+        )
+    assert (source.reads(OPEN_GROUP), source.reads((OURS,))) == ([None], [None])
+    assert len(source.reads((THEIRS,))) == (LINEAR_INTAKE_MAX_PAGES if fault == "endless" else 1)
+
+
+def test_grouped_nodes_keep_their_own_fields() -> None:
+    moved_by_other = {"nodes": [
+        {"createdAt": "2026-11-12T21:00:00Z", "actor": {"id": "other"}, "toState": {"name": "In Progress"}},
+    ]}
+    source = GroupedLinearSource({(OURS, ALSO_OURS): [[
+        owned_node(1, "proj-1", OURS, inverseRelations={
+            "nodes": [blocker("AUT-50")], "pageInfo": {"hasNextPage": True, "endCursor": "rel-1"},
+        }),
+        owned_node(2, "proj-2", ALSO_OURS, history=moved_by_other),
+    ]]})
+    allowlists = dict.fromkeys(["proj-1", "proj-2"], frozenset({OURS, ALSO_OURS}))
+
+    found = LinearIntakeClient(source, dict.fromkeys(allowlists, "acme/app")).linear_intake(
+        frozenset(allowlists), "In Progress", allowlists
+    )
+
+    assert [
+        (item.linear_project, item.assignee, item.applied_by, item.branch,
+         [identifier for identifier, _ in item.blocked_by])
+        for item in found
+    ] == [
+        ("proj-1", OURS, "max", "max/aut-1", ["AUT-50", "AUT-99"]),
+        ("proj-2", ALSO_OURS, "other", "max/aut-2", []),
+    ]
+
+
+def test_grouped_results_still_pass_the_assignee_gate() -> None:
+    allowlists = dict.fromkeys(["proj-1", "proj-2"], frozenset({OURS}))
+    project = Project(
+        "acme/app", linear_project_ids=frozenset(allowlists), shared_repo=True,
+        intake=Intake(linear_state="In Progress", linear_assignees=allowlists),
+    )
+    source = GroupedLinearSource({(OURS,): [[
+        owned_node(1, "proj-1", OURS), owned_node(2, "proj-2", THEIRS), owned_node(3, "proj-9", OURS),
+    ]]})
+
+    found = LinearIntakeClient(source, dict.fromkeys(allowlists, "acme/app")).linear_intake(
+        frozenset(allowlists), "In Progress", allowlists
+    )
+
+    assert [item.key for item in found if assignee_allowed(project, item)] == ["AUT-1"]
 
 
 def test_the_intake_reads_each_issues_project_and_assignee() -> None:

@@ -118,6 +118,14 @@ all its own parts are done. With no such replacement the parent stays open.
 While a ticket whose plan proposed a split still has a live PR, its issue stays open even
 if every filed part is done ([close tests](../tests/test_split_parent_close.py)).
 
+Linear intake sends one query for a repo's projects without `linear_assignees` and one
+for each distinct assignee list, so projects with the same list share a query. Lists that
+only overlap stay separate, and an empty list matches nobody and sends nothing. Each
+query pages on its own, up to 40 pages of 50 issues (2,000) shared by its projects. If
+any query fails or passes that cap, nothing from the repo is fed in that poll
+([intake tests](../tests/test_intake_assignees.py),
+[budget test](../tests/test_linear_discovery_floor.py)).
+
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against
 every recorded descendant, in either admission order
