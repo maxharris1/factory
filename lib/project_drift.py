@@ -8,9 +8,10 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from lib.draft_ci import skips_draft_prs
 from lib.feeder_gates import path_matches
 from lib.journeys import FeatureMap
-from lib.ticket_check_git import GitCheckoutError, git_tree_blobs, load_git_feature_map, resolve_trusted_revision
+from lib.ticket_check_git import GitCheckoutError, git_read_blob, git_tree_blobs, load_git_feature_map, resolve_trusted_revision
 
 TRUSTED_REF = "trusted-ref"
 JOURNEY = "journey"
@@ -65,6 +66,14 @@ def observe(target: Target, as_of: date) -> Observation:
         revision = resolve_trusted_revision(target.checkout, target.trusted_ref)
         blobs = git_tree_blobs(target.checkout, revision)
         feature_map = load_git_feature_map(target.checkout, blobs, target.verify) if target.verify else None
+        for path, sha in sorted(blobs.items()):
+            if (path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml"))
+                    and path.count("/") == 2 and skips_draft_prs(git_read_blob(target.checkout, sha, label=path))):
+                findings.append(Finding(
+                    target.project, "draft-ci", path,
+                    "This workflow skips all jobs on draft PRs. Verify required checks can run "
+                    "on a draft before enabling broad intake.",
+                ))
     except (GitCheckoutError, OSError) as exc:
         return unreachable(target.project, str(exc))
     if target.tested_revision is not None and target.tested_revision != revision:

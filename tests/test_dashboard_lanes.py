@@ -293,7 +293,7 @@ def _probe_lanes(tmp_path: Path) -> dict:
     snapshot = _tiles(tmp_path)
     snapshot["running"] = [dict(snapshot["running"][0], device="ghost")]
     snapshot["slots"]["devices"] = [
-        {"name": name, "slot_max": 1, "held": 0, "enabled": name != "off", "placeholder": name == "later",
+        {"name": name, "slot_max": 1, "held": int(name == "off"), "enabled": name != "off", "placeholder": name == "later",
          "harnesses": []}
         for name in ("box", "pc", "off", "later")
     ]
@@ -421,7 +421,7 @@ def _idle_lanes(tmp_path: Path) -> dict:
         {"name": "box", "slot_max": 4, "held": 0, "enabled": True, "placeholder": False, "harnesses": ["claude"]},
         {"name": "pc", "slot_max": 5, "held": 3, "enabled": True, "placeholder": False,
          "harnesses": ["claude", "codex"]},
-        {"name": "mac", "slot_max": 3, "held": 0, "enabled": False, "placeholder": False, "harnesses": []},
+        {"name": "mac", "slot_max": 3, "held": 1, "enabled": False, "placeholder": False, "harnesses": []},
     ]
     snapshot["health"] = {"components": [], "counts": {}}
     return snapshot
@@ -458,8 +458,8 @@ def _assert_mixed_lane(work: str) -> None:
 
 def _assert_disabled_lane(work: str) -> None:
     mac = _lane(work, "mac")
-    assert _cells(mac) == ["tile empty free"] * 3
-    assert _idle_labels(mac) == ["off"] * 3
+    assert _cells(mac) == ["tile empty px-held"] + ["tile empty free"] * 2
+    assert _idle_labels(mac) == ["off"] * 2
     assert "idle" not in mac and ">DISABLED</span>" in mac
     assert "<b>6</b> idle" in work
 
@@ -502,8 +502,8 @@ def test_idle_tiles_are_job_tile_sized_at_1440(tmp_path: Path, browser: Browser)
     for tile in idle:
         assert abs(tile["width"] - jobs[0]["width"]) < 1, tiles["pc"]
     free = [t for lane in tiles.values() for t in lane if t["cls"] == "tile empty free"]
-    assert len(free) == 9 and all(t["border"] == "dashed" and t["height"] >= 60 for t in free), free
-    assert [t["label"] for t in tiles["mac"]] == ["off"] * 3, tiles["mac"]
+    assert len(free) == 8 and all(t["border"] == "dashed" and t["height"] >= 60 for t in free), free
+    assert [t["label"] for t in tiles["mac"]] == ["held", "off", "off"], tiles["mac"]
 
 
 ORCH_ON_PC = """

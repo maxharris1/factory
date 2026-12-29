@@ -31,7 +31,7 @@ class IssueActions(FlakyCreates):
             raise error
         self.reads.append(number)
         author, body = self.source.get(number, (TRUSTED, "An original ticket.\n"))
-        return SimpleNamespace(author=author, body=body)
+        return SimpleNamespace(author=author, title="", body=body)
 
 
 class DepthFlow(SplitFlow):

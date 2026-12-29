@@ -492,6 +492,36 @@ def test_send_no_branch_upload_or_short_flags(
     assert all(call[0] == "git" and "push" not in call for call in git_calls)
 
 
+@pytest.mark.parametrize(
+    ("spare", "smaller", "sent"),
+    [(0, "small", BRIEF), (-1, "small", "small"), (-1, BRIEF, None), (-1, None, None), (0, " ", None)],
+    ids=["fits", "one-byte-over", "both-over", "no-smaller-brief", "blank-smaller-brief"],
+)
+def test_send_uses_the_smaller_brief_only_over_the_message_limit(
+    spare: int,
+    smaller: str | None,
+    sent: str | None,
+    git_fixture: CheckoutSpec,
+    profile_fixture: ChildProfile,
+    fake_cli: _FakeCli,
+    git_calls: list[list[str]],
+    work_root: Path,
+) -> None:
+    launch_plan = _plan(git_fixture, profile_fixture)
+    limit = len(_expected_assignment(launch_plan, kind="head", tested=git_fixture.head).encode()) + spare
+    launch_plan = replace(launch_plan, lane=replace(launch_plan.lane, smaller_brief=smaller))
+    sender = GrokCliSender(_config(fake_cli.binary, work_root, max_message_bytes=limit))
+
+    if sent is None:
+        code = _assert_refused(lambda: sender.send(launch_plan, now=NOW), fake_cli, git_calls)
+        assert code == ("grok-send-invalid-plan" if smaller == " " else "grok-send-assignment-size")
+        return
+    assert sender.send(launch_plan, now=NOW).adopted is False
+    assert sender.send(launch_plan, now=NOW).adopted is True
+    [seen] = fake_cli.invocations()
+    assert seen["stdin"] == _expected_assignment(launch_plan, kind="head", tested=git_fixture.head, brief=sent)
+
+
 def _new_commit(spec: CheckoutSpec, _tmp: Path) -> None:
     repo = Path(spec.checkout_dir)
     (repo / "file").write_text("drift")

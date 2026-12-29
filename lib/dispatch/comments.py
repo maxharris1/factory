@@ -13,10 +13,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from lib import job_detail, ticket_memory
+from lib import attention, job_detail, ticket_memory
 from lib.approve_rule import open_blocking
 from lib.approver_commands import SlashQa, SlashQaWaive, parse_slash_go, parse_slash_qa, parse_slash_qa_waive
-from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, ORCHESTRATOR, WATCHED_STATES, WORKER_KINDS
+from lib.dispatch.bookkeeping import locked_write
+from lib.dispatch.constants import (
+    FINISHED_STATES,
+    OK_UNREAD,
+    ORCHESTRATOR,
+    UNREGISTERED_REVIEW,
+    WATCHED_STATES,
+    WORKER_KINDS,
+)
 from lib.dispatch.decisions import Decision
 from lib.dispatch.errors_text import safe_ship_error
 from lib.dispatch.helpers import (
@@ -53,6 +61,7 @@ from lib.knowledge_store import KnowledgeStore
 from lib.markdown_items import MARKDOWN
 from lib.orch_yml import Approvals
 from lib.project_identity import ProjectIdentityRegistry
+from lib.queue import JobRequest
 from lib.redact import redact
 from lib.role_router import deferred_error, routing_paired
 from lib.wait import is_locked
@@ -67,6 +76,10 @@ _RECOVERS_EDITED = {
         {"answered-fix", "approve-ci-red-fix", "approve-ci-base-update", "held-base-update"}
     ),
 }
+
+_STRANDED_AT = 2
+# The dashboard's lib.dashboard.LINE_LIMIT, the shortest cut of any surface.
+_ALERT_CHARS = 300
 
 _RESUMED_OUTCOMES = frozenset(
     {
@@ -110,6 +123,7 @@ _ACCEPTED_MEMORY_OUTCOMES: dict[str, frozenset[str]] = {
             "queued-fix",
             "queued-blocked-review",
             "queued-hold-changes",
+            "queued-stranded-review",
         }
     ),
     "rebase": frozenset({"queued-rebase"}),
@@ -743,6 +757,37 @@ def rebuild_from_state_db(
     )
 
 
+def _newest_within(named: Sequence[str], room: int) -> str:
+    """The newest entries that fit in room, oldest first, then how many were left out."""
+    for start in range(len(named)):
+        text = ", ".join([*named[start:], *([f"{start} earlier"] if start else [])])
+        if len(text) <= room:
+            return text
+    return f"{len(named)} earlier"
+
+
+def _pending_job(connection: sqlite3.Connection, key: tuple[str, str]) -> bool:
+    return (
+        connection.execute(
+            """
+            SELECT 1 FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND recipient != 'grok'
+              AND (state IN ('queued', 'running') OR (state = 'failed' AND failure_handled = 0))
+            """,
+            key,
+        ).fetchone()
+        is not None
+    )
+
+
+def _alert_raised_at(connection: sqlite3.Connection, key: tuple[str, str]) -> float | None:
+    row = connection.execute(
+        "SELECT raised_at FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+        (*key, UNREGISTERED_REVIEW),
+    ).fetchone()
+    return None if row is None else float(row["raised_at"])
+
+
 class CommentsMixin:
     def process(self, ticket: TrackedTicket) -> None:
         if not routing_paired():
@@ -752,6 +797,12 @@ class CommentsMixin:
             return
         try:
             self._process(ticket)
+            try:
+                self._reconcile_unregistered_alert(
+                    self._polled.get((ticket.repo.lower(), ticket.ticket_id), ticket)
+                )
+            except Exception as exc:
+                self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         finally:
             try:
                 self._drain_skipped_wakes(ticket)
@@ -868,6 +919,183 @@ class CommentsMixin:
             self.qa.follow(self._polled.get(key, ticket))
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+
+    def _reconcile_unregistered_alert(self, ticket: TrackedTicket) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        flag = (*key, UNREGISTERED_REVIEW)
+        stranded = self._stranded_verdicts(ticket)
+        with self._connect() as connection:
+            raised = _alert_raised_at(connection, key)
+        if not stranded:
+            if raised is not None:
+                self.clear_attention(ticket.repo, ticket.ticket_id, UNREGISTERED_REVIEW)
+            return
+        head = (ticket.current_head or "")[:12]
+        detail = (
+            f"Safe recovery: an approver may post /go to start one fresh independent review at {head}. "
+            "Leave every rejected verdict rejected; do not re-post, edit or replay one, or edit "
+            f"orch.db by hand. {len(stranded)} unregistered verdicts, no job pending: "
+        )
+        named = [
+            f"{comment.id}: {self._diagnose_unregistered(ticket, fields)}"
+            for comment, fields in stranded
+        ]
+        detail += _newest_within(named, _ALERT_CHARS - len(detail))
+        with self._connect() as connection:
+            created = attention.raise_flag(connection, flag, detail, self.queue.now())
+        if created and self.log is not None:
+            self.log(f"needs attention: {ticket.repo}#{ticket.ticket_id} {UNREGISTERED_REVIEW}")
+
+    def _stranded_verdicts(self, ticket: TrackedTicket) -> list[tuple[Comment, dict[str, str]]]:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            rejected = {
+                str(row["comment_id"])
+                for row in connection.execute(
+                    """
+                    SELECT comment_id FROM handled_comments
+                    WHERE repo = ? AND ticket_id = ? AND outcome = 'rejected-unregistered-verdict'
+                    """,
+                    key,
+                )
+            }
+        if len(rejected) < _STRANDED_AT:
+            return []
+        if (
+            ticket.current_head is None
+            or self._review_context(ticket)[0] != "review"
+            or self._is_stuck(ticket)
+        ):
+            return []
+        with self._connect() as connection:
+            if _pending_job(connection, key) or self.qa.awaits_report(connection, ticket):
+                return []
+        latest_handoff = self._latest_review_handoff(ticket)
+        stranded = []
+        for comment in sorted(ticket.comments, key=_comment_order):
+            if comment.edited_at is not None:
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if (
+                fields["kind"] != "verdict"
+                or _matching_head(fields.get("head") or "", ticket.current_head) is None
+                or not self._trusted_reviewer(ticket, comment, fields)
+            ):
+                continue
+            if comment.id in rejected:
+                stranded.append((comment, fields))
+            elif not _is_evidence_check_approve(fields):
+                outcome = self._handled_outcome(ticket, comment.id)
+                if outcome is None or (
+                    fields.get("verdict") == "APPROVE"
+                    and comment.id == latest_handoff
+                    and not outcome.startswith(_REJECTED_OUTCOMES)
+                ):
+                    return []
+        return stranded if len(stranded) >= _STRANDED_AT else []
+
+    def _resume_stranded_review(
+        self, ticket: TrackedTicket, comment: Comment
+    ) -> tuple[bool, str] | None:
+        head = ticket.current_head
+        state, completed_rounds = self._review_context(ticket)
+        if head is None or state != "review":
+            return None
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        review_round = completed_rounds + 1
+        dedupe_key = f"review-recover:{key[0]}#{key[1]}:{head}:r{review_round}"
+        with self._connect() as connection:
+            replayed = connection.execute(
+                "SELECT 1 FROM jobs WHERE dedupe_key = ? AND source_comment_id = ?",
+                (dedupe_key, comment.id),
+            ).fetchone()
+            alert = _alert_raised_at(connection, key)
+        if replayed is None:
+            if not self._stranded_verdicts(ticket):
+                return None
+            if review_round > self._effective_cap(ticket):
+                return True, "rejected-stranded-review-cap"
+            try:
+                self._require_cross_family_review(ticket, comment.id)
+            except RouteError as error:
+                self._reject_route(ticket, error)
+                return False, "stranded-review-route-rejected"
+            ticket = self._fresh_issue(ticket)
+            rebase = (
+                self._rebase_scope(ticket, comment, head, review_round) if review_round > 1 else None
+            )
+            fresh = self._fresh_ticket(ticket) or ticket
+            if fresh.merged or fresh.closed or fresh.current_head != head:
+                return None
+
+            def recover(connection: sqlite3.Connection) -> str | None:
+                held = connection.execute(
+                    "SELECT state, source_comment_id FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
+                ).fetchone()
+                if held is not None:
+                    if held["source_comment_id"] == comment.id:
+                        return "queued-stranded-review"
+                    if held["state"] in ("queued", "running"):
+                        return "stranded-review-already-queued"
+                    return "rejected-stranded-review-spent"
+                handled = connection.execute(
+                    "SELECT 1 FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                    (*key, comment.id),
+                ).fetchone()
+                # Another dispatcher that saw a newer head has cleared the alert this read relied on.
+                if handled is not None or _alert_raised_at(connection, key) != alert:
+                    return None
+                current = connection.execute(
+                    """
+                    SELECT generation FROM ticket_state
+                    WHERE repo = ? AND ticket_id = ?
+                      AND workflow_state = 'review' AND review_round = ? AND stuck = 0
+                    """,
+                    (*key, completed_rounds),
+                ).fetchone()
+                if (
+                    current is None
+                    or _pending_job(connection, key)
+                    or self.qa.awaits_report(connection, ticket)
+                ):
+                    return None
+                self._enqueue_step(
+                    connection,
+                    ticket,
+                    comment,
+                    JobRequest(
+                        repo=ticket.repo,
+                        ticket_id=ticket.ticket_id,
+                        action="review",
+                        recipient=ticket.factory.reviewer_harness,
+                        source_comment_id=comment.id,
+                        timeout_seconds=ticket.job_timeout_minutes * 60,
+                        generation=int(current["generation"]),
+                        head=head,
+                        detail=self._job_detail(
+                            ticket,
+                            action="review",
+                            head=head,
+                            round_number=review_round,
+                            instruction=comment.url or f"comment:{comment.id}",
+                            rebase=rebase,
+                            connection=connection,
+                        ),
+                    ),
+                    dedupe_key=dedupe_key,
+                )
+                return "queued-stranded-review"
+
+            outcome = locked_write(
+                self._connect, recover, site="_resume_stranded_review", ledger=self.lock_ledger
+            )
+            if outcome != "queued-stranded-review":
+                return None if outcome is None else (True, outcome)
+        self.qa.enqueue(ticket, comment, head=head, review_round=review_round)
+        return True, "queued-stranded-review"
 
     def _reconcile_mismatched_restart(self, ticket: TrackedTicket) -> None:
         try:
@@ -1131,6 +1359,7 @@ class CommentsMixin:
             or self._resume_after_blocked(ticket, comment)
             or self._resume_after_cap(ticket, comment)
             or self._resume_paused(ticket, comment)
+            or self._resume_stranded_review(ticket, comment)
         )
         if resumed is not None and resumed[1].startswith("rejected-"):
             self._wake_comment_problem(ticket, comment, "rejected", resumed[1])

@@ -4,10 +4,11 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 from urllib.parse import quote
 
 from lib import exposure, telemetry
+from lib.browser_stream import FrameStore
 from lib.qa_storage import Storage, StorageError, UploadLink
 from lib.redact import SECRET_NAME
 
@@ -323,6 +325,56 @@ class _EventStream:
             self._changed.notify_all()
 
 
+CHECKPOINT_KINDS = frozenset({"scenario", "browser", "assistant"})
+CHECKPOINT_NOTE_TEXT = 400
+
+
+@dataclass(frozen=True)
+class _SideRecord:
+    kind: str
+    fields: dict[str, Any]
+
+
+@dataclass
+class _PriorSideRecords:
+    slots: dict[int, _SideRecord] = field(default_factory=dict)
+    ids: set[str] = field(default_factory=set)
+    has_browser: bool = False
+    activity: list[str] = field(default_factory=list)
+
+
+def _scan_prior_side_records(log: telemetry.EventLog, cancel: threading.Event) -> _PriorSideRecords:
+    """The checkpoint and `LaneStream` records in a replay log. Records made from batches have no `id`."""
+    prior = _PriorSideRecords()
+    for path in (log.rotated, log.path):
+        try:
+            with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb") as lines:
+                info = os.fstat(lines.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                    continue
+                for line in lines:
+                    if cancel.is_set():
+                        return prior
+                    if (parsed := telemetry._parse_replay_dict(line)) is None:
+                        continue
+                    seq, _, record = parsed
+                    kind, ident = record.get("kind"), record.get("id")
+                    prior.has_browser |= kind == "browser"
+                    if not isinstance(ident, str) or not ident:
+                        continue
+                    if kind in ("browser", "assistant"):
+                        prior.ids.add(ident)
+                        if "scenario" not in record and isinstance(record.get("text"), str):
+                            prior.activity.append(record["text"])
+                        prior.slots[seq] = _SideRecord(
+                            kind, {name: value for name, value in record.items() if name not in ("seq", "ts", "kind")})
+                    elif kind == "scenario" and record.get("phase") == "end":
+                        prior.ids.add(ident)
+        except OSError:
+            continue
+    return prior
+
+
 def _close_logs(session: telemetry.Session) -> None:
     for log in (session.raw_log, session.replay):
         if log is not None:
@@ -338,7 +390,9 @@ class CloudRunFollower:
     `defer_session_until_batch`: nothing is written until the first valid batch
     arrives, so a run that uploads none leaves no row and no replay log.
 
-    `on_session_start`: runs once, after the session opens and before its first event is fed."""
+    `on_session_start`: runs once, after the session opens and before its first event is fed.
+
+    `activity_text`: how the runner's `activity` rewrites a message, to match one `LaneStream` already logged."""
 
     def __init__(
         self, storage: Storage, *, connect: telemetry.Connect, database: Path, job_id: str, attempt: int, bot: str,
@@ -346,7 +400,7 @@ class CloudRunFollower:
         upload_links: Iterable[UploadLink] = (), poll_interval: float = 1.0, max_batch_bytes: int = BATCH_MAX_BYTES,
         max_log_bytes: int = telemetry.MAX_LOG_BYTES, background: bool = True, parent_job_id: str | None = None,
         scenarios: Iterable[str] = (), defer_session_until_batch: bool = False,
-        on_session_start: Callable[[], None] | None = None,
+        on_session_start: Callable[[], None] | None = None, activity_text: Callable[[str], str] = str,
     ) -> None:
         if harness not in SUPPORTED_HARNESSES:
             raise ValueError("unsupported cloud harness")
@@ -369,6 +423,7 @@ class CloudRunFollower:
         self._scenarios = tuple(scenarios)
         self._defer_session = defer_session_until_batch
         self._on_session_start = on_session_start
+        self._activity_text = activity_text
         self._scrubber = CloudEventScrubber()
         for link in upload_links:
             self._scrubber.learn_upload_link(link)
@@ -385,6 +440,10 @@ class CloudRunFollower:
         self._cancel_scan = threading.Event()
         self._stream = _EventStream()
         self._session: telemetry.Session | None = None
+        self._frames: FrameStore | None = None
+        self._checkpoint_ids: set[str] = set()
+        self._side_slots: dict[int, _SideRecord] = {}
+        self._held_checkpoints: list[_SideRecord] = []
         self._consumer = threading.Thread(target=self._consume, daemon=True)
 
     def _warn(self, detail: str) -> None:
@@ -441,6 +500,7 @@ class CloudRunFollower:
             if session is not None:
                 session.stdout = None
                 session.watch_scenario_receipts(self._scenarios)
+                self._adopt_prior_side_records(session)
                 with self._session_lock:
                     if not self._no_new_session:
                         session.learn(self._scrubber.learned_env())
@@ -461,6 +521,135 @@ class CloudRunFollower:
             except Exception as exc:
                 self._warn(f"session start callback failed ({type(exc).__name__})")
         return session
+
+    def _adopt_prior_side_records(self, session: telemetry.Session) -> None:
+        """Re-emit an earlier writer's side records at their own seqs, so the replay log's catch-up still matches.
+
+        A transcript message `LaneStream` already logged is not logged again, once per logged copy."""
+        replay = session.replay
+        if replay is None or not replay.log.pending_reset or not session._load_prior_scenarios(replay):
+            return
+        prior = _scan_prior_side_records(replay.log, self._cancel_scan)
+        fill_scenario_slots = replay._fill_scenario_slots
+
+        def preview(text: str) -> str:
+            return replay.preview(self._scrubber.scrub_text(text)).strip()
+
+        logged = Counter(map(preview, prior.activity))
+
+        def already_logged(message: str) -> bool:
+            text = preview(self._activity_text(message))
+            if not logged[text]:
+                return False
+            logged[text] -= 1
+            return True
+
+        def fill_slots(now: float) -> None:
+            fill_scenario_slots(now)
+            while (record := self._side_slots.pop(replay.seq + 1, None)) is not None:
+                if replay._emit_one(now, record.kind, **record.fields) is None:
+                    return
+                fill_scenario_slots(now)
+            if replay.seq >= replay._catchup_seq:
+                self._release_checkpoints(replay, now)
+
+        with session._lock:
+            self._checkpoint_ids |= prior.ids
+            self._side_slots = prior.slots
+            session._has_browser |= prior.has_browser
+            replay._fill_scenario_slots = fill_slots
+            replay.already_logged = already_logged
+            fill_slots(session.clock())
+
+    def _release_checkpoints(self, replay: telemetry.Replay, now: float) -> None:
+        held, self._held_checkpoints = self._held_checkpoints, []
+        for record in held:
+            replay._emit_one(now, record.kind, **record.fields)
+
+    def record_checkpoint(
+        self, record_id: str, kind: str, *, scenario: str, result: str | None = None, text: str | None = None,
+        image: bytes | None = None,
+    ) -> bool:
+        """Add one lane checkpoint to the session's replay, once per `record_id` and once per scenario end.
+
+        False means it was not recorded: no session is open, the run has ended, a field is invalid or storing it failed.
+        Safe from any thread; only an unknown `kind` raises."""
+        if kind not in CHECKPOINT_KINDS:
+            raise ValueError("unknown checkpoint kind")
+        if (session := self._session) is None:
+            return False
+        try:
+            with session._lock:
+                if self._stop.is_set() or session._finished:
+                    return False
+                version = session._state_version
+                recorded = self._record_checkpoint(session, record_id, kind, scenario, result, text, image)
+                live_changed = session._state_version != version
+            session._drain_replay()
+            if live_changed:
+                session._coalesce_live_flush()
+            return recorded
+        except Exception as exc:
+            self._warn(f"checkpoint skipped ({type(exc).__name__})")
+            return False
+
+    def _record_checkpoint(
+        self, session: telemetry.Session, record_id: str, kind: str, scenario: str, result: str | None,
+        text: str | None, image: bytes | None,
+    ) -> bool:
+        if not (isinstance(record_id, str) and record_id and isinstance(scenario, str)
+                and telemetry.SCENARIO_ID.fullmatch(scenario)):
+            return False
+        if record_id in self._checkpoint_ids or (kind == "scenario" and (scenario, "end") in session._scenarios):
+            return True
+        replay, now = session.replay, session.clock()
+        fields: dict[str, Any] = {}
+        if kind == "scenario":
+            fields = {"id": scenario, "phase": "end"}
+            if result is not None:
+                fields["result"] = session.scrub(self._scrubber.scrub_text(result))
+            session._scenarios.add((scenario, "end"))
+        elif kind == "browser":
+            if replay is not None:
+                if not isinstance(image, bytes) or not image:
+                    return False
+                frame_id = self._frame_store(session, replay).add(
+                    image, now, url="", title=scenario, action="checkpoint", key_moment=True)
+                if frame_id is None:
+                    return False
+                fields = {"frame_id": frame_id, "url": "", "action": "checkpoint", "key_moment": True,
+                          "scenario": scenario, "id": record_id}
+            if not session._has_browser:
+                session._has_browser = True
+                session._state_version += 1
+        else:
+            if not isinstance(text, str):
+                return False
+            if replay is not None:
+                note = replay.scrub(self._scrubber.scrub_text(text), CHECKPOINT_NOTE_TEXT)
+                fields = {"text": note, "scenario": scenario, "id": record_id}
+                summary = session.summary
+                if note and summary.live is not None and summary._activity is None:
+                    summary._activity = ({}, note)
+                    session._state_version += 1
+        self._checkpoint_ids.add(record_id)
+        if replay is not None:
+            if replay.seq < replay._catchup_seq:
+                self._held_checkpoints.append(_SideRecord(kind, fields))
+            else:
+                replay.emit(now, kind, **fields)
+        return True
+
+    def _frame_store(self, session: telemetry.Session, replay: telemetry.Replay) -> FrameStore:
+        if self._frames is None:
+            target = telemetry.ReplayTarget(replay.log.path.parent, replay.log.shared_root)
+            self._frames = FrameStore(target, session.scrub, self._warn, resume=True)
+        return self._frames
+
+    def _close_frames(self, session: telemetry.Session) -> None:
+        with session._lock:
+            if self._frames is not None:
+                self._frames.close()
 
     def _consume(self) -> None:
         session = self._session
@@ -603,6 +792,7 @@ class CloudRunFollower:
             self._no_new_session = True
             session = self._session
         if session is None:
+            self._cancel_scan.set()
             if ingest.is_alive():
                 self._warn(f"no batch read after {timeout:g}s")
             return False
@@ -610,10 +800,14 @@ class CloudRunFollower:
         if self._consumer.is_alive():
             self._warn(f"events still unread after {timeout:g}s")
             self._abort_reader(session, min(timeout, 2.0))
-        if self._turns is not None:
-            with session._lock:
+        with session._lock:
+            if self._turns is not None:
                 session.summary.turns = self._turns
+            if self._held_checkpoints and session.replay is not None:
+                self._warn("the replay log never caught up; the newest checkpoints may be missing")
+                self._release_checkpoints(session.replay, session.clock())
         session.finish(code, reason)
+        self._close_frames(session)
         return session.final_written
 
     def close(self, timeout: float = 2.0) -> None:
@@ -624,6 +818,9 @@ class CloudRunFollower:
             self._stop.set()
             self._no_new_session = True
             session = self._session
-        if session is not None:
-            self._abort_reader(session, timeout)
-            _close_logs(session)
+        if session is None:
+            self._cancel_scan.set()
+            return
+        self._abort_reader(session, timeout)
+        _close_logs(session)
+        self._close_frames(session)

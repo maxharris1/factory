@@ -366,8 +366,8 @@ def _cloud_row(cloud: dict) -> str:
 def working_now(snapshot: dict) -> str:
     devices, wakes = slots.lane_devices(snapshot)
     cloud = slots.cloud_dev_lane(snapshot)
-    rows = [_device_row(snapshot, device, index) for index, device in enumerate(devices)]
-    rows.append(_cloud_row(cloud))
+    rows = [_cloud_row(cloud)]
+    rows.extend(_device_row(snapshot, device, index) for index, device in enumerate(devices))
     if wakes:
         rows.append(
             '<div class="fl-dev" data-device="grok-wakes"><div class="fl-dhead"><span class="fl-dname">'

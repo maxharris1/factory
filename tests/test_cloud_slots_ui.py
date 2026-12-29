@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -24,6 +25,13 @@ from tests.test_dashboard_floor import FLOOR_PAGE, _run_page, _work
 from tests.test_dashboard_story import QUEUED, RUNNING, STORY_HARNESS, STORY_IDS, _query
 
 NOW = 1765001000.0
+
+
+def _cloud_chunk(work: str) -> str:
+    """The Cloud box, which is the first row of Working now."""
+    rows = re.findall(r'<div class="fl-dev[^"]*"[^>]*data-device="([^"]+)"', work)
+    assert rows[0] == "cloud" and rows[1] not in ("grok-wakes", "ci", "qa"), rows
+    return work.split('id="fl-cloud"', 1)[1].split('<div class="fl-dev', 1)[0]
 
 
 def _seed_cloud_and_local_db(tmp_path: Path) -> Path:
@@ -171,7 +179,7 @@ def test_floor_cloud_working_box_visibility_and_ssr_js_parity(tmp_path: Path) ->
         assert '<span class="chip muted">STANDBY</span>' in work
         assert "<span>0 / 4 slots</span>" in work
         assert 'href="accounts.html#mc-venue"' in work
-        cloud_chunk = work.split('id="fl-cloud"', 1)[1].split('<div class="fl-dev fl-ci"', 1)[0]
+        cloud_chunk = _cloud_chunk(work)
         assert 'class="tile ' not in cloud_chunk
 
     # 2. Setting a per-ticket Cloud override, fleet dev role > 0%, or per-repo dev role > 0%
@@ -206,7 +214,7 @@ def test_floor_cloud_working_box_visibility_and_ssr_js_parity(tmp_path: Path) ->
         assert 'data-device="cloud"' in work
         assert "<span>0 / 4 slots</span>" in work
         assert work.index('id="fl-cloud"') < work.index('id="fl-ci"')
-        cloud_chunk = work.split('id="fl-cloud"', 1)[1].split('<div class="fl-dev fl-ci"', 1)[0]
+        cloud_chunk = _cloud_chunk(work)
         assert cloud_chunk.count('class="tile empty free"') == 4
 
     # 3. Live running cloud dev job renders inside #fl-cloud (NOT pc, NOT grok-wakes) with cloud badge & SSR/JS parity!
@@ -243,7 +251,7 @@ def test_floor_cloud_working_box_visibility_and_ssr_js_parity(tmp_path: Path) ->
         assert "<span>1 / 4 slots · 1 queued</span>" in work
         assert '<span class="chip fl-cloud-chip">CLOUD</span>' in work
         assert '<span class="chip cloud-chip">☁ cloud</span>' in work
-        cloud_chunk = work.split('id="fl-cloud"', 1)[1].split('<div class="fl-dev fl-ci"', 1)[0]
+        cloud_chunk = _cloud_chunk(work)
         assert cloud_chunk.count('<a class="tile ') == 1
         assert cloud_chunk.count('class="tile empty free"') == 3
         assert 'class="tile claude cloud' in cloud_chunk
@@ -364,7 +372,7 @@ def test_cloud_box_respects_local_only_killswitch_int_parity_css_order_and_qa_gu
         _run_page(tmp_path / "fl_local", fleet_local, "floor", ["fl-work"])["html"]["fl-work"],
     ):
         assert '<span class="chip muted">PAUSED</span>' in work
-        assert 'class="tile empty free"' not in work.split('id="fl-cloud"', 1)[1].split('<div class="fl-dev fl-ci"', 1)[0]
+        assert 'class="tile empty free"' not in _cloud_chunk(work)
 
     # 2. Per-repo policy="local-only" keeps #fl-cloud in STANDBY even when repo role > 0.
     repo_local = copy.deepcopy(base)

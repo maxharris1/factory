@@ -30,6 +30,8 @@ class Lane:
     model: str | None
     commits: tuple[str, ...] = ()
     model_params: tuple[tuple[str, str], ...] = ()
+    # The brief without optional extras. A runner sends it when ``brief`` is over its own message limit.
+    smaller_brief: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

@@ -243,7 +243,8 @@ def _validate_plan(plan: object, now: object) -> tuple[LaunchPlan, Lane, LaunchT
     for value in (lane.lane_id, lane.repo, lane.base_ref, lane.environment_name, plan.account, plan.branch):
         if not _header_value(value):
             raise _fail("invalid-plan")
-    if not isinstance(lane.brief, str) or not lane.brief.strip():
+    briefs = (lane.brief,) if lane.smaller_brief is None else (lane.brief, lane.smaller_brief)
+    if not all(isinstance(brief, str) and brief.strip() for brief in briefs):
         raise _fail("invalid-plan")
     cwd = _clean_abs_path(plan.cwd)
     if cwd is None or str(cwd.resolve(strict=False)) != plan.cwd:
@@ -295,6 +296,15 @@ def _validate_plan(plan: object, now: object) -> tuple[LaunchPlan, Lane, LaunchT
 
 
 def _assignment(plan: LaunchPlan, lane: Lane, limit: int) -> bytes:
+    payload = _encoded_assignment(plan, lane, lane.brief)
+    if len(payload) > limit and lane.smaller_brief is not None:
+        payload = _encoded_assignment(plan, lane, lane.smaller_brief)
+    if len(payload) > limit:
+        raise _fail("assignment-size")
+    return payload
+
+
+def _encoded_assignment(plan: LaunchPlan, lane: Lane, brief: str) -> bytes:
     kind = "base" if plan.head == plan.trusted_base else "head"
     text = "\n".join(
         (
@@ -308,14 +318,12 @@ def _assignment(plan: LaunchPlan, lane: Lane, limit: int) -> bytes:
             "Before any other step, run `git rev-parse HEAD` in the checkout and stop unless it prints the tested commit.",
             "Never push, upload a branch, transfer a session or continue another session.",
             _BRIEF_SEPARATOR,
-            lane.brief,
+            brief,
         )
     )
     payload = text.encode("utf-8", errors="replace")
     if payload.decode("utf-8") != text:
         raise _fail("assignment")
-    if len(payload) > limit:
-        raise _fail("assignment-size")
     return payload
 
 

@@ -92,6 +92,7 @@
 .mc-m-trouble>summary::-webkit-details-marker{display:none}
 .mc-m-trouble>summary:hover{color:var(--text)}
 .mc-m-trouble[open]>summary{color:var(--text);margin-bottom:8px}
+.mc-m-off{margin-top:14px}
 .mc-m-trouble-body{display:flex;flex-direction:column;gap:10px;padding:10px 12px;background:var(--dim);border:1px solid var(--line)}
 .mc-m-trouble-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
 .mc-m-hint{flex:1 1 180px;font:12px/1.45 var(--sans);color:var(--muted)}

@@ -1,6 +1,7 @@
 import contextlib
 import json
 import shutil
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -11,8 +12,16 @@ from types import SimpleNamespace
 import pytest
 
 from lib import cloud_telemetry as cloud
-from lib import telemetry
+from lib import qa_cloud, telemetry
+from lib.browser_stream import FrameStore
 from lib.qa_storage import UploadLink
+from tests import test_cloud_telemetry as parity
+from tests import test_qa_cloud as qa
+from tests.test_cloud_telemetry import s3 as s3
+from tests.test_qa_grok_cli_worker import (
+    cloud_worker as cloud_worker, fake_cli as fake_cli, git_fixture as git_fixture, ready as ready,
+    signed_cursor_lab as signed_cursor_lab, work_root as work_root,
+)
 
 LANE, QA_JOB = "lane-1", "qa-job"
 ARTIFACTS = "qa/demo/run-1/lane-1/"
@@ -78,6 +87,9 @@ class QaHost:
 
     def records(self):
         return [json.loads(line) for line in (self.replay / "stream.jsonl").read_text().splitlines()]
+
+    def frames(self):
+        return sorted(path.name for path in (self.replay / "browser" / "frames").iterdir())
 
     def texts(self):
         return [record["text"] for record in self.records() if record["kind"] == "assistant"]
@@ -311,3 +323,374 @@ def test_qa_follower_contains_a_failed_deferred_start(host, monkeypatch):
     assert (follower.poll_once(), follower.has_session, follower.finish(0)) == (0, False, False)
     assert len([line for line in host.log if "not started (OSError)" in line]) == 1
     assert "/private" not in "".join(host.log)
+
+
+def check(follower, sid, *, result="pass", note="looks right"):
+    return [
+        follower.record_checkpoint(sid, "scenario", scenario=sid, result=result),
+        follower.record_checkpoint(f"{sid}/frame", "browser", scenario=sid, image=f"png {sid}".encode()),
+        follower.record_checkpoint(f"{sid}/note", "assistant", scenario=sid, text=note),
+    ]
+
+
+def outline(records):
+    names = {"scenario": "id", "browser": "frame_id", "assistant": "text", "tool_start": "title"}
+    return [(item["seq"], item["kind"], item[names[item["kind"]]]) for item in records]
+
+
+def test_qa_follower_checkpoints_share_one_seq(host):
+    storage, secret = LaneStorage(), SIGNED.format("note")
+    follower = host.started(storage, defer_session_until_batch=True, scenarios=("s-1", "s-2"))
+    follower.learn_url(secret)
+    assert check(follower, "s-1") == [False] * 3
+    storage.put(1, said("Opening the app"))
+    assert follower.poll_once() == 1
+    assert check(follower, "s-1", result=f"pass {secret}", note=f"saw {secret} " + "y" * 900) == [True] * 3
+    follower.flush()
+    live = host.row()
+    assert (live["has_browser"], live["events"]) == (1, 1)
+    assert live["live_activity"].startswith(f"saw {telemetry.HIDDEN} yyy")
+
+    storage.put(2, claude_write("t1", "/work/s-1/after-screenshot.png"),
+                claude_write("t2", "/work/s-2/after-screenshot.png"))
+    assert follower.poll_once() == 2
+    assert check(follower, "s-1") == [True] * 3
+    assert check(follower, "s-2", note="second") == [True] * 3
+    assert follower.record_checkpoint("other", "scenario", scenario="s-2", result="fail")
+    storage.put(4, said("Done"), turns=3)
+    assert follower.poll_once() == 1
+    frames = follower._frames
+    assert frames._fd >= 0
+    assert follower.finish(0, "finished")
+    assert frames._fd == -1
+    assert check(follower, "s-3") == [False] * 3
+
+    records = host.records()
+    assert [record["seq"] for record in records] == list(range(1, len(records) + 1))
+    assert [(item["kind"], item.get("id")) for item in records if item["kind"] not in ("tool_start", "tool_end")] == [
+        ("assistant", None), ("scenario", "s-1"), ("browser", "s-1/frame"), ("assistant", "s-1/note"),
+        ("scenario", "s-2"), ("browser", "s-2/frame"), ("assistant", "s-2/note"), ("assistant", None)]
+    scenario, browser, note = records[1:4]
+    assert (scenario["phase"], scenario["result"]) == ("end", f"pass {telemetry.HIDDEN}")
+    assert {name: browser[name] for name in ("frame_id", "url", "action", "key_moment", "scenario")} == {
+        "frame_id": "000001", "url": "", "action": "checkpoint", "key_moment": True, "scenario": "s-1"}
+    assert note["scenario"] == "s-1" and note["text"].startswith(f"saw {telemetry.HIDDEN} yyy")
+    assert len(note["text"]) <= cloud.CHECKPOINT_NOTE_TEXT
+    assert host.frames() == ["000001.jpg", "000002.jpg"]
+    assert (host.replay / "browser" / "frames" / "000001.jpg").read_bytes() == b"png s-1"
+
+    row = host.row()
+    assert (row["events"], row["turns"], row["files_touched"], row["has_browser"]) == (4, 3, 2, 1)
+    assert json.loads(row["tool_calls"]) == {"Write": 2}
+    assert row["live_activity"] == "Editing"
+    assert "uploads.invalid" not in json.dumps([records, row, live, host.log])
+
+
+def test_qa_follower_checkpoints_refuse_bad_fields(host):
+    follower = host.started(LaneStorage())
+    record = follower.record_checkpoint
+    with pytest.raises(ValueError):
+        record("x", "tool_start", scenario="s-1")
+    assert not any([
+        record("", "scenario", scenario="s-1"), record("x", "scenario", scenario="../s-1"),
+        record("x", "browser", scenario="s-1"), record("x", "browser", scenario="s-1", image=b""),
+        record("x", "assistant", scenario="s-1"),
+    ])
+    assert host.records() == [] and not (host.replay / "browser").exists()
+    assert record("x", "assistant", scenario="s-1", text="now valid")
+    frames_dir = host.replay / "browser"
+    frames_dir.write_text("in the way")
+    assert record("y", "browser", scenario="s-1", image=b"png") is False
+    assert [line for line in host.log if "frame store off" in line]
+    follower.close()
+    assert record("z", "assistant", scenario="s-1", text="late") is False
+    assert host.texts() == ["now valid"]
+
+
+def test_qa_follower_checkpoints_counters_mode_stores_no_text(host):
+    storage = LaneStorage()
+    follower = host.started(storage, environ={"ORCH_TELEMETRY": "counters"})
+    storage.put(1, said("one"))
+    assert follower.poll_once() == 1
+    assert check(follower, "s-1", note="private words") == [True] * 3
+    assert follower.finish(0)
+    row = host.row()
+    assert (row["has_browser"], row["events"], row["live_activity"]) == (1, 1, None)
+    assert not list((host.root / "qa").iterdir())
+    assert "private words" not in json.dumps([row, host.log])
+
+
+def test_qa_follower_checkpoints_race_batches(host):
+    storage = LaneStorage()
+    follower = host.started(storage, background=True, poll_interval=0.001)
+    scenarios = [f"s-{n}" for n in range(1, 31)]
+    stored, ready = [], threading.Barrier(3)
+
+    def record(part):
+        ready.wait(10)
+        for sid in part:
+            stored.extend(check(follower, sid))
+
+    writers = [threading.Thread(target=record, args=(part,)) for part in (scenarios[::2], scenarios[1::2])]
+    for writer in writers:
+        writer.start()
+    ready.wait(10)
+    for n in range(1, 61):
+        storage.put(n, said(f"batch {n}"))
+    for writer in writers:
+        writer.join(30)
+    assert follower.finish(0, timeout=30)
+
+    records = host.records()
+    assert [record["seq"] for record in records] == list(range(1, 60 + 3 * 30 + 1))
+    assert stored == [True] * 90
+    assert [text for text in host.texts() if text.startswith("batch")] == [f"batch {n}" for n in range(1, 61)]
+    assert sorted(item["id"] for item in records if item["kind"] == "scenario") == sorted(scenarios)
+    assert sorted(item["frame_id"] for item in records if item["kind"] == "browser") == [
+        f"{n:06d}" for n in range(1, 31)]
+    assert (host.row()["events"], host.row()["has_browser"]) == (60, 1)
+
+
+@pytest.mark.parametrize("max_log_bytes", [telemetry.MAX_LOG_BYTES, 1200], ids=["whole", "rotated"])
+def test_qa_follower_restart_keeps_checkpoint_slots(host, max_log_bytes):
+    def stored():
+        rotated = host.replay / "stream.jsonl.1"
+        return [json.loads(line) for line in rotated.read_text().splitlines()] + host.records()
+
+    storage, options = LaneStorage(), dict(max_log_bytes=max_log_bytes, scenarios=("s-1",))
+    first = host.started(storage, **options)
+    assert first.record_checkpoint("s-9/note", "assistant", scenario="s-9", text="before any batch")
+    storage.put(1, said("one"), claude_write("t1", "/work/s-1/after-screenshot.png"))
+    storage.put(3, said("two"))
+    first.poll_once()
+    check(first, "s-1")
+    storage.put(4, said("three"), claude_write("t2", "/work/notes.md"))
+    first.poll_once()
+    check(first, "s-2", note=f"has {telemetry.HIDDEN}")
+    first.flush()
+    before_row = host.row()
+    first.close()
+    assert first._frames._fd == -1
+    (host.replay / "stream.jsonl.1").touch()
+    before = stored()
+    assert (max_log_bytes == 1200) == ((host.replay / "stream.jsonl.1").stat().st_size > 0)
+    assert [record["seq"] for record in before] == list(range(1, len(before) + 1))
+
+    second = host.started(storage, **options)
+    assert check(second, "s-1") == check(second, "s-2") == [True] * 3
+    assert second.record_checkpoint("s-9/note", "assistant", scenario="s-9", text="again")
+    assert check(second, "s-3", note="during catch-up") == [True] * 3
+    assert stored() == before
+    assert len(second._held_checkpoints) == 3
+    assert second.poll_once() == 5
+    assert not second._held_checkpoints
+    storage.put(6, said("four"))
+    assert second.poll_once() == 1
+    assert second.finish(0, "finished")
+
+    after = stored()
+    assert after[:len(before)] == before
+    assert outline(after[len(before):]) == [
+        (len(before) + 1, "scenario", "s-3"), (len(before) + 2, "browser", "000003"),
+        (len(before) + 3, "assistant", "during catch-up"), (len(before) + 4, "assistant", "four")]
+    assert host.frames() == ["000001.jpg", "000002.jpg", "000003.jpg"]
+    row = host.row()
+    assert (before_row["events"], before_row["files_touched"], before_row["has_browser"]) == (5, 2, 1)
+    assert (row["events"], row["files_touched"], row["has_browser"]) == (6, 2, 1)
+    assert json.loads(row["tool_calls"]) == json.loads(before_row["tool_calls"]) == {"Write": 2}
+
+    third = host.started(storage, **options)
+    third.poll_once()
+    assert third._session.row(None, finished=False)["has_browser"] == 1
+    third.close()
+
+
+def test_qa_follower_restart_mid_batch_reads_checkpoint_before_its_batch(host):
+    storage = LaneStorage()
+    first = host.started(storage)
+    storage.put(1, said("one"))
+    first.poll_once()
+    check(first, "s-1")
+    storage.put(2, said("two"))
+    first.poll_once()
+    first.close()
+    before = host.records()
+    late = storage.objects.popitem()
+
+    second = host.started(storage)
+    assert second.poll_once() == 1
+    assert second.record_checkpoint("s-2/note", "assistant", scenario="s-2", text="new")
+    assert host.records() == before
+    storage.objects.update([late])
+    assert second.poll_once() == 1
+    assert outline(host.records()[len(before):]) == [(6, "assistant", "new")]
+    assert second.finish(0)
+    assert host.records()[:len(before)] == before
+
+
+def test_qa_follower_warns_when_catch_up_never_ends(host):
+    storage = LaneStorage()
+    first = host.started(storage)
+    storage.put(1, said("one"), said("two"), said("three"))
+    first.poll_once()
+    first.close()
+    before = host.records()
+    storage.objects.clear()
+    second = host.started(storage)
+    assert second.record_checkpoint("s-1/note", "assistant", scenario="s-1", text="new")
+    assert second.finish(0)
+    assert host.records() == before
+    assert [line for line in host.log if "never caught up" in line]
+
+
+def test_qa_follower_adopts_lane_stream_records(host):
+    target = telemetry.replay_target(LANE, "qa", host.state, {"ORCH_REPLAY_ROOT": str(host.root)})
+    scrub = telemetry.Scrubber({})
+    legacy = telemetry.Replay(
+        telemetry.EventLog(target.directory / telemetry.REPLAY_LOG_NAME, log=host.log.append, records=True,
+                           shared_root=target.shared_root), scrub)
+    frames = FrameStore(target, scrub, host.log.append)
+    legacy.emit(1.0, "assistant", text="activity", id="cursor-entry")
+    legacy.emit(2.0, "scenario", id="s-1", phase="end", result="pass")
+    frame_id = frames.add(b"old png", 3.0, url="", title="s-1", action="checkpoint", key_moment=True)
+    legacy.emit(3.0, "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True, scenario="s-1",
+                id="s-1/frame")
+    legacy.emit(4.0, "assistant", text="old note", scenario="s-1", id="s-1/note")
+    frames.close()
+    legacy.close()
+    before = host.records()
+    assert outline(before) == [
+        (1, "assistant", "activity"), (2, "scenario", "s-1"), (3, "browser", "000001"), (4, "assistant", "old note")]
+
+    storage = LaneStorage()
+    follower = host.started(storage, defer_session_until_batch=True, scenarios=("s-1", "s-2"))
+    storage.put(1, said("one"), claude_write("t1", "/work/s-1/after-screenshot.png"))
+    assert follower.poll_once() == 2
+    assert check(follower, "s-1") == [True] * 3
+    assert host.row()["has_browser"] == 1
+    assert follower.record_checkpoint("s-2/frame", "browser", scenario="s-2", image=b"new png")
+    storage.put(3, said("two"))
+    assert follower.poll_once() == 1
+    assert follower.finish(0)
+
+    records = host.records()
+    assert records[:4] == before
+    assert [record["seq"] for record in records] == list(range(1, len(records) + 1))
+    assert [record["kind"] for record in records[4:]] == ["assistant", "tool_start", "browser", "assistant"]
+    assert records[6]["frame_id"] == "000002"
+    assert host.frames() == ["000001.jpg", "000002.jpg"]
+    assert (host.replay / "browser" / "frames" / "000001.jpg").read_bytes() == b"old png"
+    row = host.row()
+    assert (row["events"], row["files_touched"], json.loads(row["tool_calls"])) == (3, 1, {"Write": 1})
+
+
+@pytest.fixture
+def no_rest(monkeypatch):
+    connect = socket.socket.connect
+
+    def loopback_only(sock, address):
+        assert address[0] == "127.0.0.1", address
+        return connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", loopback_only)
+
+
+def launch_cloud_lane(request, tmp_path, runner, personal_cli, environ):
+    if personal_cli:
+        lab, _restart = request.getfixturevalue("signed_cursor_lab")
+    else:
+        lab = qa._signed_lab(tmp_path, runner)
+    lab.silent.add((0, 1))
+    lab.worker.environ = environ
+    lab.enqueue(ids=1, runner=runner, head=lab.current_head)
+    lab.tick()
+    if personal_cli:
+        (sent,) = request.getfixturevalue("cloud_worker").cli.invocations()
+        return lab, sent["stdin"]
+    (launched,) = lab.launched()
+    return lab, launched.brief
+
+
+def collect(s3, tmp_path, config, transcript, hooks):
+    box = (parity.CursorSandbox if config["harness"] == "cursor" else parity.Sandbox)(tmp_path, s3)
+    s3.job_id, s3.attempt, s3.prefix = config["job_id"], config["attempt"], config["prefix"]
+    box.settings |= config | {"url": s3.url}
+    box.config.write_text(json.dumps(box.settings))
+    path = box.write(*transcript, session="parity/parity" if hooks else "one")
+    hook = parity.CursorHook(tmp_path / "hook", config=box.config)
+    shared = {"conversation_id": "parity", "generation_id": "gen-1", "transcript_path": str(path)}
+    for event, payload in hooks:
+        hook.fire(event, shared | payload)
+    assert box.collector().pump()
+
+
+class OpenStream(qa._BlockingStream):
+    def __init__(self, raw):
+        self.release, self.drained = threading.Event(), threading.Event()
+        super().__init__(self.release, initial=raw)
+
+    def readline(self, limit=-1):
+        if self._initial.tell() == len(self._initial.getbuffer()):
+            self.drained.set()
+        return super().readline(limit)
+
+
+def live_lane(lab, root):
+    with lab.run.queue.connect() as connection:
+        (lane,) = map(dict, connection.execute("SELECT * FROM qa_lanes"))
+        (row,) = map(dict, connection.execute("SELECT * FROM job_telemetry"))
+    stream = root / "qa" / lane["lane_id"] / "stream.jsonl"
+    return lane, row, [json.loads(line) for line in stream.read_text().splitlines()]
+
+
+@pytest.mark.parametrize(("runner", "personal_cli"), [
+    ("claude-cloud", False), ("cursor-cloud", False), ("cursor-cloud", True),
+], ids=["claude-cloud", "cursor-cloud", "cursor-cli"])
+def test_cloud_qa_lane_matches_local_lane_live(request, tmp_path, monkeypatch, host, s3, runner, personal_cli):
+    harness, environ = runner.removesuffix("-cloud"), {telemetry.REPLAY_ROOT_ENV: str(host.root)}
+    if harness == "claude":
+        (printed, transcript), hooks = parity._claude_strict_parity_fixtures(), []
+    else:
+        printed, hooks, transcript = parity._cursor_strict_parity_fixtures()
+    for name in ("cloud", "local", "box"):
+        (tmp_path / name).mkdir()
+
+    clock = parity._install_session_clock(monkeypatch)
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_POLL_TIMEOUT", 10)
+    lab, brief = launch_cloud_lane(request, tmp_path / "cloud", runner, personal_cli, environ)
+    config = qa._collector_config(brief)
+    assert "x-amz-signature" in config["fields"]
+    collect(s3, tmp_path / "box", config, transcript, hooks)
+    lab.storage.objects.update(s3.objects)
+    lab.tick()
+
+    monkeypatch.setattr(qa_cloud, "_LOCAL_DOCKER_TELEMETRY_COMMAND", cloud._HARNESS_COMMANDS[harness])
+    clock.reset()
+    stream = OpenStream(printed)
+    local = qa._LocalDockerLab(
+        tmp_path / "local", qa._FakeLocalDockerRunner(lambda _agent: qa._FakeLogProc(stream)), environ=environ)
+    local.silent.add((0, 1))
+    local.enqueue(ids=1, runner="local-docker")
+    try:
+        local.tick()
+        assert stream.drained.wait(10)
+        local.tick()
+        sides = [live_lane(side, host.root) for side in (lab, local)]
+    finally:
+        stream.release.set()
+
+    for lane, row, records in sides:
+        assert (lane["state"], row["finished_at"]) == ("running", None)
+        assert (row["job_id"], row["parent_job_id"]) == (lane["lane_id"], lane["job_id"])
+        assert (row["bot"], row["harness"]) == ("qa", harness)
+        assert [record["seq"] for record in records] == list(range(1, len(records) + 1))
+    (_, cloud_row, cloud_records), (_, local_row, local_records) = sides
+    assert not any(batch.header.final for batch in s3.batches())
+    assert cloud_row["events"] == len(s3.seqs())
+    assert {"thinking", "assistant", "tool_start", "tool_end", "plan", "subagent"} <= {
+        record["kind"] for record in cloud_records}
+    assert parity.parity_view(cloud_row, cloud_records) == parity.parity_view(local_row, local_records)
+
+    published = json.dumps([cloud_row, cloud_records, lab.logs])
+    signed = [config["url"], *(config["fields"][name] for name in ("policy", "x-amz-credential", "x-amz-signature"))]
+    assert not [value for value in signed if value in published]

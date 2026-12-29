@@ -80,6 +80,7 @@ from lib.feeder.store import (
     split_undecided,
 )
 from lib.feeder.template import (
+    HELD_MARKER,
     ORCHESTRATOR,
     Defect,
     IntakeIssue,
@@ -95,6 +96,7 @@ from lib.feeder.template import (
     _stack_line,
     _start_commit_message,
     _ticket_name,
+    held_note,
     parse_intake,
 )
 from lib.feeder_gates import (
@@ -293,6 +295,8 @@ class GitHubIntake(Protocol):
 
     def read_followup_issue(self, repo: str, number: int) -> FollowupIssueSnapshot: ...
 
+    def issue_has_marker(self, repo: str, number: int, marker: str) -> bool: ...
+
     def open_labelled(self, repo: str, label: str) -> Sequence[IssueRecord]: ...
 
     def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str: ...
@@ -474,10 +478,16 @@ def _state_write(
     return _StateWrite(state, error, reason, candidate.issue.repo.lower(), candidate.issue.key)
 
 
+def _logged_error(exc: Exception) -> str:
+    summary = getattr(exc, "stderr_summary", None)
+    return safe_ship_error(exc) + (f" (stderr: {summary})" if summary else "")
+
+
 class _Held(Exception):
-    def __init__(self, wait: Wait):
+    def __init__(self, wait: Wait, pull: int | None = None):
         super().__init__(wait.reason)
         self.wait = wait
+        self.pull = pull  # the ticket's open PR, when the feed found one
 
 
 class _SplitParent(Exception):
@@ -550,6 +560,7 @@ class Feeder:
         self._base_notes: set[tuple[str, int, str, str, str]] = set()
         self._assignee_notes: set[tuple[str, str, tuple[str, ...]]] = set()
         self._main_fix_notes: set[tuple[str, int]] = set()
+        self._held_notes: set[tuple[str, int]] = set()
         self._shared = frozenset(project.repo.lower() for project in config.projects if project.shared_repo)
         self._not_ours: dict[tuple[str, str], str] = {}  # this poll's held tickets, and why
         self._unread: set[str] = set()  # repos whose intake this poll could not list
@@ -650,6 +661,7 @@ class Feeder:
         waiting = 0
         blocked = 0
         blocked_on: list[tuple[_Candidate, Wait]] = []
+        held_pulls: dict[Ref, int] = {}
         busy = {candidate.ref.repo for candidate in candidates} if paused else set()
         errors = read_errors + stop_errors + target_errors + parent_errors + map_errors + recovery.errors
         if not gate_read:
@@ -726,6 +738,8 @@ class Feeder:
                 if accepted_go is None:
                     holds.drop(candidate.ref)
                     writes.append(_state_write(candidate, "waiting-blocked", reason=held.wait.reason))
+                    if held.pull is not None:
+                        held_pulls[candidate.ref] = held.pull
                 for h in affected:
                     room[h] += 1
                 blocked += 1
@@ -753,7 +767,7 @@ class Feeder:
                 writes.append(_state_write(candidate, "error", error=safe_ship_error(exc)))
                 self.log(
                     f"feeder: {candidate.issue.repo}#{candidate.issue.key} "
-                    f"not fed yet: {safe_ship_error(exc)}"
+                    f"not fed yet: {_logged_error(exc)}"
                 )
                 continue
             if ref is None:
@@ -777,6 +791,7 @@ class Feeder:
                 )
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} shares {shares}")
         self._set_states(writes)
+        errors += self._note_held(candidates, writes, held_pulls)
         if gate_read:
             self._sync_idle(blocked_on, busy, read_repos, now)
         natural_queued, natural_errors = (0, 0) if paused else self._feed_natural_intake(contexts)
@@ -791,6 +806,54 @@ class Feeder:
             refused=len(refused),
             natural_queued=natural_queued,
         )
+
+    def _note_held(
+        self, candidates: Sequence[_Candidate], writes: Sequence[_StateWrite], held_pulls: Mapping[Ref, int]
+    ) -> int:
+        parked = {(w.repo, w.issue): w.reason for w in writes if w.state == "waiting-blocked"}
+        errors = 0
+        for candidate in candidates:
+            issue, repo = candidate.issue, candidate.project.repo
+            reason = parked.get((issue.repo.lower(), issue.key))
+            if reason is None:
+                continue
+            number = None
+            try:
+                number = held_pulls.get(candidate.ref) or self._begun_pull(candidate)
+                if number is None or (repo, number) in self._held_notes:
+                    continue
+                if self.github.pull_state(repo, number) != "open":
+                    continue
+                body = self.github.pull_body(repo, number) if candidate.project.shared_repo else None
+                with self.write_scope(issue.repo, issue=issue.key, body=body):
+                    self.github.post_issue_comment_once(repo, number, held_note(reason), HELD_MARKER)
+            except (ForeignTicketError, _Held):
+                continue
+            except Exception as exc:
+                errors += 1
+                pull = f"{repo} PR" + (f" #{number}" if number else f" of {_ticket_name(issue)}")
+                self.log(f"feeder: {pull} not marked held yet: {_logged_error(exc)}")
+                continue
+            self._held_notes.add((repo, number))
+        return errors
+
+    def _begun_pull(self, candidate: _Candidate) -> int | None:
+        """The PR a feed that began opened, also when its number was never recorded. None, with no
+        read of GitHub, before a feed began."""
+        row = self._row(candidate)
+        if row["pr_number"] is not None:
+            return int(row["pr_number"])
+        if row["branch"] is None:
+            return None
+        if candidate.project.shared_repo:
+            return self._own_pull(candidate.issue, row["branch"])[0]
+        return self._reusable_pull(candidate, row, row["branch"])
+
+    def _reusable_pull(self, candidate: _Candidate, row: sqlite3.Row, branch: str) -> int | None:
+        issue, repo = candidate.issue, candidate.project.repo
+        tracked = row["ticket_id"] or (issue.key if issue.tracker == "linear" else None)
+        number = self._tracked_open_pull(repo, tracked)
+        return self.github.find_pull(repo, branch) if number is None else number
 
     def _retire_abandoned(self) -> bool:
         """A fed or done row whose ticket the dispatcher abandoned is abandoned, or split-parent if auto-split."""
@@ -1313,7 +1376,10 @@ class Feeder:
             return issue if wanted == number else self.github.read_followup_issue(repo, wanted)
 
         with self.queue.connect() as connection:
-            found = read_ancestry(connection, issue.repo, number, read_issue, self._trusted_authors(project))
+            found = read_ancestry(
+                connection, issue.repo, number, read_issue, self.github.issue_has_marker,
+                self._trusted_authors(project),
+            )
         if found.recovered:
             locked_write(
                 self.queue.connect,
@@ -3305,7 +3371,7 @@ class Feeder:
             ledger=self.ledger,
         )
 
-    def _start_feed(self, candidate: _Candidate) -> None:
+    def _start_feed(self, candidate: _Candidate, number: int | None) -> None:
         write = _state_write(candidate, "feeding")
         closing: list[bool] = []
 
@@ -3321,7 +3387,7 @@ class Feeder:
 
         must_write(bookkeeping_write(self.queue.connect, work, site="_start_feed", ledger=self.ledger))
         if closing[0]:
-            raise _Held(Wait(f"{_ticket_name(candidate.issue)} is closing or already closed"))
+            raise _Held(Wait(f"{_ticket_name(candidate.issue)} is closing or already closed"), number)
 
     def _record(self, candidate: _Candidate, **values: object) -> None:
         assignments = ", ".join(f"{name} = ?" for name in values)
@@ -3380,16 +3446,13 @@ class Feeder:
             if number is not None:
                 wait = holds.collision(candidate.ref, candidate.lines, (github_ref(repo, number),))
                 if wait is not None:
-                    raise _Held(wait)
+                    raise _Held(wait, number)
         else:
-            tracked = row["ticket_id"] or (issue.key if issue.tracker == "linear" else None)
-            number = self._tracked_open_pull(repo, tracked)
-            if number is None:
-                number = self.github.find_pull(repo, branch)
+            number = self._reusable_pull(candidate, row, branch)
             if number is not None:
                 wait = holds.collision(candidate.ref, candidate.lines, (github_ref(repo, number),))
                 if wait is not None:
-                    raise _Held(wait)
+                    raise _Held(wait, number)
             branch_found = number is not None or self.github.branch_sha(repo, branch) is not None
         if number is not None:
             tip = self.github.branch_sha(repo, branch) or branch
@@ -3405,8 +3468,8 @@ class Feeder:
                 held=f"{_ticket_name(issue)} was not fed", until="it feeds",
             )
             if wait is not None:
-                raise _Held(wait)
-        self._start_feed(candidate)
+                raise _Held(wait, number)
+        self._start_feed(candidate, number)
         self._claim(issue, number)
         parent = self._stack_parent(row, repo, base, tips)
         risk = str(row["risk"])

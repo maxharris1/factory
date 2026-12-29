@@ -96,8 +96,13 @@ child's issue number and its parent issue and PR in `split_lineage`.
 `read_split_ancestors` follows these records within one
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
-With `split.max_depth` set, a ticket's split depth counts these records, and a trusted
-login's `Split from` line where an issue has none. A ticket at the limit, or in a cycle,
+With `split.max_depth` above 0, a ticket's split depth counts these records, and a trusted
+login's `Split from` line where an issue has none. The count uses the same walk as
+follow-up depth below, so it goes on through a follow-up to the splits above it, and a
+split does not reset the follow-up count either
+([mixed chains](../tests/test_depth_chains.py)). The split check stops reading at a path
+that has reached the limit, and an ancestor it cannot read delays the plan only while no path
+has and no cycle is found. A ticket at the limit, or in a cycle,
 files no children. Its PR stays open and waits for a decision. Before a pending split is
 parked, any part it already filed gets its lineage row, so its conflicts still hold
 ([depth tests](../tests/test_split_depth.py)).
@@ -129,14 +134,22 @@ the PR's own number if there is no such row. With `follow_up.max_depth` set, the
 before it files anything. The walk uses filing rows
 and `split_lineage` first, then a trusted login's `Follow-up of` or `Split from` line. A
 promotion from before the `Follow-up of` line counts by its `parked on #N` text when #N is
-a parked follow-up issue. The walk ends at a filing row with stored depths and adds them. A
-cycle stores 1,000,000 for both depths. Depths stored for a source issue are never
-recomputed, so a retry or a later round on the same PR keeps them after the source issue
-is edited. Depths stored for the PR's own number are replaced once the source issue is
+a parked follow-up issue. An issue can have several parents: findings from several PRs can
+share one backlog issue, and a body can have both lines. The walk takes every parent, and
+each depth is the highest count of its kind on any one path. A path ends at a filing row
+with stored depths and adds them. To find a cycle, the walk still follows filing rows and
+`split_lineage` above that row, but reads no issue there. A pending row that has chosen an
+issue counts only once its comment is on that issue, so a comment that failed to post
+changes no depth. If those comments cannot be read, that counts as a failed issue read. A
+cycle stores 1,000,000 for both depths, even if another ancestor cannot be read.
+Depths stored for a source issue are never recomputed, so a retry or a later round on the same PR keeps them after the source issue
+is edited. The one exception is a cycle in those records: the next drain replaces the PR's
+stored depths with it. Depths stored for the PR's own number are replaced once the source issue is
 known. The drain and the feeder also save the depths they find for the other rows of the
 same PR and for each PR whose rows they walk through, where those lack them. If an issue read
-fails, no depth is stored, and the filing and the PR's done wake wait for a later poll.
-With the key unset, no issue is read for depth and none is stored. When the stored
+fails and no cycle is found, no depth is stored, and the filing and the PR's done wake wait
+for a later poll.
+With the key unset, no issue is read for follow-up depth and no depth is stored. When the stored
 follow-up depth is at the limit or over it, the drain adds the findings to the
 repository's newest over-limit issue filed under the backlog label if it is open, still has that label,
 lacks the intake label and is not the PR's own source issue. Otherwise it files a new
@@ -534,12 +547,15 @@ overrides persist in audited SQLite tables (`venue_settings_audit`,
 via [settings apply](../lib/settings_apply.py) and surfaced in Mission Control
 (`accounts.html` and `ticket.html`; [venue tests](../tests/test_venue_routing.py),
 [Mission Control tests](../tests/test_venue_mission_control.py)). On the Floor
-(`index.html`), the separate `#fl-cloud` working box stays visible beside local
-machine boxes in a `STANDBY`/`PAUSED` state at 0% / `local-only` defaults (linking
+(`index.html`), the separate `#fl-cloud` working box stays visible first, above local
+machine boxes, in a `STANDBY`/`PAUSED` state at 0% / `local-only` defaults (linking
 directly to `Where jobs run`) and expands into live slot tiles plus dashed idle
 slots whenever cloud dev is active, queued, or enabled (separate from `QA`),
 while cloud dev jobs display `☁ cloud` indicators on Floor tiles, Tickets
 (`tickets.html`), and Ticket Story (`ticket.html`; [cloud slots UI tests](../tests/test_cloud_slots_ui.py)).
+The Floor and Accounts hide a disabled device that holds no slot or local job.
+Machine folds its card, with `Turn on`, under a closed `Turned off` list
+([machine tests](../tests/test_dashboard_machine.py)).
 
 At dispatch, [queue/dispatch helpers](../lib/dispatch/helpers.py) stamp
 `jobs.detail.venue` (with `cloud_held` when `cloud-only` has no cloud capacity).
@@ -603,6 +619,24 @@ session's transcript, its subagents' transcripts and Cursor's hooks. For the hoo
 writes a `.cursor/hooks.json` that `.git/info/exclude` hides. If the checkout tracks that
 file, or git would show it, the collector writes nothing and uploads transcripts only
 ([collector tests](../tests/test_cloud_telemetry.py)).
+
+The [QA worker](../lib/qa_cloud.py) keeps the same follower for each running
+`claude-cloud` and `cursor-cloud` lane, writing a `job_telemetry` row whose `job_id` is
+the lane and whose `parent_job_id` is the QA job. With a shared `ORCH_REPLAY_ROOT` the
+worker's older `LaneStream` writes the replay log until the first batch opens the
+follower's session, which sets the row's `harness` to `claude` or `cursor`; a restarted
+worker reads that to leave the lane to the follower. From then on the follower writes the
+log and the row, skips a message `LaneStream` already logged, and the
+worker passes it the lane's checkpoints. Each tick waits at most 0.2 seconds per lane for
+new batches. Before a lane's end state is stored, the worker reads its last batches and
+writes the final row with that state's exit: `reported` 0, `gap` 1, `timed-out` 124,
+`cancelled` and `dropped` 143; checkpoints uploaded with the result are appended after
+that. A restarted worker follows its running lanes again, including one that closes or is
+cancelled on its first tick. The final read and write get at most 1.2 seconds per lane.
+When a close is interrupted and the lane later ends another way, storing the new state
+corrects the exit. Each tick also gives a closed lane's unfinished or mismatched row its
+state's exit, once no older replay poll is owed. A follower failure never changes the lane
+or its verdict ([QA follower tests](../tests/test_qa_cloud.py)).
 
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves

@@ -26,6 +26,7 @@ from lib.dispatch.constants import (
     OK_COVERED_STATES,
     OK_WITHOUT_APPROVE,
     TERMINAL_STATES,
+    UNREGISTERED_REVIEW,
     UPDATE_CI_WAIT_REASON,
 )
 
@@ -364,6 +365,11 @@ def write_workflow_state(
             connection.execute(
                 "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
                 (*key, UPDATE_CI_WAIT_REASON),
+            )
+        if prior == "review":
+            connection.execute(
+                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (*key, UNREGISTERED_REVIEW),
             )
         if prior is not None:
             connection.execute(

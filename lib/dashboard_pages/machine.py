@@ -6,6 +6,7 @@ from typing import Callable, NamedTuple
 
 from lib import dashboard_accounts, heal
 from lib.dashboard_pages.common import _chip, _e, _num, _panel, _span, duration
+from lib.dashboard_pages.slots import active_local_devices
 from lib.health import CODE_COMPONENTS, COMPONENTS, DASHBOARD, DASHBOARD_PUSH, OWNING_BOTS, WAITER
 from lib.dashboard_static import read_asset
 
@@ -116,6 +117,7 @@ class Log(NamedTuple):
 
 class Devices(NamedTuple):
     cards: tuple[Card, ...]
+    off: tuple[Card, ...]
     active_count: int
     total_slots: int
     total_comps: int
@@ -470,7 +472,9 @@ def devices_model(snapshot: dict) -> Devices:
     health = snapshot.get("health") or {}
     known = bool(health.get("known"))
     comp_rows = [row for row in (health.get("components") or []) if row.get("configured") is not False] if known else []
-    cards = []
+    active = active_local_devices(snapshot)
+    cards: list[Card] = []
+    off: list[Card] = []
     for device in slots.get("devices") or []:
         name = device["name"]
         local = bool(device.get("local"))
@@ -491,7 +495,7 @@ def devices_model(snapshot: dict) -> Devices:
         status_label, status_tone = _card_status(enabled, reach, drain, held_n, problems, local)
         summary, summary_tone = _health_summary(enabled, reach, known, comps, problems)
         note = _result_summary(_device_result(snapshot, name))
-        cards.append(Card(
+        (cards if enabled or name in active else off).append(Card(
             name, role, status_label, status_tone, reach, reach_tone, held, enabled, drain, drain_chip,
             slot_max, comps, problems, summary, summary_tone, note, _levers(device), _restart_options(rows),
             f"{name} must be online to run repair, update, or restart." if reach == "out of reach" else None,
@@ -500,7 +504,7 @@ def devices_model(snapshot: dict) -> Devices:
     active_count = sum(1 for c in cards if c.enabled)
     total_slots = sum(c.slot_max for c in cards if c.enabled and isinstance(c.slot_max, int) and not isinstance(c.slot_max, bool))
     total_comps = sum(len(c.comps) for c in cards)
-    return Devices(tuple(cards), active_count, total_slots, total_comps, slots.get("machines_yml") or "absent")
+    return Devices(tuple(cards), tuple(off), active_count, total_slots, total_comps, slots.get("machines_yml") or "absent")
 
 
 def _fault(fault: Fault) -> str:
@@ -574,7 +578,7 @@ def _card(card: Card) -> str:
         f'data-field="slot_max" aria-label="Max jobs for {_e(card.name)}" value="{_e(slot_val)}" disabled=""></label>'
         '<button class="mc-m-btn" type="button" data-field="apply" disabled="">Save</button>'
         f'<button class="mc-m-btn" type="button" data-field="drain" '
-        f'aria-pressed="{"true" if card.drain else "false"}"{drain_hidden} disabled="">'
+        f'aria-pressed="{"true" if card.drain else "false"}" disabled=""{drain_hidden}>'
         f'{"Resume jobs" if card.drain else "Finish jobs"}</button>'
         f'<button class="{enable_cls}" type="button" data-field="enabled" '
         f'aria-pressed="{"true" if card.enabled else "false"}" disabled="">'
@@ -633,6 +637,10 @@ def _card(card: Card) -> str:
     )
 
 
+def _cards(cards: tuple[Card, ...]) -> str:
+    return '<div class="mc-m-cards">' + "".join(map(_card, cards)) + "</div>"
+
+
 def devices_panel(devices: Devices) -> str:
     count = (
         f"{_plural(devices.active_count, 'active device')} of {len(devices.cards)} · "
@@ -641,9 +649,14 @@ def devices_panel(devices: Devices) -> str:
     )
     inner = f'<p class="mc-m-note">{_e(READ_ONLY)}</p>'
     if devices.cards:
-        inner += '<div class="mc-m-cards">' + "".join(_card(card) for card in devices.cards) + "</div>"
-    else:
+        inner += _cards(devices.cards)
+    elif not devices.off:
         inner += f'<p class="empty">no devices: machines.yml {_e(devices.machines_yml)}</p>'
+    if devices.off:
+        inner += (
+            f'<details class="mc-m-trouble mc-m-off"><summary>Turned off ({len(devices.off)})</summary>'
+            f'{_cards(devices.off)}</details>'
+        )
     return _panel("mc-devices", "Devices", inner, count=count)
 
 

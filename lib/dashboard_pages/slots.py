@@ -173,9 +173,23 @@ def _idle_tile(key: str, off: bool, seed: int, height: int = 16) -> str:
     return f'<div class="tile empty free">{strip}<div class="lbl">{"off" if off else "idle"}</div></div>'
 
 
+def active_local_devices(snapshot: dict) -> set[str]:
+    """Devices holding a slot or running a local job. A disabled device
+    outside this set is hidden, or folded under Turned off on Machine. Mirrors
+    activeLocalDevices."""
+    slots = snapshot.get("slots") or {}
+    held = {row.get("name") for row in slots.get("devices") or () if row.get("held")}
+    running = {
+        row.get("device") for row in snapshot.get("running") or ()
+        if row.get("recipient") != "qa" and row.get("venue") != "cloud"
+    }
+    return {name for name in held | running if name is not None}
+
+
 def lane_devices(snapshot: dict) -> tuple[list[dict], list[dict]]:
     """The lanes the script draws: (devices with their running jobs, grok
-    wakes). Mirrors laneDevices in the page script."""
+    wakes), without disabled idle devices. Mirrors laneDevices in the page
+    script."""
     slots = snapshot["slots"]
     host = slots["box"]["name"]
     devices = [
@@ -224,7 +238,8 @@ def lane_devices(snapshot: dict) -> tuple[list[dict], list[dict]]:
         lane(host)
     for device in devices:
         device["used"] = max(device["held"], len(device["jobs"]))
-    return devices, wakes
+    active = active_local_devices(snapshot)
+    return [device for device in devices if device["enabled"] or device["name"] in active], wakes
 
 
 def _is_int(val: object) -> bool:

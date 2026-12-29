@@ -8,9 +8,33 @@ from pathlib import Path
 import pytest
 
 from lib import telemetry
+from lib.qa_lane_progress import Milestone
 from lib.qa_storage import CHECKPOINT_IMAGE_CAP, StorageError, lane_prefix
 from tests.qa_support import REPO
-from tests.test_qa_cloud import STREAM_SECRET, Activity, Lab, lane_id, replay_root, stream_records, streaming_lab
+from tests.test_qa_cloud import (
+    STREAM_SECRET,
+    Activity,
+    Lab,
+    _assert_contiguous,
+    _assert_reports_pass,
+    _edits,
+    _first_live_key,
+    _heartbeat_body,
+    _heartbeat_key,
+    _heartbeat_record,
+    _observation,
+    _poll_at,
+    _put_batch,
+    _receipts,
+    _replay_env,
+    _said,
+    _saved_startup,
+    _settle_followers,
+    lane_id,
+    replay_root,
+    stream_records,
+    streaming_lab,
+)
 
 __all__ = ["replay_root"]
 
@@ -49,6 +73,123 @@ def checkpoint_lab(tmp_path: Path, root: Path, *, activity: bool = True, ids: in
 
 def checkpoint_events(root: Path, lab: Lab) -> list[dict]:
     return [r for r in stream_records(root, lab) if r["kind"] in ("scenario", "browser", "assistant")]
+
+
+@pytest.mark.parametrize("roots", ["private", "shared"])
+@pytest.mark.parametrize(("runner", "tool", "events"), [("claude-cloud", "Write", 4), ("cursor-cloud", "edit", 6)])
+def test_full_stream_keeps_startup_heartbeat_checkpoints_and_one_seq(
+    tmp_path: Path, replay_root: Path, runner: str, tool: str, events: int, roots: str,
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.worker.environ = _replay_env(replay_root, roots)
+    lab.fakes[runner].activity = activity = Activity()
+    lab.enqueue(ids=3, runner=runner)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [row] = lab.worker._lanes(f"run-784-{runner}")
+
+    started = int(row.started_at) + 5
+    lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{started} started")
+    activity.say("Opening settings.")
+    receipts = _receipts(lab.launched()[0].brief)
+    for offset, phase, milestone in [
+        (30, "checkout-start", Milestone.CHECKOUT_STARTED),
+        (60, "checkout", Milestone.CHECKOUT_DONE),
+        (90, "boot", Milestone.BOOT_STARTED),
+    ]:
+        lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = json.dumps(receipts[phase]).encode()
+        _poll_at(lab, row.started_at + offset)
+        lab.worker.stream_activity()
+        assert _saved_startup(lab, row).reached == milestone
+
+    assert _saved_startup(lab, row).heartbeat_at == (started if runner == "claude-cloud" else None)
+    if roots == "private":
+        assert _observation(lab, row).counts["receipt"] > 0
+
+    def checkpoint(n: int) -> None:
+        lab.storage.objects[_first_live_key(runner, f"qa-{n}.png")] = png(n + 1)
+        lab.storage.objects[_first_live_key(runner, f"qa-{n}.json")] = note(f"qa-{n}", f"checkpoint {n}")
+
+    def counters() -> tuple:
+        [(harness, count, calls, files, has_browser)] = lab.run.rows(
+            f"SELECT harness, events, tool_calls, files_touched, has_browser FROM {telemetry.TABLE} WHERE job_id = ?",
+            row.lane_id,
+        )
+        return harness, count, json.loads(calls), files, has_browser
+
+    checkpoint(1)
+    lab.tick()
+    lab.worker.stream_activity()
+    assert _saved_startup(lab, row).reached == Milestone.CHECKPOINT
+    if roots == "shared":
+        assert [r["text"] for r in stream_records(replay_root, lab) if r["kind"] == "assistant"] == [
+            "Opening settings.", "checkpoint 1",
+        ]
+
+    first = [_said("Opening settings."), *_edits(runner, "t1")]
+    _put_batch(lab, row, 1, *first)
+    _settle_followers(lab)
+    harness = runner.removesuffix("-cloud")
+    has_browser = 1 if roots == "shared" else None
+    after_handover = counters()
+    assert after_handover == (harness, len(first), {tool: 1}, 1, has_browser)
+
+    checkpoint(2)
+    uploaded = int(lab.run.now[0])
+    lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{started} started", f"{uploaded} checkpoint ok")
+    polls = activity.calls
+    activity.say("Activity after handover.")
+    lab.tick()
+    lab.worker.stream_activity()
+    if roots == "shared":
+        assert activity.calls > polls
+    assert counters() == after_handover
+    assert _saved_startup(lab, row).heartbeat_at == (uploaded if runner == "claude-cloud" else None)
+    read = _heartbeat_record(lab, row).last_read
+    if roots == "private" and runner == "claude-cloud":
+        assert read is not None and read.outcome == "valid"
+    else:
+        assert read is None
+
+    _put_batch(lab, row, 1 + len(first), _said("two"), *_edits(runner, "t2"), batch=2)
+    _settle_followers(lab)
+    lab.tick()
+    lab.worker.stream_activity()
+    before_close = counters()
+    assert before_close == (harness, events, {tool: 2}, 2, has_browser)
+
+    checkpoint(3)
+    _assert_reports_pass(lab)
+    lab.worker.stream_activity()
+    assert _saved_startup(lab, row).reached == Milestone.BUNDLE
+    assert counters() == before_close
+
+    records = stream_records(replay_root, lab)
+    _assert_contiguous(records)
+    assert sum(r["kind"] == "tool_start" for r in records) == 2
+    messages = [(r.get("scenario"), r["text"]) for r in records if r["kind"] == "assistant"]
+    scenarios = [r["id"] for r in records if r["kind"] == "scenario"]
+    frames = [r for r in records if r["kind"] == "browser"]
+    browser = replay_root / "qa" / row.lane_id / "browser"
+    if roots == "private":
+        assert messages == [(None, "Opening settings."), (None, "two")]
+        assert scenarios == frames == []
+        assert not list((browser / "frames").glob("*"))
+        return
+
+    assert messages == [
+        (None, "Opening settings."), ("s-1", "checkpoint 1"), ("s-2", "checkpoint 2"),
+        (None, "two"), ("s-3", "checkpoint 3"),
+    ]
+    assert scenarios == ["s-1", "s-2", "s-3"]
+    assert [r["scenario"] for r in frames] == scenarios
+    frame_ids = [r["frame_id"] for r in frames]
+    timeline = (browser / "timeline.jsonl").read_text().splitlines()
+    assert [json.loads(line)["frame_id"] for line in timeline] == frame_ids
+    assert len(list((browser / "frames").glob("*.jpg"))) == 3
+    for n, frame_id in enumerate(frame_ids, 1):
+        image = lab.storage.objects[_first_live_key(runner, f"qa-{n}.png")]
+        assert (browser / "frames" / f"{frame_id}.jpg").read_bytes() == image
 
 
 @pytest.mark.parametrize("activity", [True, False], ids=["activity", "checkpoints-only"])

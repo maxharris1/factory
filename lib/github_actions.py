@@ -66,7 +66,9 @@ clone and no cache.
 
 A GitHub ticket_id is the PR number. Every error is a GitHubAdapterError,
 which is a ShipError. Its safe_detail never holds gh's stdout or stderr,
-so no response body, URL or token reaches ship_intents.error.
+so no response body, URL or token reaches ship_intents.error. Its
+stderr_summary is gh's last stderr line that says what failed, scrubbed and
+capped, for a log line.
 """
 
 from __future__ import annotations
@@ -87,6 +89,7 @@ from typing import Any, TypeVar
 from urllib.parse import quote
 
 from lib import watchdog
+from lib.dispatch.errors_text import names_credential, scrub_detail
 from lib.dispatch.helpers import _base_mismatch
 from lib.dispatch.types import (
     ACTIONS_READ_MISSING,
@@ -135,6 +138,7 @@ from lib.handoff import STATES
 from lib.hold import LabelEvent
 from lib.outbound import mask_fields
 from lib.pr_title import SOURCE, TITLE_LIMIT
+from lib.redact import KEY_BLOCK_MARK, redact, redact_key_blocks
 from lib.schema import AUT0_REPO
 from lib.secret_scan import PATTERNS as SECRET_PATTERNS
 
@@ -175,6 +179,19 @@ CI_SKIP_DIRECTIVE = re.compile(r"\[(?:skip\s+ci|ci\s+skip|no\s+ci|skip\s+actions
 _CO_AUTHOR = re.compile(r"co-authored-by: .{1,200}", re.IGNORECASE)
 _SKIP_CHECKS = re.compile(r"^\s*skip-checks\s*:", re.IGNORECASE)
 _HTTP_STATUS = re.compile(r"\(HTTP ([0-9]{3})\)")
+_QUOTED_URL = re.compile(r'(?<!\S)"https?://[^"\s]*"(?=:?(?:\s|$))')
+_SOCKET = r"(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:.]+(?:%\w+)?\]):[0-9]+"
+_SOCKET_PAIR = re.compile(rf"(?<!\S){_SOCKET}->{_SOCKET}:?(?:\s+|$)")
+# A word whose start scrub_detail would keep, or whose URL it would miss. It hides a plain URL itself.
+_UNSAFE_WORD = re.compile(
+    r"(?<!\S)(?!https?://[!-~]*(?:\s|$))\S*(?:[^\sA-Za-z0-9_.,:;()'/=+-]|://)\S*"
+)
+_GH_ADVICE = re.compile(
+    r"\s*(?:A new release of .+ is available:|To upgrade, run:|check your internet connection\b"
+    r"|gh: This API operation needs the\b)"
+)
+_SUMMARY_MARK = re.compile(r"<[a-z ]+>|\[redacted[a-z-]*\]")
+_STDERR_SUMMARY_LIMIT = 160
 _INCLUDED_STATUS = re.compile(r"^HTTP/\S+\s+([0-9]{3})\b")
 _GRAPHQL_ERROR_TYPE = re.compile(r'"type"\s*:\s*"([A-Z][A-Z_]{0,39})"')
 _NODE_ID = re.compile(r"[A-Za-z0-9_=+/-]{4,128}")
@@ -228,12 +245,14 @@ class GitHubAdapterError(ShipError, HttpAdapterError):
         http_status: int | None = None,
         api_message: str | None = None,
         rate_limited: bool = False,
+        stderr_summary: str | None = None,
     ):
         super().__init__(message)
         self.safe_detail = message if safe_detail is None else safe_detail
         self.http_status = http_status
         self.api_message = api_message
         self.rate_limited = rate_limited
+        self.stderr_summary = stderr_summary
 
 
 class PullFilesDisagree(GitHubAdapterError):
@@ -254,6 +273,7 @@ class PartialPullStates(GitHubAdapterError):
             http_status=failure.http_status,
             api_message=failure.api_message,
             rate_limited=failure.rate_limited,
+            stderr_summary=failure.stderr_summary,
         )
         self.states = states
 
@@ -1975,6 +1995,7 @@ class GitHubReviewActions:
                 http_status=status,
                 api_message=_api_message(body),
                 rate_limited=rate_limited(status, result.stdout, result.stderr),
+                stderr_summary=_stderr_summary(result.stderr),
             )
         return body
 
@@ -2993,6 +3014,29 @@ def _without_headers(stdout: str) -> str:
         return stdout
     found = re.search(r"\r?\n\r?\n", stdout)
     return stdout[found.end() :] if found is not None else ""
+
+
+def _stderr_summary(stderr: str) -> str | None:
+    """The last line that says what failed, else the last one, scrubbed and capped. Nothing after
+    a line with a credential word is read: its value can be on the next line."""
+    summary, says_what = None, False
+    for line in redact_key_blocks(stderr.splitlines()):
+        line = line.partition(KEY_BLOCK_MARK)[0]
+        if _GH_ADVICE.match(line):
+            continue
+        scrubbed = _scrubbed_line(line)
+        informative = any(map(str.isalpha, _SUMMARY_MARK.sub("", scrubbed)))
+        if scrubbed and (informative or not says_what):
+            summary, says_what = scrubbed, informative
+        if names_credential(line):
+            break
+    return summary and summary[:_STDERR_SUMMARY_LIMIT]
+
+
+def _scrubbed_line(line: str) -> str:
+    # Go's network errors put a quoted URL and a socket pair, which scrub_detail cuts at, before the cause.
+    line = _SOCKET_PAIR.sub("", _QUOTED_URL.sub("https://url", line))
+    return redact(scrub_detail(_UNSAFE_WORD.sub("<", line)))
 
 
 def _api_message(stdout: str) -> str | None:

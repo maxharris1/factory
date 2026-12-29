@@ -87,6 +87,10 @@ def plain_fragment(text: str) -> str:
     return plain.rstrip()
 
 
+def names_credential(text: str) -> bool:
+    return _CREDENTIAL_WORD.search(text) is not None
+
+
 def redacted_fragment(text: str) -> str:
     """`text` cut as plain_fragment cuts it, with URLs, host paths, token
     shapes and dashboard-redacted spans replaced."""

@@ -45,6 +45,14 @@ specific failed workflow and require owner authorization for exceptional
 recovery. No approval overrides a red base. Development and QA continue.
 See the [guard](../lib/protected_base.py) and [queue tests](../tests/test_protected_base.py).
 
+## Read a held feed
+
+When a feed fails after its PR opened and another ticket then takes its path or conflict, the
+feeder parks the ticket and comments once on the PR with the reason it is held. When that
+clears, it posts the missing go for the same PR ([parked feeds](../tests/test_feeder_resume_conflict.py)).
+A `not fed yet` line in the poll log ends with `gh`'s scrubbed stderr summary when it left one
+([log cases](../tests/test_feeder.py)).
+
 ## Check who may approve
 
 An approval is a go that lifts a cap or sends a held PR back, a hold ok, a retry,
@@ -115,6 +123,49 @@ The [CLI](../tests/test_ticket_check_cli.py) shows scrubbed wording for changed
 pass tests. It omits criterion prose from the general preview and the rendered
 brief from combined `--handoffs` output. Run `--handoffs` on the draft alone
 to inspect the full proposed brief locally.
+
+## Check retained full-stack proof before reusing a lane
+
+Run the [audit](../scripts/qa_lane_audit.py) on a private, read-only copy with
+the original owner/repo/ticket/run/lane directory structure. The generic
+[Claude probe](../lib/qa_runners/claude_cloud.py) skips service and datastore
+probes when it recognizes direct Docker commands. That limitation describes
+probe coverage, and cannot establish what ran on a specific hosted machine.
+Keep the reduced
+operator export local. Run
+`python3 scripts/qa_lane_audit.py --evidence-root "$ABSOLUTE_ROOT" < receipt.json`.
+See the [synthetic export](../tests/test_qa_lane_audit.py) for an example.
+Each verified scenario must list its screenshot and pass output once. The
+screenshot must match the retained size and digest. Scrubbing can change the
+text, so the audit checks retained text against the post-scrub manifest.
+
+* Supply a JSON object with `target` and a `runs` list, up to 20 observations.
+  Set the target from the requested report. Include `repo`, `ticket` (string),
+  full `head`, `run_id`, actual `runner`, `account` alias, `environment` revision
+  alias and full `worker` commit. Match the first run to the report and compare
+  later natural runs on the same configuration.
+* For each run independently copy those fields from the dispatch record,
+  selected account and hosted session. Include `lane` (integer), `source`
+  (dispatched), `scope` (full), `report` (PASS), assigned `method` and
+  `scenarios` (lane IDs such as s-1). Only mark `account_confirmed` true
+  with attempt-bound evidence. Check the actual hosted identity after fallback.
+* In that same lane record `node` from node --version. Use true only for observed
+  `cold_start`, `playwright_chromium`, `browser_assertion`, `private_docker`,
+  `supabase_reset_readback` and `cleanup`. Inspect the screenshot and assertion,
+  daemon isolation, disposable reset, seed readback and teardown. Record
+  `shared_host_socket` and `production_access` as false only if excluded.
+* Use integer epoch seconds for `started` and `ended` from actual execution.
+  Use consistent private aliases for `sandbox`, `workspace`, `ports` (namespace
+  and allocation) and `database`. Only mark `cross_read_denied` true with
+  observed isolation from the concurrent lane. Leave unknown facts null.
+
+The audit checks retained bytes against the post-scrub manifest and compares
+the head, result and required scenario files with the export. Runtime facts
+are operator observations. The audit cannot authenticate those observations
+or judge screenshot contents. A single PASS can have intact evidence while
+reuse remains BLOCKED (exit 2). CORROBORATED requires distinct cold runs
+with overlapping isolation proof. Neither outcome modifies QA, scheduling,
+or the [promotion criteria](../lib/project_readiness.py).
 
 ## Explain a QA runner choice
 
@@ -956,6 +1007,54 @@ keeps it parked rather than auto-releasing the gate.
   overrule and independent review with all holds intact
   ([recovery tests](../tests/test_qa_overrule_disposition.py)).
 
+## Recover a stranded independent review
+
+The `unregistered-review` alert means that a ticket in `review` has at least two
+trusted verdicts at its head that no review job registered, and no job is pending.
+Polling alone does not recover it.
+
+1. Read the alert. It names the head and the cause of each rejected verdict
+   (`race`, `wrong-round`, `wrong-head`, `stale` or `missing`, from
+   [`classify_unregistered`](../lib/dispatch/core.py)).
+2. Check that no build, fix, review or QA job is queued, running or waiting for
+   its retry, and that no finished QA job's report is still unread. The alert
+   clears by itself while one is. If a report never lands, polling closes its run as
+   `job-failed` `qa.timeout_minutes` after the job finished, and the alert returns.
+   The next `APPROVE` then retries QA, or parks it once the retries are used up.
+3. As a login in `approver_logins`, post a new comment that says only `/go`.
+
+[The recovery](../lib/dispatch/comments.py) applies the alert's own rule again,
+reads the PR again, then queues one review at the current head and round for the
+configured reviewer. If GitHub does not answer that read, the next poll tries the
+same `/go` again.
+It writes one of these outcomes for the `/go` comment:
+
+| Outcome | Meaning and next step |
+| --- | --- |
+| `queued-stranded-review` | One fresh review is queued and the alert clears. |
+| `stranded-review-already-queued` | Another `/go` queued it first. Wait for that review. |
+| `slash-go-no-target` | Nothing is stranded at this head, the head moved, or a job, a QA report or an unread verdict is pending. If the alert is still up once those settle, post `/go` again. |
+| `rejected-stranded-review-spent` | This head and round already had its recovery. Report a bug with the alert's causes. Only a new head or round gets another recovery. |
+| `rejected-stranded-review-cap` | The next round is past the review cap. The recovery never raises the cap. |
+| `stranded-review-route-rejected` | The configured reviewer wrote part of this PR, so its review would not be independent. |
+
+The recovery changes none of these:
+
+- **Rejected verdicts:** they stay rejected. The reviewer posts a new verdict, and
+  [`turned_down`](../lib/handoff_check.py) refuses a rejected comment's id.
+- **Approval and QA:** `/go` approves nothing. The new `APPROVE` needs green CI and
+  passes the same holds and QA gate as any other. A head with a QA run gets no
+  second one.
+- **Owner stops:** a stop stays in force when another approver posts the `/go`.
+  A `/go` that the stop's own author posts after it, before the new `APPROVE`,
+  lifts it as it does [everywhere else](../lib/dispatch/merge_queue.py). To keep
+  your own stop, let another approver post the `/go`.
+
+Never re-post, edit or replay a rejected verdict, and never edit
+`handled_comments`, `jobs` or `orch.db` by hand. The
+[recovery tests](../tests/test_verdict_recovery.py) cover repeated polling, two
+dispatchers, a superseded head, owner stops and the QA transition.
+
 ## End a hung poller
 
 [orch-poll.service](../deploy/orch-poll.service) restarts a poller that finished no
@@ -1043,3 +1142,13 @@ expiry, supersession and project identity with the [knowledge store](../docs/arc
 Promote a durable lesson only after independent confirmation and appropriate review.
 Add a regression test where possible, then update the relevant guide page when the
 contract changes.
+
+## Draft CI waits
+
+A builder handoff waiting ten minutes on a draft with only skipped or neutral
+checks can raise one `ci-stale` wake per head. With `ci.required_checks`, an
+unrelated green job cannot satisfy a missing required pattern. The repository
+maintainer should run the required checks on draft PRs or mark the reviewed
+handoff ready when appropriate. Factory retains the ordinary review and ship
+gates. Project drift checks warn about common all-job draft guards on the
+trusted ref before intake. See [regressions](../tests/test_draft_ci.py).

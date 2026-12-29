@@ -37,10 +37,12 @@ from lib.feeder import (
 )
 from lib.feeder import runner as feeder_runner
 from lib.feeder.template import _pull_title, _start_commit_message
+from lib.dashboard import collect_snapshot
 from lib.feeder_gates import Progress, Ref, RefStatus, github_ref
 from lib.followups import has_marker, split_issue, split_parent, split_parts
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.handoff import Handoff, format_comment, parse_comment
+from lib.intake_live import GitHubIntakeClient
 from lib.machines_yml import load_machines_yml
 from lib.main_fix import VERIFY_SECONDS
 from lib.orch_yml import load_orch_yml
@@ -401,6 +403,9 @@ class FakeGitHub:
     def failed_run_logs(self, repo: str, run_id: str) -> dict[str, str]:
         self._maybe_fail("run_logs")
         return dict(self.run_logs.get((repo, run_id), {}))
+
+    def issue_has_marker(self, repo: str, number: int, marker: str) -> bool:
+        return any(has_marker(item.body, marker) for item in self.posted.get((repo, number), []))
 
     def post_issue_comment_once(self, repo: str, number: int, body: str, marker: str) -> str:
         for item in self.posted.get((repo, number), []):
@@ -944,6 +949,58 @@ def test_a_repoll_never_opens_a_second_pr(tmp_path: Path) -> None:
     assert len(github.pulls) == 1
     assert len(github.posted[("owner/app", 501)]) == 2
     assert len(github.commits) == 1
+
+
+@pytest.mark.parametrize(
+    ("stderr", "logged"),
+    [
+        (
+            'Post "https://api.github.com/repos/owner/app/issues/501/comments": unexpected EOF\n',
+            "exited 1 (stderr: Post <url> unexpected EOF)",
+        ),
+        ("gh: Server Error (HTTP 502)\n", "exited 1 (HTTP 502) (stderr: gh: Server Error (HTTP 502))"),
+        ("", "exited 1"),
+    ],
+    ids=["transport", "http-502", "silent"],
+)
+def test_a_failed_github_write_logs_its_status_or_stderr_summary(tmp_path: Path, stderr, logged) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    logs: list[str] = []
+    feeder.log = logs.append
+    github.issues["owner/app"] = [issue(1)]
+    github.post_comment = GitHubIntakeClient(lambda args, timeout: GhResult(1, "", stderr)).post_comment
+    assert feeder.feed_once().errors == 1
+    [line] = [line for line in logs if "not fed yet" in line]
+    assert line == (
+        "feeder: owner/app#1 not fed yet: GitHubAdapterError: "
+        f"gh api POST issues/501/comments {logged}"
+    )
+    assert "stderr" not in rows(tmp_path / "orch.db")["1"]["error"]
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Authorization->Bearer hunter2\n",
+        'err_"https://' + 'user:hunter2@ghe.internal/hunter2": unexpected EOF\n',
+        "-----BEGIN RSA " + "PRIVATE KEY-----\nhunter2\n",
+        "gh: denied " + "hunter2" * 5 + "\n",
+    ],
+    ids=["credential", "private-url", "key-block", "opaque"],
+)
+def test_a_failed_github_write_leaks_no_stderr_secret_to_the_log_or_dashboard(tmp_path: Path, stderr) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    log = tmp_path / "poller.log"
+    logs: list[str] = []
+    feeder.log = logs.append
+    github.issues["owner/app"] = [issue(1)]
+    github.post_comment = GitHubIntakeClient(lambda args, timeout: GhResult(1, "", stderr)).post_comment
+    assert feeder.feed_once().errors == 1
+    log.write_text("\n".join(logs) + "\n", encoding="utf-8")
+    tail = collect_snapshot(tmp_path / "orch.db", log, now=10_000.0)["poller"]["log"]["tail"]
+    for text in (log.read_text(encoding="utf-8"), json.dumps(tail)):
+        assert "gh api POST issues/501/comments exited 1" in text
+        assert "hunter2" not in text and "ghe.internal" not in text
 
 
 def test_a_feed_that_failed_midway_resumes_without_duplicates(tmp_path: Path) -> None:

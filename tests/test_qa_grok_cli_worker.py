@@ -4928,6 +4928,77 @@ def test_worker_synthetic_keeps_mismatched_stop_target_unresolved(
         assert restored_state.bound.run_id == head_agent
 
 
+@pytest.fixture
+def signed_cursor_lab(ready: Any, cloud_worker: _CloudWorker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A worker that sends its own rendered brief through the personal CLI, with full-size signed upload forms."""
+    _, opt_in = ready()
+    monkeypatch.setattr(test_qa_cloud, "BASE", opt_in.checkout.trusted_base)
+    lab = test_qa_cloud._signed_lab(tmp_path / "lab", "cursor-cloud", gate="block")
+    trusted = lab.run.thread.base
+    qa_cfg = trusted.factory.qa
+    runner_cfg = replace(qa_cfg.runners[0], environment="factory-qa", model="grok-4.7")
+    lab.run.thread.base = replace(trusted, factory=replace(trusted.factory, qa=replace(qa_cfg, runners=(runner_cfg,))))
+    lab.current_head = opt_in.checkout.head
+    lab.silent.add((0, 1))
+
+    def restart() -> None:
+        lab.worker = lab.new_worker()
+        lab.worker.environ = {}
+        lab.worker.runners = {"cursor-cloud": cloud_worker.runner(opt_in)}
+
+    restart()
+    return lab, restart
+
+
+@pytest.mark.parametrize(("ids", "telemetry_sent"), [(1, True), (75, False)], ids=["fits", "too-large"])
+def test_worker_drops_telemetry_only_when_the_cursor_assignment_is_too_large(
+    signed_cursor_lab: Any, cloud_worker: _CloudWorker, ids: int, telemetry_sent: bool
+) -> None:
+    lab, restart = signed_cursor_lab
+    lab.enqueue(ids=ids, runner="cursor-cloud", head=lab.current_head)
+    lab.tick()
+    restart()
+    lab.tick()
+
+    [sent] = cloud_worker.cli.invocations()
+    assert sent["stdin_len"] <= cloud_worker.sender.config.max_message_bytes
+    assert (".orch-telemetry" in sent["stdin"]) is telemetry_sent
+    assert test_qa_cloud.brief_ids(sent["stdin"]) == {test_qa_cloud.s_id(f"qa-{n}") for n in range(1, ids + 1)}
+    assert lab.lanes() == [(0, "head", 1, "running", None, "cursor-cloud")]
+    assert len(_receipts(cloud_worker.cli_root)) == 1
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["restart", "cancel"])
+def test_worker_recovers_a_lost_reply_after_dropping_telemetry(
+    signed_cursor_lab: Any, cloud_worker: _CloudWorker, cancelled: bool
+) -> None:
+    lab, restart = signed_cursor_lab
+    job = lab.enqueue(ids=75, runner="cursor-cloud", head=lab.current_head)
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(_Killed):
+        patch.setattr(grok_cli_send, "_commit_receipt", _kill)
+        lab.tick()
+    [receipt] = _receipts(cloud_worker.cli_root)
+    binding = json.loads(receipt.read_bytes())["binding"]
+    run = {
+        **_CLOUD_REPLY, "account": ACCOUNT, "lane_id": binding["lane_id"], "head": binding["head"],
+        "environment": "factory-qa", "repo": binding["repo"],
+    }
+    cloud_worker.cli.configure(_listed(run))
+    if cancelled:
+        cloud_worker.use_lifecycle(_stop_scenario(
+            [_status_reply(run["id"], "running"), _status_reply(run["id"], "stopped")],
+            stop=_j({"id": run["id"], "account": ACCOUNT, "acknowledged": True}),
+        ))
+        with lab.run.queue.connect() as connection:
+            connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (job,))
+    restart()
+    lab.tick()
+
+    [row] = lab.run.rows("SELECT state, reason, agent_id FROM qa_lanes")
+    assert tuple(row) == ("cancelled" if cancelled else "running", None, run["id"])
+    assert len(cloud_worker.cli.invocations()) == 1
+
+
 @pytest.mark.parametrize("reason", ["disabled", "exhausted", "billing", "incompatible"])
 def test_personal_preflight_refusal_preserves_worker_streak(
     tmp_path: Path, ready: Any, host: _TrustedHost, reason: str
