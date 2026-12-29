@@ -332,6 +332,7 @@ def ci_required(result: CIResult, required: tuple[str, ...]) -> CIResult:
             "pending",
             pending=pending,
             checks=result.checks,
+            statuses=result.statuses,
             workflow_runs_error=result.workflow_runs_error,
         )
     return CIResult(
