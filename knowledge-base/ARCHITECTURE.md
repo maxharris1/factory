@@ -628,9 +628,15 @@ follower's session, which sets the row's `harness` to `claude` or `cursor`; a re
 worker reads that to leave the lane to the follower. From then on the follower writes the
 log and the row, skips a message `LaneStream` already logged, and the
 worker passes it the lane's checkpoints. Each tick waits at most 0.2 seconds per lane for
-new batches. When the lane ends the worker closes the follower without a last read of its
-batches; checkpoints uploaded with the result are appended after that. A follower failure
-never changes the lane or its verdict ([QA follower tests](../tests/test_qa_cloud.py)).
+new batches. Before a lane's end state is stored, the worker reads its last batches and
+writes the final row with that state's exit: `reported` 0, `gap` 1, `timed-out` 124,
+`cancelled` and `dropped` 143; checkpoints uploaded with the result are appended after
+that. A restarted worker follows its running lanes again, including one that closes or is
+cancelled on its first tick. The final read and write get at most 1.2 seconds per lane.
+When a close is interrupted and the lane later ends another way, storing the new state
+corrects the exit. Each tick also gives a closed lane's unfinished or mismatched row its
+state's exit, once no older replay poll is owed. A follower failure never changes the lane
+or its verdict ([QA follower tests](../tests/test_qa_cloud.py)).
 
 The long-running worker writes a [health heartbeat](../lib/health.py) naming the
 commit it loaded, so [self-heal](../lib/heal.py) restarts it when the checkout moves

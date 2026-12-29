@@ -1049,6 +1049,13 @@ def test_cloud_lane_telemetry_link_modes(tmp_path: Path, mode: str, runner: str)
         assert config is not None and config["counters_only"] is True
 
 
+def _assert_reports_pass(lab: Lab) -> None:
+    lab.silent.clear()
+    lab.tick(2)
+    assert [item[3:5] for item in lab.lanes()] == [("reported", None)]
+    assert lab.header()["result"] == "PASS"
+
+
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_telemetry_link_signing_error_launches_without_telemetry(tmp_path: Path, runner: str) -> None:
     off = _telemetry_lab(tmp_path / "off", runner, "off")
@@ -1068,6 +1075,7 @@ def test_telemetry_link_signing_error_launches_without_telemetry(tmp_path: Path,
     assert [line for line in lab.logs if "telemetry" in line] == [
         f"qa lane 1 of run-784-{runner} attempt 1: telemetry link not signed (StorageError)"
     ]
+    _assert_reports_pass(lab)
     assert_no_signed_link(lab)
 
 
@@ -1268,7 +1276,7 @@ def test_cloud_lane_telemetry_modes(
 
 @_FAKE_BACKEND
 @pytest.mark.parametrize("roots", ["private", "shared"])
-@pytest.mark.parametrize("failure", ["storage", "start", "poll", "hung-poll", "close"])
+@pytest.mark.parametrize("failure", ["storage", "start", "poll", "hung-poll", "finish"])
 def test_follower_start_and_poll_errors_never_block_lane_or_heartbeat(
     tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, failure: str, roots: str,
 ) -> None:
@@ -1288,7 +1296,7 @@ def test_follower_start_and_poll_errors_never_block_lane_or_heartbeat(
     elif failure == "hung-poll":
         monkeypatch.setattr(follower, "poll_once", hang)
     else:
-        monkeypatch.setattr(follower, {"start": "start", "poll": "poll_once", "close": "close"}[failure], fail)
+        monkeypatch.setattr(follower, {"start": "start", "poll": "poll_once", "finish": "finish"}[failure], fail)
 
     try:
         lab, row = _followed_lab(tmp_path, _replay_env(replay_root, roots))
@@ -1303,12 +1311,9 @@ def test_follower_start_and_poll_errors_never_block_lane_or_heartbeat(
         assert _saved_startup(lab, row).heartbeat_at is not None
         assert roots == "shared" or _heartbeat_record(lab, row).first_seen_at is not None
 
-        lab.silent.clear()
-        lab.tick(2)
+        _assert_reports_pass(lab)
     finally:
         release.set()
-    assert [item[3:5] for item in lab.lanes()] == [("reported", None)]
-    assert lab.header()["result"] == "PASS"
     assert len(polls) == (1 if failure == "hung-poll" else 0)
     stage, kind = {
         "hung-poll": ("poll", "TimeoutError"), "storage": ("start", "RuntimeError"),
@@ -1317,6 +1322,334 @@ def test_follower_start_and_poll_errors_never_block_lane_or_heartbeat(
         f"qa lane 1 of {row.run_id}: telemetry follower {stage} failed ({kind})"
     ]
     assert_no_signed_link(lab)
+
+
+_LANE_EXITS = {
+    "reported": (0, "exit 0"),
+    "gap": (1, "failed; exit 1"),
+    "timed-out": (124, "timed out; exit 124"),
+    "cancelled": (143, "cancelled; killed by signal 15"),
+    "dropped": (143, "cancelled; killed by signal 15"),
+}
+
+
+def _final_row(lab: Lab, lane: str) -> tuple[bool, int | None, str | None, dict[str, int]]:
+    [(finished_at, code, reason, calls)] = lab.run.rows(
+        f"SELECT finished_at, exit_code, exit_reason, tool_calls FROM {telemetry.TABLE} WHERE job_id = ?", lane,
+    )
+    return finished_at is not None, code, reason, json.loads(calls)
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("state", _LANE_EXITS)
+@pytest.mark.parametrize(("runner", "tool"), [("claude-cloud", "Write"), ("cursor-cloud", "edit")])
+def test_cloud_lane_follower_finishes_with_state_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: str, tool: str, state: str,
+) -> None:
+    lab, row = _followed_lab(tmp_path, {}, runner)
+    _put_batch(lab, row, 1, *_edits(runner, "t1"))
+    _settle_followers(lab)
+    assert _final_row(lab, row.lane_id) == (False, None, None, {tool: 1})
+    at_close: list[tuple[str, Any]] = []
+    set_state = qa_cloud._set_state
+
+    def recording(connection: sqlite3.Connection, lane: str, new_state: str, *args: Any, **options: Any) -> None:
+        if lane == row.lane_id:
+            at_close.append((new_state, _final_row(lab, lane)))
+        set_state(connection, lane, new_state, *args, **options)
+
+    monkeypatch.setattr(qa_cloud, "_set_state", recording)
+    if state == "reported":
+        lab.silent.clear()
+    elif state == "gap":
+        lab.fakes[runner].end(row.agent_id)
+    elif state == "timed-out":
+        lab.run.now[0] = row.started_at + 300
+    elif state == "cancelled":
+        with lab.run.queue.connect() as connection:
+            connection.execute("UPDATE jobs SET state = 'failed' WHERE id = ?", (row.job_id,))
+    else:
+        lab.silent.clear()
+        lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick(2)
+
+    final = (True, *_LANE_EXITS[state], {tool: 1})
+    assert at_close == [(state, final)]
+    assert lab.lanes()[0][3] == state
+    assert _final_row(lab, row.lane_id) == final
+    assert row.lane_id not in lab.worker._followers
+    assert not [line for line in lab.logs if "follower" in line]
+
+
+@_FAKE_BACKEND
+def test_dropped_lane_keeps_its_follower_until_the_runner_stops(tmp_path: Path) -> None:
+    lab, row = _followed_lab(tmp_path, {})
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    lab.silent.clear()
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.fakes[row.runner].stop_errors.append(ConnectionError("reset"))
+    lab.tick()
+    assert lab.lanes()[0][3] == "running"
+    assert _final_row(lab, row.lane_id) == (False, None, None, {"Write": 1})
+
+    _put_batch(lab, row, 2, *_edits(row.runner, "t2"), batch=2)
+    lab.tick()
+    assert lab.lanes()[0][3] == "dropped"
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS["dropped"], {"Write": 2})
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("closing", [False, True], ids=["running", "closing"])
+def test_cloud_lane_follower_adopted_after_worker_restart(tmp_path: Path, replay_root: Path, closing: bool) -> None:
+    lab, row = _followed_lab(tmp_path, _progress_env(replay_root))
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    _restart(lab)
+    _put_batch(lab, row, 2, *_edits(row.runner, "t2"), batch=2)
+    if not closing:
+        _settle_followers(lab)
+        assert list(lab.worker._followers) == [row.lane_id]
+    lab.silent.clear()
+    lab.tick()
+
+    assert lab.lanes()[0][3] == "reported"
+    assert _final_row(lab, row.lane_id) == (True, 0, "exit 0", {"Write": 2})
+    assert lab.worker._followers == {}
+
+
+@_FAKE_BACKEND
+def test_sweep_finishes_held_followers_before_deleting_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row = _followed_lab(tmp_path, {})
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    _put_batch(lab, row, 2, *_edits(row.runner, "t2"), batch=2)
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE qa_lanes SET state = 'timed-out' WHERE lane_id = ?", (row.lane_id,))
+        connection.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (row.job_id,))
+    at_delete = []
+    delete = lab.storage.delete_prefix
+    monkeypatch.setattr(
+        lab.storage, "delete_prefix",
+        lambda prefix: at_delete.append(_final_row(lab, row.lane_id)) or delete(prefix),
+    )
+    _sweep_startup_run(lab, row)
+
+    assert at_delete == [(True, *_LANE_EXITS["timed-out"], {"Write": 2})]
+    assert lab.worker._followers == {}
+
+
+def _orphaned_row(lab: Lab, row: LaneRow, state: str, polls: int | None = None) -> None:
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "UPDATE qa_lanes SET state = ?, activity_polls = ? WHERE lane_id = ?", (state, polls, row.lane_id))
+        connection.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (row.job_id,))
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("state", _LANE_EXITS)
+def test_reconcile_finalizes_orphaned_cloud_rows(tmp_path: Path, runner: str, state: str) -> None:
+    lab, row = _followed_lab(tmp_path, {}, runner)
+    _orphaned_row(lab, row, state)
+    _restart(lab)
+    lab.tick()
+    assert _final_row(lab, row.lane_id)[:3] == (True, *_LANE_EXITS[state])
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("case", ["open", "owes-polls", "held"])
+def test_reconcile_leaves_live_cloud_rows_alone(tmp_path: Path, case: str) -> None:
+    lab, row = _followed_lab(tmp_path, {})
+    _orphaned_row(lab, row, "running" if case == "open" else "gap", 2 if case == "owes-polls" else None)
+    if case != "held":
+        _restart(lab)
+    lab.worker._reconcile_terminal_telemetry()
+    assert _final_row(lab, row.lane_id) == (False, None, None, {"Write": 1})
+
+
+@_FAKE_BACKEND
+def test_private_activity_drain_leaves_the_exit_to_reconcile(tmp_path: Path, replay_root: Path) -> None:
+    lab, row = _followed_lab(tmp_path, _progress_env(replay_root))
+    _orphaned_row(lab, row, "timed-out", 0)
+    _restart(lab)
+    lab.worker.stream_activity()
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(qa_cloud.REPLAY_FINISHED,)]
+    lab.tick()
+    assert _final_row(lab, row.lane_id)[:3] == (True, *_LANE_EXITS["timed-out"])
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("failure", ["raise", "unwritten", "slow-storage"])
+def test_follower_finish_errors_never_block_handover_or_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    lab, row = _followed_lab(tmp_path, {})
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    release = threading.Event()
+    fetch = lab.storage.fetch
+
+    def finish(*_: Any, **__: Any) -> bool:
+        if failure == "raise":
+            raise RuntimeError(f"{STORE}/bucket?up={SIGNATURE}")
+        return False
+
+    def slow(key: str, dest: Path, max_bytes: int) -> bool:
+        if "/telemetry/" in key:
+            release.wait(30)
+        return fetch(key, dest, max_bytes)
+
+    if failure == "slow-storage":
+        _put_batch(lab, row, 2, *_edits(row.runner, "t2"), batch=2)
+        monkeypatch.setattr(lab.storage, "fetch", slow)
+    else:
+        monkeypatch.setattr(qa_cloud.CloudRunFollower, "finish", finish)
+    lab.silent.clear()
+    try:
+        began = time.monotonic()
+        lab.tick()
+        assert time.monotonic() - began < qa_cloud.TELEMETRY_FINISH_TIMEOUT + 3
+        assert lab.lanes()[0][3:5] == ("reported", None)
+        lab.tick()
+        assert lab.header()["result"] == "PASS"
+        assert _final_row(lab, row.lane_id) == (True, 0, "exit 0", {"Write": 1})
+    finally:
+        release.set()
+    assert [line for line in lab.logs if "follower" in line] == ([] if failure == "slow-storage" else [
+        f"qa lane 1 of {row.run_id}: telemetry follower finish failed (RuntimeError)"
+    ])
+    assert_no_signed_link(lab)
+
+
+def _cancellable_lab(tmp_path: Path) -> Lab:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.worker.environ = {}
+    _ready_thread(lab)
+    lab.silent.add((0, 1))
+    return lab
+
+
+def _only_lane(lab: Lab) -> LaneRow:
+    [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_runs")
+    [row] = lab.worker._lanes(run_id)
+    return row
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
+def test_cancelled_lane_reads_its_last_batches_after_restart(tmp_path: Path, restart: bool) -> None:
+    lab = _cancellable_lab(tmp_path)
+    lab.tick()
+    row = _only_lane(lab)
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    if restart:
+        _restart(lab)
+    _put_batch(lab, row, 2, *_edits(row.runner, "t2"), batch=2)
+    _cancel_by_new_head(lab)
+    lab.tick()
+
+    assert lab.lanes()[0][3] == "cancelled"
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS["cancelled"], {"Write": 2})
+
+
+@_FAKE_BACKEND
+def test_cancelled_lane_recovered_after_a_launch_crash_writes_its_row(tmp_path: Path) -> None:
+    lab = _cancellable_lab(tmp_path)
+    _crash_after_launch(lab)
+    row = _only_lane(lab)
+    assert (row.state, row.agent_id) == ("launching", None)
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _restart(lab)
+    _cancel_by_new_head(lab)
+    lab.tick()
+
+    assert lab.lanes()[0][3] == "cancelled"
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS["cancelled"], {"Write": 1})
+
+
+@contextlib.contextmanager
+def _interrupted_close(lab: Lab) -> Iterator[None]:
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "CREATE TRIGGER interrupt_close BEFORE UPDATE OF state ON qa_lanes "
+            "BEGIN SELECT RAISE(FAIL, 'interrupted'); END"
+        )
+    yield
+    with lab.run.queue.connect() as connection:
+        connection.execute("DROP TRIGGER interrupt_close")
+
+
+@_FAKE_BACKEND
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "restarted"])
+@pytest.mark.parametrize("state", ["reported", "cancelled", "dropped"])
+def test_retried_close_corrects_the_exit_of_an_interrupted_one(tmp_path: Path, state: str, restart: bool) -> None:
+    lab = _cancellable_lab(tmp_path)
+    lab.tick()
+    row = _only_lane(lab)
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    lab.silent.clear()
+    with _interrupted_close(lab):
+        lab.tick()
+    assert lab.lanes()[0][3] == "running"
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS["reported"], {"Write": 1})
+    if restart:
+        _restart(lab)
+    if state == "cancelled":
+        _cancel_by_new_head(lab)
+        lab.tick()
+    elif state == "dropped":
+        lab.worker._plan(lab.worker._active_jobs()[0])
+        lab.worker._drop(row, "evidence-refused")
+    else:
+        lab.tick()
+
+    assert lab.lanes()[0][3] == state
+    assert _final_row(lab, row.lane_id) == (True, *_LANE_EXITS[state], {"Write": 1})
+
+
+@_FAKE_BACKEND
+def test_reconcile_corrects_an_exit_written_after_the_lane_ended(tmp_path: Path) -> None:
+    lab, row = _followed_lab(tmp_path, {})
+    _orphaned_row(lab, row, "cancelled")
+    lab.worker._followers.pop(row.lane_id).follower.finish(0)
+    assert _final_row(lab, row.lane_id)[:3] == (True, *_LANE_EXITS["reported"])
+    lab.tick()
+    assert _final_row(lab, row.lane_id)[:3] == (True, *_LANE_EXITS["cancelled"])
+
+
+@_FAKE_BACKEND
+def test_hung_final_write_never_blocks_handover_or_verdict(tmp_path: Path) -> None:
+    lab, row = _followed_lab(tmp_path, {})
+    _put_batch(lab, row, 1, *_edits(row.runner, "t1"))
+    _settle_followers(lab)
+    release = threading.Event()
+
+    def hang() -> NoReturn:
+        release.wait(30)
+        raise sqlite3.OperationalError("database is locked")
+
+    lab.worker._followers[row.lane_id].follower._session.connect = hang
+    lab.silent.clear()
+    try:
+        began = time.monotonic()
+        lab.tick(2)
+        assert time.monotonic() - began < qa_cloud.TELEMETRY_FINISH_TIMEOUT + 3
+        assert not release.is_set()
+        assert lab.lanes()[0][3:5] == ("reported", None)
+        assert lab.header()["result"] == "PASS"
+        assert _final_row(lab, row.lane_id) == (True, 0, "exit 0", {"Write": 1})
+    finally:
+        release.set()
+    assert [line for line in lab.logs if "follower" in line] == [
+        f"qa lane 1 of {row.run_id}: telemetry follower finish failed (TimeoutError)"
+    ]
 
 
 class _HandoverLab:
@@ -1608,6 +1941,7 @@ def test_brief_too_large_drops_telemetry_first(tmp_path: Path) -> None:
     lab = _signed_lab(tmp_path / "run")
     lab.worker.environ = {}
     lab.enqueue(ids=1, pad=pad)
+    lab.silent.add((0, 1))
     lab.tick()
 
     [lane] = lab.launched()
@@ -1616,6 +1950,7 @@ def test_brief_too_large_drops_telemetry_first(tmp_path: Path) -> None:
     assert "qa-heartbeat 1" in lane.brief
     assert sorted(_receipts(lane.brief)) == sorted(STARTUP_PHASES)
     assert not [line for line in lab.logs if "omitted by design" in line]
+    _assert_reports_pass(lab)
 
 
 _STARTUP_STAGES = {
