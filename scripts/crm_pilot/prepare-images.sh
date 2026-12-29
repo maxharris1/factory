@@ -5,7 +5,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd -P)
 [[ $SUPABASE_INTERNAL_IMAGE_REGISTRY == ghcr.io ]]
 [[ $DOCKER_HOST == "unix://$HOME/runtime/docker.sock" && -S $HOME/runtime/docker.sock && -O $HOME/runtime/docker.sock ]]
-docker info --format '{{json .SecurityOptions}}' | grep -q rootless
+docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q rootless
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 postgres=
@@ -20,17 +20,83 @@ while read -r tag digest rest; do
     bash "$root/diagnose.sh" /dev/null "$log"
     exit 1
   fi
-  docker image tag "$repo@$digest" "ghcr.io/supabase/$tag"
+  if ! docker image tag "$repo@$digest" "ghcr.io/supabase/$tag" >"$log" 2>&1; then
+    echo image_tag=failed
+    bash "$root/diagnose.sh" /dev/null "$log"
+    exit 1
+  fi
 done <"$root/images.lock"
 echo 'service_images=ready'
 # A successful pull does not exercise the OCI runtime. Use only the locked
 # manifest, with no ports, network, host mounts, capabilities or CRM files.
 [[ -n $postgres ]]
 echo stage=container-probe
-if ! timeout 60 docker run --rm --pull=never --network=none --read-only --cap-drop ALL \
-     --entrypoint /bin/true "$postgres" >"$log" 2>&1; then
-  echo container_probe=failed
+# Keep one 60-second budget for the single probe. Never echo Docker output.
+probe="crm-probe-$(cat /proc/sys/kernel/random/uuid)"
+deadline=$((SECONDS+60))
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if timeout 15 docker rm -fv "$probe" >"$log" 2>&1; then
+    echo probe_cleanup=removed
+  elif grep -Eqi 'no such (object|container)' "$log"; then
+    echo probe_cleanup=absent
+  else
+    echo probe_cleanup=failed
+    rc=1
+  fi
+  rm -f "$log"
+  if ((rc)); then echo container_probe=failed; else echo container_probe=passed; fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+failure() {
+  # Inspect only this probe. Classify errors privately, including daemon-side
+  # messages which docker start may omit. No paths or free text in output.
+  timeout 5 docker inspect --format '{{.State.Error}}' "$probe" >>"$log" 2>/dev/null || true
+  if grep -Eqi 'apparmor|selinux' "$log"; then echo probe_error=security-profile
+  elif grep -Eqi 'cgroup|systemd|dbus|session bus' "$log"; then echo probe_error=cgroup-or-session
+  elif grep -Eqi 'user namespace|userns|uid_map|gid_map|subuid|subgid' "$log"; then echo probe_error=user-namespace
+  elif grep -Eqi 'read-only file system|EROFS' "$log"; then echo probe_error=read-only
+  elif grep -Eqi 'no such image|image .*not found|manifest unknown' "$log"; then echo probe_error=image
+  elif grep -Eqi 'exec format|executable file not found|stat /bin/true|exec /bin/true' "$log"; then echo probe_error=entrypoint
+  elif grep -Eqi 'mount|overlay|snapshotter' "$log"; then echo probe_error=filesystem
+  elif grep -Eqi 'no such file or directory|not found' "$log"; then echo probe_error=missing-file
+  elif grep -Eqi 'unknown flag|invalid argument|invalid reference' "$log"; then echo probe_error=invalid-argument
+  elif [[ ! -s $log ]]; then echo probe_error=no-output
+  else echo probe_error=other
+  fi
   bash "$root/diagnose.sh" /dev/null "$log"
   exit 1
+}
+step() {
+  local phase=$1 remaining=$((deadline-SECONDS)) rc=0
+  if ((remaining <= 0)); then
+    echo "probe_${phase}=budget-exhausted"
+    exit 1
+  fi
+  if [[ $phase == wait ]]; then
+    status=$(timeout "$remaining" docker "$@" 2>"$log") || rc=$?
+  else
+    timeout "$remaining" docker "$@" >"$log" 2>&1 || rc=$?
+  fi
+  echo "probe_${phase}_rc=$rc"
+  if ((rc)); then failure; fi
+}
+step create --name "$probe" --pull=never --network=none --read-only --cap-drop ALL \
+  --entrypoint /bin/true "$postgres"
+step start "$probe"
+step wait "$probe"
+# docker wait can succeed even though the process failed. Only accept one
+# canonical exit code. Ignore arbitrary stderr and malformed responses.
+if [[ ! $status =~ ^(0|[1-9][0-9]{0,2})$ ]] || ((status > 255)); then
+  echo probe_exit=unconfirmed
+  failure
 fi
-echo container_probe=passed
+echo "probe_exit=$status"
+if ((status)); then
+  timeout 5 docker logs --tail 5 "$probe" >>"$log" 2>&1 || true
+  failure
+fi
