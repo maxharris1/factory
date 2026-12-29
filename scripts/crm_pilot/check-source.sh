@@ -5,8 +5,8 @@ set -euo pipefail
 exec 2>/dev/null
 [[ $# == 1 && $1 =~ ^[0-9a-f]{40}$ ]]
 [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$1" ]]
-# CRM #419 (deeae00) plus #414 (8d5eae4), merged without conflict.
-approved=474dcb17d6d4c7165f47121b30de046022d3e017
+# CRM main (536147f) plus #419 (deeae00) and #414 (8d5eae4).
+approved=e0b0489b996c72ec11210b8f739910f181bef913
 caller=.github/workflows/crm-proof.yml
 export GIT_INDEX_FILE="$PWD/.git/review-index"
 git read-tree "$1"

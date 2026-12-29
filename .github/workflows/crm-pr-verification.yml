@@ -95,7 +95,7 @@ jobs:
           git init -q factory
           git -C factory fetch -q --no-tags --depth=1 https://github.com/maxharris1/factory.git refs/heads/main
           # github.sha refers to the caller. Validate the entire verifier before checkout.
-          test "$(git -C factory rev-parse FETCH_HEAD:scripts/crm_pilot)" = df10e51535872fde2c6a9be1ee0f7e4c00d1b18a
+          test "$(git -C factory rev-parse FETCH_HEAD:scripts/crm_pilot)" = c1d28c815a70cf4465c0130ef994cc7e9576beb9
           git -C factory checkout -q FETCH_HEAD -- scripts/crm_pilot
           bash factory/scripts/crm_pilot/prove.sh
           PILOT
