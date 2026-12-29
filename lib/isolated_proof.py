@@ -53,27 +53,28 @@ class Verdict:
         return not self.reasons
 
 
+# `|` separates the values that all count as a pass.
 _AREAS = {
     "scenario": {"edge_users": "ready", "edge_google_connect": "ready",
                  "google_1280": "passed", "google_390": "passed"},
     "regression": {"browser_cases": "16", "synthetic_rows": "24", "reset_readback": "ok",
                    "reseed_cases": "2", "reseed_rows": "6"},
-    "cleanup": {"teardown": "stopped", "daemon_empty": "yes", "user_manager_cleanup": "stopped"},
+    "cleanup": {"probe_cleanup": "removed|absent", "probe_volume_cleanup": "removed|absent",
+                "teardown": "stopped", "daemon_empty": "yes", "daemon_cleanup": "stopped",
+                "user_manager_cleanup": "stopped"},
 }
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _PIN = re.compile(r"(?<=crm-pr-verification\.yml@)[0-9a-f]{40}$", re.M)
 # `gh run view --log` puts the job and step names before the timestamp. The jobs API does not.
-_LOG_LINE = re.compile(r"^(?:[^\t\n]*\t[^\t\n]*\t)?\d{4}-\d\d-\d\dT[\d:.]+Z (.*?)\r?$", re.M)
+_LOG_LINE = re.compile(r"^(?:([^\t\n]*)\t[^\t\n]*\t)?\d{4}-\d\d-\d\dT[\d:.]+Z (.*?)\r?$", re.M)
 
 
 def _at(value: object, path: str) -> object:
     for key in path.split("."):
-        if isinstance(value, dict):
-            value = value.get(key)
-        elif isinstance(value, list) and key == "0" and len(value) == 1:
-            value = value[0]
+        if key == "0":
+            value = value[0] if isinstance(value, list) and len(value) == 1 else None
         else:
-            return None
+            value = value.get(key) if isinstance(value, dict) else None
     return value
 
 
@@ -82,12 +83,19 @@ def _text(bundle: object, path: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("repeated key")
+    return value
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _area(markers: dict[str, set[str]], expected: dict[str, str]) -> str:
-    if any(markers.get(key, set()) - {value} for key, value in expected.items()):
+    if any(markers.get(key, set()) - set(value.split("|")) for key, value in expected.items()):
         return "failed"
     return "passed" if all(key in markers for key in expected) else "unverified"
 
@@ -97,6 +105,9 @@ def verify(bundle: object, reviewed: Reviewed = Reviewed()) -> Verdict:
     run_id, job_id = _at(bundle, "run.id"), _at(bundle, "jobs.0.id")
     conclusion, job_name = _at(bundle, "jobs.0.conclusion"), _text(bundle, "jobs.0.name")
     steps = _at(bundle, "jobs.0.steps")
+    results = [(name, _text(step, "status"), _text(step, "conclusion"))
+               for step in (steps if isinstance(steps, list) else [])
+               if (name := _text(step, "name")) in reviewed.steps]
     pinned = f"{reviewed.workflow_ref}@{reviewed.factory_pin}"
 
     expected = {
@@ -132,7 +143,8 @@ def verify(bundle: object, reviewed: Reviewed = Reviewed()) -> Verdict:
         expected[f"callers.{source}.path"] = reviewed.caller_path
         expected[f"callers.{source}.mode"] = "100644"
 
-    lines = _LOG_LINE.findall(_text(bundle, "log.text"))
+    logged = [match.groups() for match in _LOG_LINE.finditer(_text(bundle, "log.text"))]
+    lines = [line for _, line in logged]
     markers: dict[str, set[str]] = {}
     for line in lines:
         key, separator, value = line.partition("=")
@@ -148,12 +160,15 @@ def verify(bundle: object, reviewed: Reviewed = Reviewed()) -> Verdict:
         "jobs.0.id": type(job_id) is int,
         "jobs.0.name": job_name.endswith(f" / {reviewed.job_name}"),
         "jobs.0.conclusion": conclusion in ("success", "failure"),
-        "jobs.0.steps": isinstance(steps, list)
-        and set(reviewed.steps) <= {_text(step, "name") for step in steps},
+        "jobs.0.steps": tuple(name for name, *_ in results) == reviewed.steps,
+        "jobs.0.steps.conclusion": conclusion != "success"
+        or all(result == ["completed", "success"] for _, *result in results),
         "workflow": _sha256(_text(bundle, "workflow")) == reviewed.workflow_sha256,
         "log.text": lines,
+        "log.job": {job for job, _ in logged} in ({None}, {job_name}),
         "log.uses": uses in ([f"Uses: {pinned}"], [f"Uses: {pinned} ({reviewed.factory_pin})"]),
-        "log.job_name": f"Complete job name: {job_name}" in lines,
+        "log.job_name": [line for line in lines if line.startswith("Complete job name: ")]
+        == [f"Complete job name: {job_name}"],
         "log.revision": markers.get("revision") == {head},
         "log.isolated_crm_trial": markers.get("isolated_crm_trial")
         == ({"passed"} if conclusion == "success" else None),
@@ -182,7 +197,7 @@ def main(argv: list[str]) -> int:
     try:
         path, = argv
         with open(path, "rb") as file:
-            verdict, code = verify(json.load(file)), None
+            verdict, code = verify(json.load(file, object_pairs_hook=_unique_keys)), None
     except (OSError, ValueError, RecursionError):
         verdict, code = Verdict(("bundle",)), 2
     print("provenance=" + ("trusted" if verdict.trusted else "unverified"))

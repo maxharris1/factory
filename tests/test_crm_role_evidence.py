@@ -13,7 +13,7 @@ import yaml
 
 from lib.brief import render_brief
 from lib.brief.cloud_dev import render_cloud_build_brief, render_cloud_fix_brief
-from lib.isolated_proof import Reviewed, verify
+from lib.isolated_proof import _AREAS, Reviewed, verify
 from tests.regenerate_brief_snapshots import _job
 from tests.test_cloud_bundle import _factory, _targets
 
@@ -180,6 +180,7 @@ jobs:
 """
 REVIEWED = replace(Reviewed(), caller_template_sha256=hashlib.sha256(CALLER.encode()).hexdigest())
 PINNED = f"{REVIEWED.workflow_ref}@{REVIEWED.factory_pin}"
+JOB_NAME = "isolated / Settings and independent regression"
 AREAS = ("scenario", "regression", "cleanup")
 
 
@@ -207,13 +208,14 @@ def _swap_callers(bundle, old, new, sources=("base", "head", "execution")):
 
 
 def _bundle():
-    name = "isolated / Settings and independent regression"
     lines = [
-        f"Uses: {PINNED} ({REVIEWED.factory_pin})", f"Complete job name: {name}",
-        "\x1b[36;1m      echo user_manager_cleanup=failed\x1b[0m", f"revision={HEAD}",
+        f"Uses: {PINNED} ({REVIEWED.factory_pin})", f"Complete job name: {JOB_NAME}",
+        "\x1b[36;1m      echo user_manager_cleanup=failed\x1b[0m",
+        "probe_cleanup=removed", "probe_volume_cleanup=absent", f"revision={HEAD}",
         "edge_google_connect=ready", "edge_users=ready", "google_1280=passed", "google_390=passed",
         "browser_cases=16", "synthetic_rows=24", "reset_readback=ok", "reseed_cases=2", "reseed_rows=6",
-        "teardown=stopped", "daemon_empty=yes", "user_manager_cleanup=stopped", "isolated_crm_trial=passed",
+        "teardown=stopped", "daemon_empty=yes", "daemon_cleanup=stopped", "user_manager_cleanup=stopped",
+        "isolated_crm_trial=passed",
     ]
     caller = CALLER.replace("FACTORY_PIN", REVIEWED.factory_pin)
     return {
@@ -227,9 +229,10 @@ def _bundle():
                                "base": {"sha": BASE, "ref": "main"}}],
             "referenced_workflows": [{"path": PINNED, "sha": REVIEWED.factory_pin}],
         },
-        "jobs": [{"id": 70, "run_id": 7, "run_attempt": 1, "head_sha": HEAD, "name": name,
+        "jobs": [{"id": 70, "run_id": 7, "run_attempt": 1, "head_sha": HEAD, "name": JOB_NAME,
                   "status": "completed", "conclusion": "success",
-                  "steps": [{"name": "Set up job"}, *({"name": step} for step in REVIEWED.steps)]}],
+                  "steps": [{"name": step, "status": "completed", "conclusion": "success"}
+                            for step in ("Set up job", *REVIEWED.steps)]}],
         "execution": {"run_id": 7, "run_attempt": 1, "commit": MERGE, "parents": [BASE, HEAD]},
         "callers": {source: {"commit": commit, "path": REVIEWED.caller_path, "mode": "100644", "text": caller}
                     for source, commit in (("base", BASE), ("head", HEAD), ("execution", MERGE))},
@@ -261,13 +264,20 @@ def test_reviewed_identity_is_pinned():
     for guard in (f"github.repository == '{reviewed.repo}'", f"number == {reviewed.pr} ",
                   f"github.head_ref == '{reviewed.head_ref}'", f"github.base_ref == '{reviewed.base_ref}'"):
         assert guard in job["if"]
+    scripts = [job["steps"][-1]["run"], *(path.read_text() for path in PILOT.glob("*.sh"))]
+    reported = set(re.findall(r"(?:echo|remove) (\w*(?:cleanup|teardown))\b", "\n".join(scripts)))
+    assert {"daemon_cleanup", "probe_cleanup", "user_manager_cleanup"} <= reported <= set(_AREAS["cleanup"])
+
+
+def _prefix_log(bundle, job=JOB_NAME):
+    bundle["log"]["text"] = re.sub("^(?=2026)", f"{job}\tVerify\t", bundle["log"]["text"], flags=re.M)
 
 
 @pytest.mark.parametrize("style", ["api", "gh"])
 def test_accepts_exact_match_only(style):
     bundle = _bundle()
     if style == "gh":
-        bundle["log"]["text"] = re.sub("^", "isolated\tVerify\t", bundle["log"]["text"].rstrip("\n"), flags=re.M)
+        _prefix_log(bundle)
     verdict = verify(bundle, REVIEWED)
     assert verdict.reasons == () and verdict.trusted and verdict.credit
     assert [getattr(verdict, area) for area in AREAS] == ["passed"]*3
@@ -316,6 +326,35 @@ def _rerun(bundle):
 
 def _skipped(bundle):
     bundle["run"]["conclusion"] = bundle["jobs"][0]["conclusion"] = "skipped"
+
+
+def _log_from_two_jobs(bundle):
+    _prefix_log(bundle)
+    _swap(bundle, "log.text", f"{JOB_NAME}\tVerify\t2026-12-29T00:00:00.0000000Z teardown=",
+          "unrelated / other job\tVerify\t2026-12-29T00:00:00.0000000Z teardown=")
+
+
+def _partly_prefixed_log(bundle):
+    _swap(bundle, "log.text", "2026-12-29T00:00:00.0000000Z teardown=",
+          f"{JOB_NAME}\tVerify\t2026-12-29T00:00:00.0000000Z teardown=")
+
+
+def _keyed(path, /, **other):
+    def change(bundle):
+        *parents, last = path.split(".")
+        for key in parents:
+            bundle = bundle[key]
+        only, = bundle[last]
+        bundle[last] = {"0": only, "1": {**only, **other}}
+    return change
+
+
+def _step(**result):
+    return lambda bundle: bundle["jobs"][0]["steps"][-1].update(result)
+
+
+def _repeat_step(**result):
+    return lambda bundle: bundle["jobs"][0]["steps"].append({**bundle["jobs"][0]["steps"][-1], **result})
 
 
 def _set(path, value):
@@ -369,7 +408,23 @@ def _text(path, old, new):
     pytest.param(_set("jobs.0.run_id", 8), "jobs.0.run_id", id="job-from-other-run"),
     pytest.param(_set("jobs.0.run_attempt", 2), "jobs.0.run_attempt", id="job-from-other-attempt"),
     pytest.param(lambda b: b["jobs"].append(b["jobs"][0]), "jobs.0.id", id="extra-job"),
+    pytest.param(_keyed("jobs", id=71, conclusion="skipped"), "jobs.0.id", id="keyed-jobs"),
+    pytest.param(_keyed("run.pull_requests", number=415), "run.pull_requests.0.number", id="keyed-pull-requests"),
+    pytest.param(_keyed("run.referenced_workflows", path="evil/x"), "run.referenced_workflows.0.path",
+                 id="keyed-workflows"),
+    pytest.param(_step(conclusion="skipped"), "jobs.0.steps.conclusion", id="skipped-step"),
+    pytest.param(_step(conclusion="failure"), "jobs.0.steps.conclusion", id="failed-step"),
+    pytest.param(_step(conclusion=None), "jobs.0.steps.conclusion", id="step-without-conclusion"),
+    pytest.param(_step(status="in_progress"), "jobs.0.steps.conclusion", id="unfinished-step"),
+    pytest.param(lambda b: b["jobs"][0]["steps"].pop(), "jobs.0.steps", id="missing-step"),
+    pytest.param(_repeat_step(), "jobs.0.steps", id="duplicate-step"),
+    pytest.param(_repeat_step(conclusion="skipped"), "jobs.0.steps", id="conflicting-step"),
     pytest.param(_set("log.job_id", 71), "log.job_id", id="log-from-other-job"),
+    pytest.param(_log_from_two_jobs, "log.job", id="line-from-other-job"),
+    pytest.param(_partly_prefixed_log, "log.job", id="line-from-unnamed-job"),
+    pytest.param(lambda b: _prefix_log(b, "other / job"), "log.job", id="every-line-from-other-job"),
+    pytest.param(_text("log.text", "Z probe_cleanup=", "Z Complete job name: unrelated / other job\n"
+                       "2026-12-29T00:00:00.0000000Z probe_cleanup="), "log.job_name", id="log-of-two-jobs"),
     pytest.param(_text("log.text", f"revision={HEAD}", f"revision={BASE}"), "log.revision", id="log-revision"),
     pytest.param(_text("log.text", f"Uses: {PINNED}", "Uses: evil/x@main"), "log.uses", id="log-workflow"),
     pytest.param(_text("log.text", "name: isolated /", "name: other /"), "log.job_name", id="log-job-name"),
@@ -387,6 +442,10 @@ def test_rejects_substituted_proof(change, reason):
     ("Z teardown=stopped\n", "Z xteardown=stopped\n", "unverified"),
     ("teardown=stopped", "teardown=failed", "failed"),
     ("daemon_empty=yes", "daemon_empty=no", "failed"),
+    ("Z daemon_cleanup=stopped\n", "Z \n", "unverified"),
+    ("daemon_cleanup=stopped", "daemon_cleanup=failed", "failed"),
+    ("Z probe_cleanup=removed\n", "Z \n", "unverified"),
+    ("probe_volume_cleanup=absent", "probe_volume_cleanup=failed", "failed"),
 ])
 def test_incomplete_teardown_gets_no_credit(old, new, cleanup):
     bundle = _bundle()
@@ -398,9 +457,19 @@ def test_incomplete_teardown_gets_no_credit(old, new, cleanup):
 def _failed_run(old, new):
     bundle = _bundle()
     bundle["run"]["conclusion"] = bundle["jobs"][0]["conclusion"] = "failure"
+    _step(conclusion="failure")(bundle)
     _swap(bundle, "log.text", "isolated_crm_trial=passed", "")
     _swap(bundle, "log.text", old, new)
     return bundle
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "skipped"])
+def test_failed_run_keeps_its_diagnosis(conclusion):
+    bundle = _failed_run("daemon_cleanup=stopped", "daemon_cleanup=failed")
+    _step(conclusion=conclusion)(bundle)
+    verdict = verify(bundle, REVIEWED)
+    assert verdict.trusted and not verdict.credit
+    assert [getattr(verdict, area) for area in AREAS] == ["passed", "passed", "failed"]
 
 
 @pytest.mark.parametrize("google, regression", [("passed", "failed"), ("blocked", "unverified")])
@@ -446,6 +515,9 @@ def test_cli_reports_areas_separately(tmp_path):
     code, lines = run(good, cwd=ROOT)
     assert code == 1 and lines[0] == "provenance=unverified" and lines[-4:] == unverified
     assert lines[1:-4] == [f"reason=callers.{source}.text" for source in ("base", "head", "execution")]
-    for content, args in (("{", (str(path),)), ("["*100_000, (str(path),)), (good, (str(tmp_path / "none"),)),
-                          (good, ())):
+    other_job = json.dumps([dict(_bundle()["jobs"][0], id=71, conclusion="skipped")])
+    repeated = f'{{"jobs": {other_job}, {good[1:]}'
+    assert json.loads(repeated) == json.loads(good)
+    for content, args in (("{", (str(path),)), ("["*100_000, (str(path),)), (repeated, (str(path),)),
+                          (good, (str(tmp_path / "none"),)), (good, ())):
         assert run(content, args=args) == (2, ["provenance=unverified", "reason=bundle", *unverified])
