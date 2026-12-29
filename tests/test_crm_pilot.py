@@ -215,6 +215,8 @@ def test_boot_report_limits_output_to_known_service_milestones(tmp_path, monkeyp
     docker = tmp_path / "docker"
     docker.write_text("""#!/bin/sh
 [ "$1" = events ] || exit 2
+[ "$4" = --until ] || exit 2
+case "$5" in *.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) exit 1 ;; esac
 case "$*" in *"label=com.supabase.cli.project=atomic-crm-e2e-lane-4 "*) ;; *) exit 1 ;; esac
 [ ! -f "$HOME/error" ] || { echo PRIVATE >&2; exit 1; }
 echo "create supabase_db_atomic-crm-e2e-lane-4"
@@ -324,3 +326,54 @@ esac
             assert f"--host=unix://{tmp_path}/runtime/docker.sock --exec-opt native.cgroupdriver=systemd" in calls
             assert calls.endswith("systemctl --user stop crmproof-docker.service\n")
             assert ("daemon_cleanup=failed" in result.stdout) == ("stop_rc" in override)
+
+
+def test_failed_supabase_operation_is_classified_from_its_own_error(tmp_path):
+    log = tmp_path / "stack.log"
+    exit_file = tmp_path / "stack.exit"
+    exit_file.write_text("1\n")
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+
+    def report():
+        r = subprocess.run(["bash", PILOT / "boot-status.sh", log], env=env, check=True,
+                           text=True, capture_output=True)
+        assert not r.stderr
+        lines = r.stdout.splitlines()
+        assert lines[-1] == "service_events=unavailable"
+        return lines[:-1]
+
+    failed = ["supabase_start=failed", "boot_phase=database"]
+    prefix = "Starting database...\n::error::PRIVATE permission denied\n"
+    create = "failed to create docker container: Error response from daemon: "
+    start = 'failed to start docker container "PRIVATE": '
+    for msg, op, cause in [
+        (create + "port is already allocated", "create", "port-busy"),
+        (create + "unable to derive IP for host-gateway", "create", "host-gateway"),
+        (create + "No such image: PRIVATE", "create", "image-missing"),
+        (create + "invalid mount config", "create", "mount"),
+        (create + "network PRIVATE not found", "create", "network"),
+        (create + "client version is too old", "create", "api-version"),
+        (create + "PRIVATE", "create", "unknown"),
+        (start + "userland proxy: bind: address already in use", "start", "port-busy"),
+        (start + "RootlessKit port driver failed", "start", "port-forwarder"),
+        (start + "systemd cgroup failure", "start", "cgroup-session"),
+        (start + "AppArmor denial", "start", "security-profile"),
+        (start + "failed to create task", "start", "runtime"),
+        ("error running container: exit 1", "run", "process-exit"),
+    ]:
+        log.write_text(prefix + msg + "\n::warning::PRIVATE\n" + start + "disk quota exceeded\n")
+        assert report() == failed + [f"container_op={op}", f"container_cause={cause}"]
+
+    daemon = tmp_path / "daemon.log"
+    daemon.write_text('Handler for DELETE /containers/PRIVATE returned error: mount failed\n'
+                      'Handler for POST /v1.47/containers/PRIVATE/start returned error: '
+                      'setup network PRIVATE: operation not permitted\n')
+    log.write_text(prefix + start + "mount PRIVATE: read-only file system\n")
+    assert report() == failed + ["container_op=start", "container_cause=mount", "container_detail=read-only",
+                                 "daemon_op=start", "daemon_cause=network", "daemon_detail=permission"]
+    daemon.write_text('Handler for POST /v1.47/containers/create?name=PRIVATE returned error: '
+                      'volume PRIVATE: invalid argument\n')
+    log.write_text(prefix)
+    assert report() == failed + ["daemon_op=create", "daemon_cause=volume", "daemon_detail=invalid-argument"]
+    exit_file.write_text("0\n")
+    assert report() == ["supabase_start=passed", "boot_phase=database"]

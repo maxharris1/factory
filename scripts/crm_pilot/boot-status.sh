@@ -15,6 +15,17 @@ elif grep -Eq '^Initiali[sz]ing schema' "$log"; then echo boot_phase=schema
 elif grep -q '^Starting database' "$log"; then echo boot_phase=database
 else echo boot_phase=before-database-marker
 fi
+# The probe succeeded before stack launch. Use only failed create/start
+# handlers on this disposable daemon as a separate, corroborating signal.
+if [[ -f $HOME/stack.exit ]] && grep -Eq '^[1-9][0-9]{0,2}$' "$HOME/stack.exit"; then
+  classifier="$(dirname "$0")/container-error.awk"
+  classify() {
+    [[ -f $1 && ! -L $1 && -O $1 ]] || return 0
+    LC_ALL=C timeout 5 awk -v daemon="$2" -f "$classifier" <"$1" 2>/dev/null || echo container_diagnostic=unavailable
+  }
+  classify "$log" 0
+  classify "$HOME/daemon.log" 1
+fi
 if [[ ! -S $HOME/runtime/docker.sock || ! -O $HOME/runtime/docker.sock ||
       ${DOCKER_HOST:-} != "unix://$HOME/runtime/docker.sock" ]]; then
   echo service_events=unavailable
@@ -22,7 +33,8 @@ if [[ ! -S $HOME/runtime/docker.sock || ! -O $HOME/runtime/docker.sock ||
 fi
 # The private daemon is fresh. Read only its bounded history, after teardown.
 # Never include arbitrary names, event JSON, arguments or errors in output.
-if ! events=$(timeout 8 docker events --since 0 --until "$(date +%s)" \
+# Include events in the current second, even on an immediate boot failure.
+if ! events=$(timeout 8 docker events --since 0 --until "$(date +%s.%N)" \
     --filter type=container --filter label=com.supabase.cli.project=atomic-crm-e2e-lane-4 \
     --format '{{.Action}} {{index .Actor.Attributes "name"}}' 2>/dev/null); then
   echo service_events=unavailable
