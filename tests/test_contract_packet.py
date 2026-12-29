@@ -328,7 +328,8 @@ def _assert_refused_without_sentinels(fn, sentinels: tuple[str, ...]) -> PacketR
     exc = exc_info.value
     assert exc.__cause__ is None
     assert exc.__context__ is None
-    formatted = "".join(traceback.format_exception_only(type(exc), exc))
+    assert exc.__suppress_context__ is True
+    formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     for surface in (
         str(exc),
         repr(exc),
@@ -339,6 +340,33 @@ def _assert_refused_without_sentinels(fn, sentinels: tuple[str, ...]) -> PacketR
     ):
         _assert_no_sentinels(surface, sentinels)
     return exc
+
+
+def _assert_refused_in_recovery_without_sentinels(
+    fn, lookup_key: str, sentinels: tuple[str, ...],
+) -> PacketRefused:
+    try:
+        try:
+            {}[lookup_key]
+        except KeyError:
+            fn()
+    except PacketRefused as exc:
+        assert exc.__cause__ is None
+        assert exc.__suppress_context__ is True
+        formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        formatted_exc = traceback.format_exc()
+        for surface in (
+            str(exc),
+            repr(exc),
+            " ".join(str(arg) for arg in exc.args),
+            exc.reason,
+            exc.field or "",
+            formatted,
+            formatted_exc,
+        ):
+            _assert_no_sentinels(surface, sentinels)
+        return exc
+    raise AssertionError("expected PacketRefused")
 
 
 def test_sentinels_absent_from_public_output_errors_and_diagnostics(caplog, capsys):
@@ -540,10 +568,13 @@ def test_sentinels_absent_from_public_output_errors_and_diagnostics(caplog, caps
     ]
     for call in refusal_calls:
         _assert_refused_without_sentinels(call, sentinels)
+        _assert_refused_in_recovery_without_sentinels(call, upstream_key, sentinels)
 
     for call, expected in (
         (lambda: verify_packet("null"), ("not an object", None)),
+        (lambda: verify_packet("{"), ("not strict JSON", None)),
         (lambda: verify_packet(f'{{"contract": "{upstream_key}", "broken": '), ("not strict JSON", None)),
+        (lambda: generate_synthetic_example(tailnet_sentinel), ("private-tailnet-url-detected", "contract")),
         (lambda: generate_synthetic_example("issue-state", seed=10**5000), ("invalid seed", "seed")),
         (
             lambda: export_packet({**example, "label": tailnet_sentinel}, contract="issue-state"),
@@ -560,6 +591,14 @@ def test_sentinels_absent_from_public_output_errors_and_diagnostics(caplog, caps
     ):
         exc = _assert_refused_without_sentinels(call, sentinels)
         assert (exc.reason, exc.field) == expected
+        recovery_exc = _assert_refused_in_recovery_without_sentinels(call, upstream_key, sentinels)
+        assert (recovery_exc.reason, recovery_exc.field) == expected
+
+    try:
+        {}[upstream_key]
+    except KeyError:
+        assert verify_packet(packet_text) == verified
+        assert generate_synthetic_example("issue-state", seed=7) == example
 
     for bad_record, expected_field in (
         (

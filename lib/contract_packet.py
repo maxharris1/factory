@@ -53,6 +53,7 @@ class PacketRefused(ValueError):
         super().__init__(reason if field is None else f"{field}: {reason}")
         self.reason = reason
         self.field = field
+        self.__suppress_context__ = True
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,7 @@ def generate_synthetic_example(contract: str, *, seed: int = 0, version: int = 1
     except ValueError:
         material = None
     if material is None:
-        raise PacketRefused("invalid seed", "seed")
+        raise PacketRefused("invalid seed", "seed") from None
     digest = hashlib.sha256(material.encode("ascii")).digest()
     base = _LABEL_BASES[digest[2] % len(_LABEL_BASES)]
     suffix = _LABEL_SUFFIXES[digest[5] % len(_LABEL_SUFFIXES)]
@@ -169,7 +170,7 @@ def _parse(text: str) -> dict[str, object]:
     except (ValueError, RecursionError):
         parse_failed = True
     if parse_failed:
-        raise PacketRefused("not strict JSON")
+        raise PacketRefused("not strict JSON") from None
     if not isinstance(packet, dict):
         raise PacketRefused("not an object")
     return packet
@@ -201,7 +202,7 @@ def _scan_public(value: str, field_name: str) -> None:
     except ArtifactRefused as exc:
         refused_reason = exc.reason
     if refused_reason is not None:
-        raise PacketRefused(refused_reason, field_name)
+        raise PacketRefused(refused_reason, field_name) from None
 
 
 def _check_contract(value: object) -> None:
