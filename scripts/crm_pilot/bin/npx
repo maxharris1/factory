@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Only the pinned CRM supervisor's stack launch changes. Leave setup, database
+# reset, Playwright and teardown to the checkout's own CLI.
+set -euo pipefail
+if [[ $# != 5 || $1 != --no-install || $2 != supabase || $3 != start ||
+      $4 != --workdir || $5 != .supabase-e2e ]]; then
+  exec "${PILOT_NPX:?}" "$@"
+fi
+[[ $PWD == "$CRM_PILOT_ROOT" && $FACTORY_LANE_SLOT == 4 ]]
+[[ -S ${DOCKER_HOST#unix://} && -O ${DOCKER_HOST#unix://} ]]
+grep -qx 'project_id = "atomic-crm-e2e-lane-4"' .supabase-e2e/supabase/config.toml
+# Keep database, auth, API gateway, REST, realtime, storage, local mail and Edge.
+# Never pass --ignore-health-check. Only the diagnostic category leaves this VM.
+exec "$PILOT_NPX" "$@" --exclude studio,postgres-meta,imgproxy,logflare,vector,supavisor \
+  >"$HOME/stack.log" 2>&1

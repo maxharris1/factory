@@ -58,3 +58,50 @@ def test_hosted_rootless_launcher_verified_before_it_can_run():
         "chmod 700 bin/dockerd-rootless.sh", 'export PATH="$HOME/bin:$PATH"', "bash factory/scripts/crm_pilot/prove.sh",
     ]
     assert [launch.index(m) for m in markers] == sorted(launch.index(m) for m in markers)
+
+
+def test_private_stack_diagnostics_are_bounded(tmp_path):
+    proof = tmp_path / "proof"
+    log = tmp_path / "log"
+    proof.write_text("failure=boot:exited\napp=http://127.0.0.1:5179/ 000\n"
+                     "api_health=http://127.0.0.1:54421/auth/v1/health 200\n"
+                     "stage=untrusted\ninvalid-secret=redact")
+    for message, label in (("x509: invalid", "tls"), ("no space left on device", "disk"),
+                           ("permission denied", "permission"), ("unhealthy", "unhealthy"),
+                           ("rate limit", "rate-limit"), ("failed to resolve reference", "image-pull"),
+                           ("connection refused", "network"), ("private", "unclassified")):
+        log.write_text(message + "\ninvalid-secret=redact\n::warning::private\n")
+        result = subprocess.run(["bash", PILOT / "diagnose.sh", proof, log], check=True,
+                                capture_output=True, text=True)
+        assert result.stdout.splitlines() == [
+            "startup=boot-exited", "api_ready=yes", "app_ready=unconfirmed", f"stack={label}",
+        ]
+        assert result.stderr == ""
+
+
+def test_stack_launcher_only_narrows_pinned_start(tmp_path):
+    import socket
+    wrapper = PILOT / "bin" / "npx"
+    stack = tmp_path / ".supabase-e2e/supabase"
+    stack.mkdir(parents=True)
+    config = stack / "config.toml"
+    db = tmp_path / "docker.sock"
+    env = {"HOME": str(tmp_path), "PILOT_NPX": "/bin/echo", "CRM_PILOT_ROOT": str(tmp_path),
+           "FACTORY_LANE_SLOT": "4", "DOCKER_HOST": f"unix://{db}"}
+    def run(*args):
+        return subprocess.run([wrapper, "--no-install", "supabase", *args],
+                              env=env, cwd=tmp_path, capture_output=True, text=True)
+    for args in [("stop", "--no-backup"), ("db", "reset", "--local")]:
+        assert run(*args).stdout.strip().split() == ["--no-install", "supabase", *args]
+    args = ("start", "--workdir", ".supabase-e2e")
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(db))
+        config.write_text('project_id = "other"\n')
+        assert run(*args).returncode
+        config.write_text('project_id = "atomic-crm-e2e-lane-4"\n')
+        result = run(*args)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+        assert (tmp_path / "stack.log").read_text().split() == [
+            "--no-install", "supabase", *args, "--exclude",
+            "studio,postgres-meta,imgproxy,logflare,vector,supavisor",
+        ]

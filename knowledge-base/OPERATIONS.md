@@ -147,6 +147,16 @@ and teardown. Treat a missing final pass marker as unverified. Use the
 last stage and supervisor exit code to identify setup, boot, exercise
 or cleanup failures. No raw browser output belongs in the public log.
 
+The pilot uses a [narrow launch wrapper](../scripts/crm_pilot/bin/npx)
+for the pinned supervisor. It skips Studio, Postgres Meta, image processing,
+logging and pooling services. It retains Supabase health checks, Edge,
+API, database, auth, storage, realtime and the local test mailbox. The
+[diagnostic summary](../scripts/crm_pilot/diagnose.sh) reports the startup
+stage, API and app readiness, and a bounded stack category. A stopped
+stack still needs an empty daemon and the final pass marker. A successful
+run proves this exact CRM revision only. Do not use it as an approval
+or as proof of Claude connectivity.
+
 This measures one VM and one commit. A pass does not cover hosted QA on
 a different PR, parallel operation or a provider account. See the
 [boundary checks](../tests/test_crm_pilot.py).
