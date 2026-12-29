@@ -10,13 +10,14 @@ import os
 import re
 import ssl
 import stat
+import tempfile
 from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from lib.config_overlay import overlay_enabled, overlay_path
+from lib.config_overlay import effective, overlay_enabled, overlay_path, read_overlay
 from lib.orch_yml import load_orch_yml
 
 Vantage = Literal["remote", "local"]
@@ -38,7 +39,9 @@ _CLASSES: dict[int, HttpClass] = {2: "http_2xx", 3: "http_3xx", 4: "http_4xx", 5
 _INTERIM_CAP = 10
 _APPROVAL = object()
 _VANTAGES: tuple[Vantage, ...] = ("remote", "local")
-_ENV_LINE_BREAK = re.compile("[\r\x85\u2028\u2029]")
+_NONCHARACTERS = "\ufdd0-\ufdef" + "".join(chr(plane << 16 | low) for plane in range(17) for low in (0xFFFE, 0xFFFF))
+_ENV_FORBIDDEN = re.compile(f"[\r\x85\u2028\u2029{_NONCHARACTERS}]")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # A value systemd's env-file.c ends on its own line. Once a bare character starts the value,
 # it reads a quote as a literal character.
 _ENV_VALUE = re.compile(
@@ -147,32 +150,42 @@ def load_config(path: str | Path) -> dict[Vantage, Origin]:
 def load_orch(path: str | Path) -> dict[Vantage, Origin]:
     """Read the one `qa_storage.evidence_url` the projects share."""
     path = Path(path)
-    _read_text(path)
+    base, local = _read_text(path), None
     if overlay_enabled() and os.path.lexists(overlay_path(path)):
-        _read_text(overlay_path(path))
+        local = _read_text(overlay_path(path))
     try:
-        config, findings = load_orch_yml(path)
+        with tempfile.TemporaryDirectory(prefix="route-probe-") as scratch:
+            copy = Path(scratch) / "orch.yml"
+            copy.write_bytes(base.encode())
+            if local is not None:
+                overlay_path(copy).write_bytes(local.encode())
+            config, findings = load_orch_yml(copy)
+            data, overlay = effective(copy), read_overlay(copy)[0] or {}
     except OSError:
         raise ProbeRefusal("config_unreadable") from None
-    except UnicodeError:
-        config, findings = None, []
-    if config is None or any(finding.severity == "error" for finding in findings):
+    if config is None or data is None or any(finding.severity == "error" for finding in findings):
         raise ProbeRefusal("config_invalid")
-    stores = [project.qa_storage for project in config.projects if project.qa_storage]
-    urls = {store.evidence_url for store in stores if store.evidence_url}
-    if not urls:
+    # The merge lets a repeated overlay entry silently override the first.
+    repos = [entry["repo"] for entry in overlay.get("projects", ())]
+    if len(set(repos)) != len(repos):
+        raise ProbeRefusal("config_invalid")
+    # `config` holds a normalized evidence_url, which drops characters approved_origin() refuses.
+    stores = [project.get("qa_storage", {}) for project in data["projects"]]
+    origins = {approved_origin("remote", store["evidence_url"]) for store in stores if "evidence_url" in store}
+    if not origins:
         raise ProbeRefusal("no_origin")
-    if len(urls) > 1:
+    if len(origins) > 1:
         raise ProbeRefusal("ambiguous_origin")
-    return {"remote": approved_origin("remote", urls.pop())}
+    return {"remote": origins.pop()}
 
 
 def load_http_env(path: str | Path) -> dict[Vantage, Origin]:
     """Read TAILNET_IP and DASHBOARD_PORT, refusing any line systemd could join to the next."""
     kept: dict[str, str] = {}
+    names: set[str] = set()
     for line in _read_text(path).split("\n"):
         line = line.removesuffix("\r")
-        if _ENV_LINE_BREAK.search(line):
+        if _ENV_FORBIDDEN.search(line):
             raise ProbeRefusal("config_invalid")
         text = line.strip(" \t")
         if not text:
@@ -183,11 +196,12 @@ def load_http_env(path: str | Path) -> dict[Vantage, Origin]:
             continue
         key, equals, value = line.partition("=")
         key = key.strip(" \t")
-        if not key or not equals or not _ENV_VALUE.fullmatch(value):
+        if key in names or not _ENV_NAME.fullmatch(key) or not equals or not _ENV_VALUE.fullmatch(value):
             raise ProbeRefusal("config_invalid")
+        names.add(key)
         if key in ("TAILNET_IP", "DASHBOARD_PORT"):
             plain = _ENV_ADDRESS.fullmatch(value.strip(" \t"))
-            if key in kept or not plain:
+            if not plain:
                 raise ProbeRefusal("config_invalid")
             kept[key] = plain[2]
     port = kept.get("DASHBOARD_PORT", "8787")

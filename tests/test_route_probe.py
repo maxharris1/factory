@@ -458,6 +458,10 @@ def test_config_loader(raw: bytes, expected: dict[str, Origin] | str, tmp_path: 
     (ORCH + _project("one", None), "no_origin"),
     (ONE_PROJECT + _project("two", "https://other.example"), "ambiguous_origin"),
     (ORCH + _project("one", "https://canary.example/x"), "origin_refused"),
+    (ORCH + _project("one", "https://canary.example//"), "origin_refused"),
+    (ORCH + _project("one", "https://canary.example/?"), "origin_refused"),
+    (ORCH + _project("one", "https://canary.example/#"), "origin_refused"),
+    (ONE_PROJECT + _project("two", "https://canary.example//"), "origin_refused"),
     (ORCH + _project("one", "http://canary.example"), "config_invalid"),
     (ONE_PROJECT + b"      evidence_url: https://canary.example\n", "config_invalid"),
     (ONE_PROJECT + b"template: true\n", "config_invalid"),
@@ -479,26 +483,44 @@ def test_orch_loader_reads_the_overlay(tmp_path: Path) -> None:
     entry = b"projects:\n  - repo: owner/one\n    qa_storage:\n      evidence_url: https://canary.example\n"
     overlay.write_bytes(entry)
     assert load_orch(path) == {"remote": REMOTE}
-    for bad in (entry + b"#" * CONFIG_CAP, entry + b"#\xff", entry * 2, b"canary"):
+    repeated = entry + entry.removeprefix(b"projects:\n")
+    for bad in (entry + b"#" * CONFIG_CAP, entry + b"#\xff", entry * 2, repeated, b"canary"):
         overlay.write_bytes(bad)
         _refused("config_invalid", load_orch, path)
+    overlay.write_bytes(entry.replace(b".example", b".example//"))
+    _refused("origin_refused", load_orch, path)
+    path.write_bytes(ORCH + _project("one", "https://canary.example//"))
+    overlay.write_bytes(entry)
+    assert load_orch(path) == {"remote": REMOTE}
     overlay.unlink()
     overlay.symlink_to(tmp_path / "canary-missing")
     _refused("config_unreadable", load_orch, path)
 
 
-@pytest.mark.parametrize(("error", "label"), [
-    (PermissionError("canary"), "config_unreadable"),
-    (UnicodeDecodeError("utf-8", b"canary", 0, 1, "canary"), "config_invalid"),
-])
-def test_orch_changed_after_the_check(
-    error: Exception, label: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.usefixtures("local_overlay")
+@pytest.mark.parametrize("swapped", ["canary-source.yml", "canary-source.local.yml"])
+def test_orch_changed_after_the_read(swapped: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _source(tmp_path, ONE_PROJECT)
+    (tmp_path / "canary-source.local.yml").write_bytes(b"poll_seconds: 30\n")
+    load_orch_yml = route_probe.load_orch_yml
+
+    def swap(given: Path) -> object:
+        new = tmp_path / "new"
+        new.write_bytes(ORCH + _project("one", "https://replacement.example") + b"#" * CONFIG_CAP)
+        new.replace(tmp_path / swapped)
+        return load_orch_yml(given)
+
+    monkeypatch.setattr(route_probe, "load_orch_yml", swap)
+    assert load_orch(path) == {"remote": REMOTE}
+    _refused("config_invalid", load_orch, path)
+
+
+def test_orch_scratch_copy_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(_path: Path) -> None:
-        raise error
+        raise PermissionError("canary")
 
     monkeypatch.setattr(route_probe, "load_orch_yml", fail)
-    _refused(label, load_orch, _source(tmp_path, ONE_PROJECT))
+    _refused("config_unreadable", load_orch, _source(tmp_path, ONE_PROJECT))
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
@@ -526,6 +548,18 @@ def test_orch_changed_after_the_check(
     (ENV + b"DASHBOARD_PORT=8787\n" * 2, "config_invalid"),
     (ENV + b"canary\n", "config_invalid"),
     (ENV + b"=canary\n", "config_invalid"),
+    (ENV + b"NOTE=one\nNOTE_2=two\n_note=three\n", LOCAL),
+    (ENV + b"NOTE=one\nNOTE=two\n", "config_invalid"),
+    (ENV + b"NOTE=one\n NOTE =one\n", "config_invalid"),
+    (ENV + b"DASHBOARD PORT=9090\n", "config_invalid"),
+    (ENV + b"export DASHBOARD_PORT=9090\n", "config_invalid"),
+    (ENV + b"2NOTE=canary\n", "config_invalid"),
+    (ENV + "N\u00d6TE=canary\n".encode(), "config_invalid"),
+    ("\ufeff".encode() + ENV, "config_invalid"),
+    (ENV + "NOTE=caf\u00e9 \ufffd\n".encode(), LOCAL),
+    (ENV + "NOTE=\uffff\n".encode(), "config_invalid"),
+    (ENV + "NOTE='\ufdd0'\n".encode(), "config_invalid"),
+    (ENV + "NOTE=\U0010fffe\n".encode(), "config_invalid"),
     (b"TAILNET_IP=100.64.0\\.9\n", "config_invalid"),
     (b'TAILNET_IP="100.64."0.9\n', "config_invalid"),
     (b'TAILNET_IP="100.64.0.9 "\n', "config_invalid"),
