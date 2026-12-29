@@ -8,13 +8,22 @@ from pathlib import Path
 import pytest
 
 from lib.brief import render_brief
+from lib.dashboard import _over_size
 from lib.evidence import TEXT_LIMIT
 from lib.dispatch.plan import _split_child_risk
 from lib.factory_md import HoldConfig, effective_estimate, padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
 from lib.dispatch.types import AlreadyMergedShip, TrackedTicket
-from lib.followups import SplitPart, has_marker, proposed_split, split_link_marker, split_parts
-from lib.handoff import Breakdown, plan_breakdown, plan_deletions, plan_estimate
+from lib.followups import (
+    Breakdown,
+    SplitPart,
+    has_marker,
+    plan_breakdown,
+    proposed_split,
+    split_link_marker,
+    split_parts,
+)
+from lib.handoff import plan_deletions, plan_estimate
 from lib.queue import Job
 from tests.test_approver_credential import APP_BOT, MAX, grok_wakes
 from tests.test_brief import FACTORY_MD, FACTORY_ROOT
@@ -694,6 +703,46 @@ def test_breakdown_parses_each_category_and_any_subset(line: str, breakdown: Bre
     assert plan_estimate(body) == 1000
 
 
+DECLARED = "Estimate: 600\nBreakdown: production=500 tests=100\n"
+EXAMPLE = "Breakdown: tests=600"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"```\n{EXAMPLE}\n```\n\n{DECLARED}",
+        f"~~~text\nEstimate: 600\n{EXAMPLE}\n~~~\n\n{DECLARED}",
+        f"Estimate: 600\n```\n{EXAMPLE}\n```\nBreakdown: production=500 tests=100\n",
+        f"For example:\n\n    Estimate: 600\n    {EXAMPLE}\n\n{DECLARED}",
+        f"For example:\n{EXAMPLE}\n\n{DECLARED}",
+        "Estimate: 600\nDeletions: 50\n\nBreakdown: production=500 tests=100\n",
+    ],
+    ids=["fence-before", "fenced-pair-before", "fence-between", "indented-before", "prose-before", "after-deletions"],
+)
+def test_the_wake_reports_the_breakdown_of_the_parent_estimate(tmp_path: Path, body: str) -> None:
+    flow = SizeFlow(tmp_path)
+
+    assert flow.plan("500", "ac=met", f"{body}\n{PLAN_BODY}") == "waiting-max-size"
+
+    [wake] = size_wakes(flow)
+    assert "\nbreakdown: production=500 tests=100 (sums to estimate 600)\n" in wake["detail"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"Estimate: 600\n\n## Proposed split\n### Half\n- ac-1: a.\n\nEstimate: 600\n{EXAMPLE}\n",
+        f"## Proposed split\n### Half\n- ac-1: a.\n\nEstimate: 600\n{EXAMPLE}\n",
+        f"Estimate: 600\n\n```\n{EXAMPLE}\n```\n",
+        f"Estimate: 600\n\nThe next line shows the format.\n{EXAMPLE}\n",
+        f"{EXAMPLE}\n",
+    ],
+    ids=["split-part", "only-a-split-part-is-sized", "fence-after", "prose-after", "no-estimate"],
+)
+def test_an_example_or_a_split_part_is_not_the_parent_breakdown(body: str) -> None:
+    assert plan_breakdown(body) == Breakdown((), "none given")
+
+
 @pytest.mark.parametrize("plan_mode", ["full", "light"])
 def test_the_plan_brief_asks_for_an_optional_breakdown(plan_mode: str) -> None:
     text = render_brief(
@@ -748,22 +797,45 @@ def test_the_size_wake_audits_total_breakdown_credit_padding_line_and_stop(
 
 
 @pytest.mark.parametrize(
-    ("max_lines", "first", "stop"),
+    ("max_lines", "deletions", "audit"),
     [
         (
             400,
-            "estimate=300 x1.6=480 (line 400), criteria=2 (line 5)",
-            "padded 480 over line 400; auto-split rejected",
+            "Deletions: 50\n",
+            [
+                f"plan-over-size: estimate=300 deletions=50 effective=255 x1.6=408 (line 400), criteria=2 (line 5), {PR}500",
+                "breakdown: production=300 (sums to estimate 300)",
+                "stop: padded 408 over line 400; auto-split rejected",
+            ],
         ),
-        (1000, "auto-split rejected", "auto-split rejected"),
+        (
+            1000,
+            "Deletions: 50\n",
+            [
+                f"plan-over-size: auto-split rejected, {PR}500",
+                "size: estimate=300 deletions=50 effective=255 x1.6=408 (line 1000), criteria=2 (line 5)",
+                "breakdown: production=300 (sums to estimate 300)",
+                "stop: auto-split rejected",
+            ],
+        ),
+        (
+            1000,
+            "",
+            [
+                f"plan-over-size: auto-split rejected, {PR}500",
+                "size: estimate=300 x1.6=480 (line 1000), criteria=2 (line 5)",
+                "breakdown: production=300 (sums to estimate 300)",
+                "stop: auto-split rejected",
+            ],
+        ),
     ],
-    ids=["still-over", "line-raised-since"],
+    ids=["still-over", "line-raised-since", "line-raised-since-no-credit"],
 )
 def test_the_size_wake_of_a_rejected_split_audits_it_too(
-    tmp_path: Path, max_lines: int, first: str, stop: str
+    tmp_path: Path, max_lines: int, deletions: str, audit: list[str]
 ) -> None:
     flow = SplitFlow(tmp_path, fail_at=1)
-    body = f"Estimate: 300\nBreakdown: production=300\n\n{SPLIT_BODY}"
+    body = f"Estimate: 300\n{deletions}Breakdown: production=300\n\n{SPLIT_BODY}"
     assert flow.plan("500", "ac=met", body) == "auto-split"
     assert flow.state()["workflow_state"] == "plan-check"
     flow.intake_label = None
@@ -773,11 +845,10 @@ def test_the_size_wake_of_a_rejected_split_audits_it_too(
 
     assert flow.state()["workflow_state"] == "waiting-max"
     [wake] = size_wakes(flow)
-    assert wake["detail"].splitlines()[:3] == [
-        f"plan-over-size: {first}, {PR}500",
-        "breakdown: production=300 (sums to estimate 300)",
-        f"stop: {stop}",
-    ]
+    assert wake["detail"].splitlines()[: len(audit)] == audit
+    assert wake["detail"].count("estimate=300") == 1
+    if max_lines == 1000:
+        assert _over_size(wake["detail"])["padded"] is None, "the dashboard calls this number over the cap"
 
 
 def sized(tmp_path: Path, name: str, estimate: int, line: str = "") -> tuple[str, list[str]]:

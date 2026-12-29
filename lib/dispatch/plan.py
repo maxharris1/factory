@@ -45,6 +45,7 @@ from lib.followups import (
     missing_qa_parts,
     parked_followup_pr,
     parked_on_issues,
+    plan_breakdown,
     proposed_split,
     slice_sections,
     split_comment,
@@ -59,7 +60,7 @@ from lib.followups import (
     split_parts,
     unapproved_design_refs,
 )
-from lib.handoff import HandoffError, parse_comment, plan_breakdown, plan_deletions, plan_estimate
+from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.pr_title import SOURCES_TABLE
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
@@ -1360,9 +1361,13 @@ def _child_contract_defect(
     return None
 
 
-class _OverSize(NamedTuple):
+class _PlanSize(NamedTuple):
+    """stop is empty when the plan fits. sizes is the calculation when reason
+    leaves it out: the dashboard reads any size in reason as over the line."""
+
     reason: str
     stop: str
+    sizes: str = ""
 
 
 def _breakdown_text(plan_text: str) -> str:
@@ -1639,7 +1644,8 @@ class PlanCoordinator:
         plan_text = parse_comment(comment.body).body.strip()
         estimate = plan_estimate(plan_text)
         mapped = ac == "met" and estimate is not None
-        over_size = self._plan_over_size(ticket, estimate, plan_deletions(plan_text)) if mapped else None
+        size = self._plan_size(ticket, estimate, plan_deletions(plan_text)) if mapped else None
+        over_size = size if size is not None and size.stop else None
         check = (
             self._auto_split_parts(
                 ticket,
@@ -1868,8 +1874,9 @@ class PlanCoordinator:
         plan_url: str,
         plan_text: str,
         generation: int,
-        over_size: _OverSize,
+        over_size: _PlanSize,
     ) -> None:
+        sizes = f"size: {over_size.sizes}\n" if over_size.sizes else ""
         self.queue.enqueue_in_transaction(
             connection,
             self.port._grok_request(
@@ -1884,6 +1891,7 @@ class PlanCoordinator:
                     detail=self.port._project_wake_detail(
                         ticket,
                         f"plan-over-size: {over_size.reason}, {plan_url}\n"
+                        f"{sizes}"
                         f"breakdown: {_breakdown_text(plan_text)}\n"
                         f"stop: {over_size.stop}\n"
                         f"{proposed_split(plan_text)}",
@@ -2015,15 +2023,16 @@ class PlanCoordinator:
             self._comment_split_limit(ticket, pending.comment_id, capped, filed)
         already = f"parts already filed: {', '.join(f'#{child}' for child in filed)}" if filed else None
         estimate = plan_estimate(pending.plan_text)
-        over_size = (
-            self._plan_over_size(ticket, estimate, plan_deletions(pending.plan_text))
+        size = (
+            self._plan_size(ticket, estimate, plan_deletions(pending.plan_text))
             if estimate is not None
-            else None
+            else _PlanSize("", "")
         )
         rejected = "auto-split rejected"
-        parked = _OverSize(
-            reason="; ".join(filter(None, (over_size.reason if over_size else rejected, capped, already))),
-            stop=f"{over_size.stop}; {rejected}" if over_size else rejected,
+        parked = _PlanSize(
+            reason="; ".join(filter(None, (size.reason if size.stop else rejected, capped, already))),
+            stop="; ".join(filter(None, (size.stop, rejected))),
+            sizes="" if size.stop else size.reason,
         )
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
@@ -2263,10 +2272,7 @@ class PlanCoordinator:
         except RetryableStateError:
             self.port.record_poll_error(ticket.repo, ticket.ticket_id, "abandoned-label")
 
-    def _plan_over_size(
-        self, ticket: TrackedTicket, estimate: int, deletions: int | None
-    ) -> _OverSize | None:
-        """Why the plan is over the line, or None when it is not."""
+    def _plan_size(self, ticket: TrackedTicket, estimate: int, deletions: int | None) -> _PlanSize:
         from lib.dispatch.detail import _ticket_criteria
 
         criteria = len(_ticket_criteria(ticket, full=True).criteria)
@@ -2280,10 +2286,8 @@ class PlanCoordinator:
             stops.append(f"padded {padded} over line {max_lines}")
         if criteria > max_criteria:
             stops.append(f"criteria {criteria} over line {max_criteria}")
-        if not stops:
-            return None
         weighed = f" deletions={deletions} effective={effective}" if effective != estimate else ""
-        return _OverSize(
+        return _PlanSize(
             reason=f"estimate={estimate}{weighed} x{padding_text(factor)}={padded} (line {max_lines}), "
             f"criteria={criteria} (line {max_criteria})",
             stop="; ".join(stops),
