@@ -172,8 +172,14 @@ pass does not prove database health. See the [failure cases](../tests/test_crm_p
 
 If the supervisor exits with code 4, the [boot report](../scripts/crm_pilot/boot-status.sh)
 shows whether Supabase returned successfully, its last recognized phase
-and the furthest observed lifecycle
-event for each service. Docker keeps a limited history. An unobserved event
+and the furthest observed lifecycle event for each service. The event cutoff
+includes fractional seconds. On failed startup the [container classifier](../scripts/crm_pilot/container-error.awk)
+reports the first recognized Supabase operation and cause. It also checks
+the fresh daemon for a failed create or start request. These signals can
+differ. A missing label means no matching error was seen. Only fixed
+categories leave the VM. See the [diagnostic tests](../tests/test_crm_pilot.py).
+
+Docker keeps a limited history. An unobserved event
 does not prove a service failed or never started. Teardown stops healthy
 containers too, so a stop by itself is not a diagnosis.
 
