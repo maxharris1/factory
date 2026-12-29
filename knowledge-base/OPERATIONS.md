@@ -124,6 +124,28 @@ pass tests. It omits criterion prose from the general preview and the rendered
 brief from combined `--handoffs` output. Run `--handoffs` on the draft alone
 to inspect the full proposed brief locally.
 
+## Qualify a disposable CRM runner
+
+After human review and merge, manually dispatch
+[Disposable CRM verification](../.github/workflows/crm-verification.yml)
+on Factory main. The trial uses a new GitHub-hosted Ubuntu VM and a
+separate non-admin account with private rootless Docker. It uses no
+provider login or deployment environment. It never enrolls a machine,
+selects a reviewer, retries QA or changes a merge hold.
+
+The [launcher](../scripts/crm_pilot/prove.sh) pins a public CRM revision
+containing the offline Edge dependencies. Changing that pin requires
+review of the exact source. The [exercise](../scripts/crm_pilot/exercise.sh)
+requires both Edge Functions to reach their own authentication code,
+16 browser checks, a local database reset with readback, two more checks
+and teardown. Treat a missing final pass marker as unverified. Use the
+last stage and supervisor exit code to identify setup, boot, exercise
+or cleanup failures. No raw browser output belongs in the public log.
+
+This measures one VM and one commit. A pass does not cover hosted QA on
+a different PR, parallel operation or a provider account. See the
+[boundary checks](../tests/test_crm_pilot.py).
+
 ## Check retained full-stack proof before reusing a lane
 
 Run the [audit](../scripts/qa_lane_audit.py) on a private, read-only copy with
