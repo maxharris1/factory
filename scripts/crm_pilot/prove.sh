@@ -6,15 +6,46 @@ root=$(cd "$(dirname "$0")" && pwd -P)
 revision=1f8d1123b274f7308ea60a976a5cf40dffcbbb58
 [[ $(id -un) == crmproof && $HOME == /home/crmproof && $PWD == "$HOME" ]]
 [[ ! -r /var/run/docker.sock && ! -w /var/run/docker.sock ]]
-[[ $XDG_RUNTIME_DIR == "$HOME/runtime" && -O $XDG_RUNTIME_DIR && ! -e $XDG_RUNTIME_DIR/docker.sock ]]
+[[ $XDG_RUNTIME_DIR == "$HOME/runtime" && -O $XDG_RUNTIME_DIR && -d $XDG_RUNTIME_DIR && ! -L $XDG_RUNTIME_DIR ]]
+[[ $(stat -c %a "$XDG_RUNTIME_DIR") == 700 && ! -e $XDG_RUNTIME_DIR/docker.sock && ! -L $XDG_RUNTIME_DIR/docker.sock ]]
 [[ $(node -p 'process.versions.node.split(".")[0]') == 24 ]]
 export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
 echo 'stage=private-daemon'
-dockerd-rootless.sh >daemon.log 2>&1 &
-daemon=$!
-trap 'kill -TERM "$daemon" 2>/dev/null || true' EXIT
+# Keep the user bus and its runtime scoped to service management and dockerd.
+session=/run/user/$(id -u)
+[[ -d $session && -O $session && ! -L $session && $(stat -c %a "$session") == 700 ]]
+bus="unix:path=$session/bus"
+unit=crmproof-docker.service
+user_session() {
+  env XDG_RUNTIME_DIR="$session" DBUS_SESSION_BUS_ADDRESS="$bus" "$@"
+}
+user_session systemctl --user start dbus.socket
+[[ -S $session/bus && -O $session/bus ]]
+user_session busctl --user --no-pager list >/dev/null
+echo user_bus=ready
+stop_daemon() {
+  local rc=$?
+  trap - EXIT
+  if user_session systemctl --user stop "$unit"; then
+    echo daemon_cleanup=stopped
+  else
+    echo daemon_cleanup=failed
+    rc=1
+  fi
+  exit "$rc"
+}
+trap stop_daemon EXIT
+user_session systemd-run --user --quiet --unit="$unit" \
+  --property=Delegate=yes --property=Type=exec --property=UMask=0077 \
+  --property=KillMode=mixed --property=TimeoutStopSec=30s \
+  --property="WorkingDirectory=$HOME" --property="StandardOutput=append:$HOME/daemon.log" \
+  --property=StandardError=inherit -- /usr/bin/env -i HOME="$HOME" USER=crmproof PATH="$PATH" \
+  XDG_RUNTIME_DIR="$session" DBUS_SESSION_BUS_ADDRESS="$bus" \
+  "$HOME/bin/dockerd-rootless.sh" --host="$DOCKER_HOST" --exec-opt native.cgroupdriver=systemd
+[[ $(user_session systemctl --user show --property=Delegate --value "$unit") == yes ]]
+echo delegation=enabled
 for _ in {1..60}; do
-  if ! kill -0 "$daemon" 2>/dev/null; then
+  if ! user_session systemctl --user is-active --quiet "$unit"; then
     if grep -qi 'operation not permitted' daemon.log; then
       echo 'daemon_error=permission'
     elif grep -qi 'no space left' daemon.log; then
@@ -29,6 +60,8 @@ for _ in {1..60}; do
 done
 [[ -O $XDG_RUNTIME_DIR/docker.sock && -S $XDG_RUNTIME_DIR/docker.sock ]]
 docker info --format '{{json .SecurityOptions}}' | grep -q rootless
+[[ $(docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}') == 'systemd 2' ]]
+echo cgroup_driver=systemd-v2
 empty_daemon() {
   local containers volumes
   containers=$(docker ps -aq) || return 1
@@ -77,4 +110,3 @@ for line in result=PASS "revision=$revision" lane_slot=4 edge_users=ready edge_g
   grep -Fxq "$line" ../proof.txt
 done
 [[ -f "$HOME/stack.log" ]]
-echo 'isolated_crm_trial=passed'

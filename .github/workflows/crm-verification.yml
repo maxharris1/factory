@@ -21,8 +21,8 @@ jobs:
           test "$RUNNER_KIND" = github-hosted
           command -v docker dockerd
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends uidmap slirp4netns fuse-overlayfs rootlesskit
-          for tool in dockerd rootlesskit newuidmap newgidmap slirp4netns; do command -v "$tool"; done
+          sudo apt-get install -y --no-install-recommends uidmap slirp4netns fuse-overlayfs rootlesskit dbus-user-session
+          for tool in dockerd rootlesskit newuidmap newgidmap slirp4netns systemctl systemd-run busctl; do command -v "$tool"; done
           sudo useradd --user-group --create-home --shell /bin/bash crmproof
           sudo chmod 700 /home/crmproof
           grep -q '^crmproof:' /etc/subuid
@@ -38,6 +38,26 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_KIND" = github-hosted
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          proof_uid=$(id -u crmproof)
+          test "$proof_uid" -gt 0
+          manager="user@$proof_uid.service"
+          stop_manager() {
+            local rc=$?
+            trap - EXIT
+            if sudo systemctl stop "$manager" "user-runtime-dir@$proof_uid.service"; then
+              echo user_manager_cleanup=stopped
+            else
+              echo user_manager_cleanup=failed
+              rc=1
+            fi
+            if ((rc == 0)); then echo isolated_crm_trial=passed; fi
+            exit "$rc"
+          }
+          trap stop_manager EXIT
+          sudo systemctl start "$manager"
+          sudo systemctl is-active --quiet "$manager"
+          echo user_manager=ready
           # Public source only. Never expose the Actions workspace or job environment to the checkout.
           cd /tmp
           sudo -u crmproof env -i PATH="$NODE_BIN:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
