@@ -1,13 +1,18 @@
 """An open live-run stream ends with its session, and only with it."""
+import contextlib
+import json
 import time
 from pathlib import Path
 
 import pytest
 
+from tests.test_cloud_telemetry import _install_session_clock, _new_host, s3  # noqa: F401
 from tests.test_dashboard_http import (  # noqa: F401
-    MAX_TOKEN, Client, _append, _jsonl, _open_stream, _record, _sse, actions_site, advance_clock, fake_github,
-    job_stream, live_stream, replay_root, serve_actions, server_module, session_store, site,
+    END, MAX_TOKEN, Client, _append, _direct_env, _frames, _get_stream, _jsonl, _open_stream, _record, _sse,
+    actions_site, advance_clock, fake_github, job_stream, live_stream, replay_root, serve_actions, server_module,
+    session_store, site,
 )
+from tests.test_dashboard_telemetry import ParityRun
 
 
 def _other(client: Client, github) -> Client:
@@ -88,3 +93,56 @@ def test_a_stream_neither_reads_nor_renews_its_session_on_every_check(
         assert calls == ["load"]
         _append(live_stream.dir / "stream.jsonl", _jsonl(_record(6)))
         assert stream.frame() == _sse(_record(6))
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+def test_cloud_uploads_stream_the_events_of_a_local_run(
+    tmp_path: Path, monkeypatch, s3, actions_site, serve_actions, fake_github, harness: str,  # noqa: F811
+) -> None:
+    from tests.test_dashboard_direct import state
+
+    where = state(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(where.root))
+    monkeypatch.setattr(server_module, "REPLAY_POLL_SECONDS", 0.02)
+    clock = _install_session_clock(monkeypatch)
+    run = ParityRun(harness, tmp_path, s3)
+    with contextlib.ExitStack() as stack:
+        host = _new_host(stack, where.root, run.bot)
+        assert host.db == where.db
+        client = serve_actions(direct=server_module.load_config(
+            _direct_env(actions_site, where.db, DASHBOARD_REPLAY_ROOT=str(host.root)), process_user="x")[3])
+        assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        run.start(host, "local", host)
+
+        def written() -> int:
+            return len((host.root / run.bot / "local" / "stream.jsonl").read_text().splitlines())
+
+        run.feed(0)
+        early = written()
+        first = {}
+        for job in ("local", "job"):
+            with _open_stream(client, job) as stream:
+                first[job] = [stream.frame() for _ in range(early)]
+        assert first["job"] == first["local"]
+
+        clock.advance(5)
+        run.feed(1)
+        late = written() - early
+        assert early > 0 and late > 0
+        last = {"Last-Event-ID": first["job"][-1]["id"]}
+        with _open_stream(client, "local", **last) as local, _open_stream(client, "job", **last) as cloud:
+            rest = [local.frame() for _ in range(late)]
+            assert [cloud.frame() for _ in range(late)] == rest
+            run.finish(0, "finished")
+            for stream in (local, cloud):
+                assert (stream.frame(), stream.frame()) == (END, None)
+
+        whole = [*first["job"], *rest]
+        assert [int(frame["id"]) for frame in whole] == list(range(1, early + late + 1))
+        assert {"thinking", "assistant", "tool_start", "tool_end", "plan", "subagent"} == {
+            json.loads(frame["data"])["kind"] for frame in whole}
+        for headers, frames in (({}, whole), (last, rest), ({"Last-Event-ID": whole[-1]["id"]}, [])):
+            replies = [_get_stream(client, job, **headers) for job in ("local", "job")]
+            assert [status for status, _, _ in replies] == [200, 200]
+            assert replies[0][2] == replies[1][2]
+            assert _frames(replies[1][2]) == [*frames, END]
