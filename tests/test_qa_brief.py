@@ -52,6 +52,7 @@ from tests.regenerate_brief_snapshots import (
     render_qa_snapshot,
     upload_link,
 )
+from tests.test_cloud_telemetry import PolicyS3
 from tests.test_qa_storage import _storage as _s3_storage
 
 HEADINGS = [
@@ -3996,10 +3997,13 @@ class _PrefixStorage(FakeStorage):
         return UploadLink(prefix, max_bytes, expires_s, url="https://store.example/bucket", fields={"policy": "p"})
 
 
-def _telemetry_links(scenarios: tuple[Scenario, ...] = QA_FACTS.scenarios, **changes: object) -> LaneLinks:
+def _telemetry_links(
+    scenarios: tuple[Scenario, ...] = QA_FACTS.scenarios, *, run_id: str = QA_FACTS.run_id,
+    lane: int = QA_FACTS.lane, **changes: object,
+) -> LaneLinks:
     options = {"attempt": 2, "include_startup": True, "include_telemetry": True, **changes}
     return links_for_lane(
-        QA_FACTS.run_id, QA_FACTS.lane, pack_ids(scenarios), 1800, storage=_s3_storage(endpoint="https://store.example"),
+        run_id, lane, pack_ids(scenarios), 1800, storage=_s3_storage(endpoint="https://store.example"),
         repo=QA_FACTS.repo, scenario_ids=[s.id for s in scenarios], **options,
     )
 
@@ -4025,6 +4029,24 @@ def test_telemetry_link_signs_one_run_lane_and_attempt_prefix() -> None:
     assert ["content-length-range", 0, TELEMETRY_MAX_BYTES] in policy["conditions"]
     assert TELEMETRY_MAX_BYTES == cloud_telemetry.BATCH_MAX_BYTES == cloud_telemetry_collector.BATCH_MAX_BYTES
     assert link.key == cloud_telemetry.telemetry_prefix(lane_prefix(QA_FACTS.repo, QA_FACTS.run_id, 1), 2)
+
+
+def test_telemetry_policies_admit_only_their_own_run_lane_and_attempt() -> None:
+    scopes = [("qa-run-7", 1, 2), ("qa-run-7", 2, 2), ("qa-run-7", 1, 1), ("qa-run-8", 1, 2)]
+    batch_keys = {
+        (run, lane, attempt): cloud_telemetry.batch_key(f"qa/cleffy/{run}/lane-{lane}/telemetry/a{attempt}/", 1, 1)
+        for run, lane, attempt in scopes
+    }
+    with PolicyS3() as store:
+        for (run, lane, attempt), own_key in batch_keys.items():
+            link = _telemetry_links(run_id=run, lane=lane, attempt=attempt).telemetry
+            assert link is not None
+            root = lane_prefix(QA_FACTS.repo, run, lane)
+            for key in [*batch_keys.values(), root + "result.json", root + f"live/heartbeat/attempt-{attempt}.txt"]:
+                form = {**link.fields, "key": key}
+                assert store.takes(form, b"{}") == (key == own_key)
+            own = {**link.fields, "key": own_key}
+            assert not store.takes(own, b"x" * (TELEMETRY_MAX_BYTES + 1))
 
 
 def test_telemetry_and_heartbeat_links_are_requested_separately() -> None:
