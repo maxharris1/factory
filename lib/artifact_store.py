@@ -306,6 +306,12 @@ def _scan_text(text: str, *, field_name: str, visibility: ArtifactVisibility) ->
                 raise ArtifactRefused("private-host-path-detected", f"host path in {field_name}")
 
 
+def scan_public_text(text: str, *, field_name: str = "text") -> None:
+    if type(text) is not str:
+        raise ArtifactRefused("secret-detected", f"non-text content in {field_name}")
+    _scan_text(text, field_name=field_name, visibility="public")
+
+
 def _has_symlink_component(path: Path, *, root: Path | None = None) -> bool:
     # Always refuse a symlink leaf; only walk intermediate components below an explicit root
     # (or across relative path segments) so OS mount symlinks like macOS /var -> /private/var work.
