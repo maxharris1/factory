@@ -2,6 +2,9 @@
 # Run only on an ephemeral Linux runner under its dedicated verification user.
 set -euo pipefail
 umask 077
+# The job log is public. Tool errors can name paths and IDs, so only the fixed
+# labels on stdout leave this script.
+exec 2>/dev/null
 root=$(cd "$(dirname "$0")" && pwd -P)
 revision=1f8d1123b274f7308ea60a976a5cf40dffcbbb58
 [[ $(id -un) == crmproof && $HOME == /home/crmproof && $PWD == "$HOME" ]]
@@ -23,6 +26,28 @@ user_session systemctl --user start dbus.socket
 [[ -S $session/bus && -O $session/bus ]]
 user_session busctl --user --no-pager list >/dev/null
 echo user_bus=ready
+# A default ACL on the home can name IDs outside the user namespace. Image
+# directories inherit it, and copying it onto a new volume fails with EINVAL.
+data_root=$HOME/docker-data
+private_data_root() {
+  local access default
+  mkdir -m 700 "$data_root" &&
+    access=$(getfacl -cpa "$data_root") &&
+    setfacl -k "$data_root" &&
+    default=$(getfacl -cpd "$data_root") &&
+    [[ -z $default && $(getfacl -cpa "$data_root") == "$access" ]] &&
+    [[ -O $data_root && $(stat -c %a "$data_root") == 700 ]]
+}
+if ! private_data_root; then
+  echo data_root=failed
+  exit 1
+fi
+echo data_root=private
+if ! home_acl=$(getfacl -cpd "$HOME"); then
+  echo home_default_acl=failed
+  exit 1
+fi
+if [[ -n $home_acl ]]; then echo home_default_acl=present; else echo home_default_acl=absent; fi
 stop_daemon() {
   local rc=$?
   trap - EXIT
@@ -41,7 +66,7 @@ user_session systemd-run --user --quiet --unit="$unit" \
   --property="WorkingDirectory=$HOME" --property="StandardOutput=append:$HOME/daemon.log" \
   --property=StandardError=inherit -- /usr/bin/env -i HOME="$HOME" USER=crmproof PATH="$PATH" \
   XDG_RUNTIME_DIR="$session" DBUS_SESSION_BUS_ADDRESS="$bus" \
-  "$HOME/bin/dockerd-rootless.sh" --host="$DOCKER_HOST" --exec-opt native.cgroupdriver=systemd
+  "$HOME/bin/dockerd-rootless.sh" --host="$DOCKER_HOST" --exec-opt native.cgroupdriver=systemd --data-root="$data_root"
 [[ $(user_session systemctl --user show --property=Delegate --value "$unit") == yes ]]
 echo delegation=enabled
 for _ in {1..60}; do
@@ -62,6 +87,17 @@ done
 docker info --format '{{json .SecurityOptions}}' | grep -q rootless
 [[ $(docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}') == 'systemd 2' ]]
 echo cgroup_driver=systemd-v2
+[[ $(docker info --format '{{.DockerRootDir}}') == "$data_root" ]]
+if ! driver=$(docker info --format '{{.Driver}}'); then
+  echo storage_driver=failed
+  exit 1
+fi
+case $driver in
+  overlay2) echo storage_driver=overlay2 ;;
+  fuse-overlayfs) echo storage_driver=fuse-overlayfs ;;
+  vfs) echo storage_driver=vfs ;;
+  *) echo storage_driver=other ;;
+esac
 empty_daemon() {
   local containers volumes
   containers=$(docker ps -aq) || return 1

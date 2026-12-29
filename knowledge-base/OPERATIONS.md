@@ -146,6 +146,21 @@ the service and the workflow stops the manager and runtime directory.
 Only a successful proof and cleanup emit the final pass marker.
 See the [session tests](../tests/test_crm_pilot.py).
 
+Before starting Docker, the [pilot](../scripts/crm_pilot/prove.sh) creates
+a new private data root and points the daemon at it with `--data-root`.
+A default ACL on the account home can name IDs outside the rootless user
+namespace. Docker's usual data root inherits that ACL, and so do unpacked
+image directories. Copying it onto a fresh named volume then fails with
+`invalid argument` before Postgres starts. The pilot removes the inherited
+default from the new data root only. It never changes the home ACL.
+It stops with `data_root=failed` if the directory already exists, the ACL
+tools are missing or the access ACL changes. It also stops if Docker reports
+a different root. The fixed labels `home_default_acl` and `storage_driver`
+record conditions on the VM without names or IDs. A failed query stops the
+run and prints `failed` for that label, never a guessed value. The pilot
+discards its own stderr because tool errors can name paths. See the
+[kernel check](../tests/test_crm_pilot.py).
+
 The [pilot](../scripts/crm_pilot/prove.sh) pins a public CRM revision
 containing the offline Edge dependencies. Changing that pin requires
 review of the exact source. The [exercise](../scripts/crm_pilot/exercise.sh)
@@ -163,10 +178,14 @@ pull stops before creating the stack. Start and reset use the same
 registry and private daemon. Before fetching CRM, the pilot executes
 only `/bin/true` from the pinned Postgres image without networking or
 capabilities. This checks container execution separately from image pulls.
-The probe runs Docker create, start and wait separately within one 60-second
-budget. Each stage reports its command exit code. The wait command returns
+The container mounts a disposable named volume at the Postgres data path, so
+Docker makes the same copy as it does for the database. The probe never
+touches the real database volume. A failed copy reports `probe_error=volume`.
+The probe runs volume create, then container create, start and wait separately
+within one 60-second budget. Each stage reports its command exit code. The wait command returns
 the container's exit code on stdout, which the probe checks separately.
-A pass requires a zero container exit and confirmed cleanup. The parent
+A pass requires a zero container exit and confirmed cleanup of the container
+and volume. The parent
 checks for leftover containers and volumes before fetching CRM. A probe
 pass does not prove database health. See the [failure cases](../tests/test_crm_pilot.py).
 

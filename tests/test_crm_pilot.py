@@ -1,8 +1,13 @@
 """The one-shot CRM trial cannot run on PRs or accept a caller-supplied checkout."""
+import os
 from pathlib import Path
 import re
+import shutil
+import struct
 import subprocess
+import sys
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,6 +134,9 @@ def test_isolated_images_are_pinned_and_scoped(tmp_path, monkeypatch):
 if [ "$1" = info ]; then echo rootless; exit; fi
 echo "$@" >> "$HOME/calls"
 case "$1:$FAULT" in
+  volume:volcreate) echo "get PRIVATE: no such volume" >&2; exit 1 ;;
+  volume:volcleanup) if [ "$2" = rm ]; then echo "PRIVATE volume is in use" >&2; exit 1; fi ;;
+  create:volcopy) echo "copying PRIVATE to volumes/PRIVATE/_data: overlay2 xattr: invalid argument" >&2; exit 1 ;;
   pull:pull) echo "rate limit PRIVATE" >&2; exit 1 ;;
   image:tag) echo "PRIVATE" >&2; exit 1 ;;
   create:create) echo "OCI runtime PRIVATE" >&2; exit 125 ;;
@@ -141,7 +149,7 @@ case "$1:$FAULT" in
   logs:exit) echo "PRIVATE exec /bin/true" ;;
   wait:*) echo "PRIVATE warning" >&2; echo 0 ;;
   rm:cleanup) echo "PRIVATE" >&2; exit 1 ;;
-  rm:create) echo "no such container PRIVATE" >&2; exit 1 ;;
+  rm:create|rm:volcreate|rm:volcopy) echo "no such container PRIVATE" >&2; exit 1 ;;
   *) echo PRIVATE ;;
 esac
 """)
@@ -158,9 +166,9 @@ esac
         cmd = ["bash", PILOT / "prepare-images.sh"]
         result = subprocess.run(cmd, env=env, check=True, capture_output=True, text=True)
         assert "PRIVATE" not in result.stdout + result.stderr
-        assert result.stdout.splitlines()[-6:] == [
-            "probe_create_rc=0", "probe_start_rc=0", "probe_wait_rc=0",
-            "probe_exit=0", "probe_cleanup=removed", "container_probe=passed",
+        assert result.stdout.splitlines()[-8:] == [
+            "probe_volume_rc=0", "probe_create_rc=0", "probe_start_rc=0", "probe_wait_rc=0",
+            "probe_exit=0", "probe_cleanup=removed", "probe_volume_cleanup=removed", "container_probe=passed",
         ]
         expected = []
         for tag, digest in rows:
@@ -170,16 +178,21 @@ esac
         postgres = next(digest for tag, digest in rows if tag.startswith("postgres:"))
         calls = tmp_path / "calls"
         actual = calls.read_text().splitlines()
-        name = actual[len(expected)].split()[2]
+        name = actual[len(expected)].split()[-1]
         assert re.fullmatch("crm-probe-[0-9a-f-]{36}", name)
         expected += [
+            f"volume create {name}",
             f"create --name {name} --pull=never --network=none --read-only --cap-drop ALL "
+            f"--mount type=volume,src={name},dst=/var/lib/postgresql/data "
             f"--entrypoint /bin/true ghcr.io/supabase/postgres@{postgres}",
-            f"start {name}", f"wait {name}", f"rm -fv {name}",
+            f"start {name}", f"wait {name}", f"rm -fv {name}", f"volume rm {name}",
         ]
         assert actual == expected
         for fault, markers in [
             ("pull", ["stack=rate-limit"]), ("tag", ["image_tag=failed"]),
+            ("volcreate", ["probe_volume_rc=1", "probe_cleanup=absent", "probe_volume_cleanup=absent"]),
+            ("volcopy", ["probe_volume_rc=0", "probe_create_rc=1", "probe_error=volume", "probe_cleanup=absent"]),
+            ("volcleanup", ["probe_exit=0", "probe_cleanup=removed", "probe_volume_cleanup=failed"]),
             ("create", ["probe_create_rc=125", "stack=runtime", "probe_cleanup=absent"]),
             ("start", ["probe_start_rc=1", "probe_error=cgroup-or-session"]),
             ("wait", ["probe_wait_rc=124"]),
@@ -192,16 +205,20 @@ esac
             r = subprocess.run(cmd, env={**env, "FAULT": fault}, capture_output=True, text=True)
             assert r.returncode and all(x in r.stdout.splitlines() for x in markers)
             assert "PRIVATE" not in r.stdout + r.stderr and "container_probe=passed" not in r.stdout
-            actions = [line.split()[0] for line in calls.read_text().splitlines()]
+            commands = calls.read_text().splitlines()
+            actions = [line.split()[0] for line in commands]
             if fault in {"pull", "tag"}:
                 assert actions == (["pull"] if fault == "pull" else ["pull", "image"])
                 continue
             assert "container_probe=failed" in r.stdout and actions.count("rm") == 1
-            assert actions.count("create") == 1
-            assert actions.count("start") == int(fault != "create")
-            assert actions.count("wait") == int(fault not in {"create", "start"})
-            if fault not in {"create", "cleanup"}:
-                assert "probe_cleanup=removed" in r.stdout
+            assert sum(line.startswith("volume rm crm-probe-") for line in commands) == 1
+            assert actions.count("create") == int(fault != "volcreate")
+            assert actions.count("start") == int(fault not in {"volcreate", "volcopy", "create"})
+            assert actions.count("wait") == int(fault not in {"volcreate", "volcopy", "create", "start"})
+            if fault not in {"volcreate", "volcopy", "create", "cleanup"}:
+                assert "probe_cleanup=removed" in r.stdout.splitlines()
+            if fault not in {"volcreate", "volcleanup"}:
+                assert "probe_volume_cleanup=removed" in r.stdout.splitlines()
 
 
 
@@ -280,19 +297,32 @@ def test_daemon_requires_user_bus_and_delegation_before_pulls(tmp_path, monkeypa
     script = (PILOT / "prove.sh").read_text()
     assert '[[ ! -r /var/run/docker.sock && ! -w /var/run/docker.sock ]]' in script
     assert 'session=/run/user/$(id -u)' in script
-    launch = script[script.index('export DOCKER_HOST='):script.index('empty_daemon()')]
+    # Run the script from its first line, without the account checks only the hosted VM can pass.
+    launch = (script[:script.index('[[ $(id -un)')]
+              + script[script.index('export DOCKER_HOST='):script.index('export SUPABASE_INTERNAL_IMAGE_REGISTRY')])
     launch = launch.replace('session=/run/user/$(id -u)', 'session=$HOME')
     stub = """#!/bin/bash
 set -eu
 cmd=${0##*/}
+echo "PRIVATE $cmd $HOME" >&2
+if [[ -n $fault && "$cmd $* " == *"$fault"* ]]; then exit 1; fi
 if [[ $cmd == docker ]]; then
   [[ $XDG_RUNTIME_DIR == "$HOME/runtime" && -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]
   case "$*" in
     *SecurityOptions*) echo rootless ;;
     *CgroupDriver*) echo "$driver" ;;
+    *DockerRootDir*) echo "$root_dir" ;;
+    *Driver*) echo "$storage" ;;
   esac
   exit 0
 fi
+case "$cmd $*" in
+  "getfacl -cpd $HOME") echo "$home_acl"; exit ;;
+  "getfacl -cpd $HOME/docker-data") [[ -e stripped ]] || echo "$home_acl"; echo "$kept_acl"; exit ;;
+  "getfacl -cpa $HOME/docker-data") echo user::rwx; [[ ! -e stripped ]] || echo "$access_drift"; exit ;;
+  "setfacl -k $HOME/docker-data") touch stripped; exit "$acl_rc" ;;
+  *facl*) exit 2 ;;
+esac
 [[ $XDG_RUNTIME_DIR == "$HOME" && $DBUS_SESSION_BUS_ADDRESS == "unix:path=$HOME/bus" ]]
 echo "$cmd $*" >>calls
 case "$cmd $*" in
@@ -301,31 +331,95 @@ case "$cmd $*" in
   "systemctl --user stop "*) exit "$stop_rc" ;;
 esac
 """
-    for command in ("docker", "systemctl", "systemd-run", "busctl"):
+    for command in ("docker", "systemctl", "systemd-run", "busctl", "getfacl", "setfacl"):
         (tmp_path / command).write_text(stub)
         (tmp_path / command).chmod(0o700)
     tmp_path.chmod(0o700)
     (tmp_path / "runtime").mkdir()
     monkeypatch.chdir(tmp_path)
     env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}:/usr/bin:/bin", "XDG_RUNTIME_DIR": str(tmp_path / "runtime"),
-           "driver": "systemd 2", "delegate": "yes", "bus_rc": "0", "stop_rc": "0"}
+           "driver": "systemd 2", "delegate": "yes", "bus_rc": "0", "stop_rc": "0", "acl_rc": "0",
+           "home_acl": "user:PRIVATE:---", "kept_acl": "", "access_drift": "", "storage": "overlay2",
+           "root_dir": str(tmp_path / "docker-data"), "fault": ""}
+    data_root = tmp_path / "docker-data"
+    before_daemon = {"bus_rc", "acl_rc", "kept_acl", "access_drift", "existing"}
+    # Each failed query must stop the run at its last fixed label, never a guessed one.
+    late_faults = {
+        f"getfacl -cpd {tmp_path} ": "home_default_acl=failed", "is-active": "daemon_error=startup",
+        "SecurityOptions": "delegation=enabled", "CgroupDriver": "delegation=enabled",
+        "DockerRootDir": "cgroup_driver=systemd-v2", "{{.Driver}}": "storage_driver=failed",
+        "docker ps": "storage_driver=overlay2", "docker volume ls": "storage_driver=overlay2",
+    }
     with socket.socket(socket.AF_UNIX) as bus, socket.socket(socket.AF_UNIX) as daemon:
         bus.bind("bus")
         daemon.bind("runtime/docker.sock")
-        for override in ({}, {"bus_rc": "1"}, {"delegate": "no"}, {"driver": "none 2"}, {"stop_rc": "1"}):
+        for override in ({}, {"bus_rc": "1"}, {"delegate": "no"}, {"driver": "none 2"}, {"stop_rc": "1"},
+                         {"acl_rc": "127"}, {"kept_acl": "user:PRIVATE:---"}, {"access_drift": "user:PRIVATE:rwx"},
+                         {"existing": "directory"}, {"existing": "symlink"}, {"root_dir": "/PRIVATE"},
+                         {"fault": f"getfacl -cpd {tmp_path}/docker-data"}, *({"fault": fault} for fault in late_faults)):
             (tmp_path / "calls").write_text("")
+            (tmp_path / "stripped").unlink(missing_ok=True)
+            if data_root.is_symlink():
+                data_root.unlink()
+            elif data_root.exists():
+                data_root.rmdir()
+            if override.get("existing") == "directory":
+                data_root.mkdir()
+            elif override.get("existing") == "symlink":
+                data_root.symlink_to(tmp_path / "runtime")
             result = subprocess.run(["bash", "-eu"], input=launch, env=env | override,
                                     capture_output=True, text=True)
-            assert result.returncode == int(bool(override)), result.stderr
+            assert bool(result.returncode) == bool(override), result.stdout
+            assert result.stderr == "" and "PRIVATE" not in result.stdout and str(tmp_path) not in result.stdout
             calls = (tmp_path / "calls").read_text()
-            if "bus_rc" in override:
-                assert "systemd-run" not in calls
+            labels = [line for line in result.stdout.splitlines() if line != "daemon_cleanup=stopped"]
+            fault = override.get("fault", "")
+            if before_daemon & override.keys() or fault.endswith("docker-data"):
+                assert "systemd-run" not in calls and "data_root=private" not in result.stdout
+                assert "bus_rc" in override or labels[-1] == "data_root=failed"
                 continue
+            if fault:
+                assert labels[-1] == late_faults[fault]
+                assert calls.endswith("systemctl --user stop crmproof-docker.service\n") == ("systemd-run" in calls)
+                continue
+            assert "data_root=private\nhome_default_acl=present\n" in result.stdout
+            assert ("storage_driver=overlay2" in result.stdout) == (not {"delegate", "driver", "root_dir"} & override.keys())
             assert "systemd-run --user --quiet --unit=crmproof-docker.service --property=Delegate=yes" in calls
             assert "-- /usr/bin/env -i HOME=" in calls
-            assert f"--host=unix://{tmp_path}/runtime/docker.sock --exec-opt native.cgroupdriver=systemd" in calls
+            assert (f"--host=unix://{tmp_path}/runtime/docker.sock --exec-opt native.cgroupdriver=systemd "
+                    f"--data-root={data_root}\n") in calls
             assert calls.endswith("systemctl --user stop crmproof-docker.service\n")
             assert ("daemon_cleanup=failed" in result.stdout) == ("stop_rc" in override)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX ACLs and user namespaces are Linux kernel features")
+def test_inherited_default_acl_breaks_volume_copy_in_user_namespace(tmp_path):
+    home, volume = tmp_path / "home", tmp_path / "volume"
+    home.mkdir()
+    # Name the caller's own IDs: a worker's namespace may map no others. The child below maps none.
+    # Write the kernel's ACL format (version 2, then tag, permissions and ID) so no ACL tools are needed.
+    name, any_id = "system.posix_acl_default", 0xFFFFFFFF
+    entries = [(0x01, 7, any_id), (0x02, 0, os.getuid()), (0x04, 0, any_id), (0x08, 0, os.getgid()),
+               (0x10, 0, any_id), (0x20, 0, any_id)]
+    os.setxattr(home, name, struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries))
+    # Docker copies the image data directory's xattrs onto the new volume from inside its namespace.
+    copy = ("import os,sys; name,source,target=sys.argv[1:]\n"
+            "if name in os.listxattr(source): os.setxattr(target, name, os.getxattr(source, name))")
+    for root, strip in (("inherited", False), ("private", True)):
+        data = home / root
+        data.mkdir(mode=0o700)
+        assert name in os.listxattr(data)
+        if strip and shutil.which("setfacl"):
+            subprocess.run(["setfacl", "-k", data], check=True)
+        elif strip:
+            os.removexattr(data, name)
+        image = data / "image"
+        image.mkdir()
+        volume.mkdir(exist_ok=True)
+        result = subprocess.run(["unshare", "--user", sys.executable, "-c", copy, name, image, volume],
+                                capture_output=True, text=True)
+        assert (result.returncode == 0) == strip, result.stderr
+        assert ("[Errno 22] Invalid argument" in result.stderr) == (not strip), result.stderr
 
 
 def test_failed_supabase_operation_is_classified_from_its_own_error(tmp_path):
