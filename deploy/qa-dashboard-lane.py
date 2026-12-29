@@ -1014,7 +1014,6 @@ def seed_parked_qa(queue: SQLiteJobQueue, now: float) -> dict[str, str]:
 
 
 def seed_qa_twins(queue: SQLiteJobQueue, run: Path, now: float) -> None:
-    """#13 runs QA on local-docker and #14 on claude-cloud, with the same telemetry and the same stream."""
     states = ("intake", "building", "review")
     at = walked(states, now)
     live = [{**scenario, "criterion": "ac-1"} for scenario in HELD_SCENARIOS[:len(TWIN_SCENARIOS)]]

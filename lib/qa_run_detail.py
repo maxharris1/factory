@@ -1803,11 +1803,15 @@ def _has_stream(row: dict[str, object]) -> bool:
     return isinstance(row["t_replay_dir"], str) and bool(row["t_replay_dir"])
 
 
+def _has_full_stream(row: dict[str, object]) -> bool:
+    # lib/qa_cloud.py stores the runner name as the harness of a lane that records only checkpoints.
+    return _has_stream(row) and row["t_harness"] in HARNESSES
+
+
 def _feed(row: dict[str, object]) -> str | None:
-    """Checkpoint-only cloud lanes store the runner name as their harness; a followed session stores the real one."""
     if row["runner"] == LOCAL_DOCKER_RUNNER:
         return "replay" if row["t_has_browser"] == 1 else None
-    if _has_stream(row) and row["t_harness"] in HARNESSES:
+    if _has_full_stream(row):
         return "replay"
     return "checkpoints" if row["t_has_browser"] == 1 or _qa_agent_url(row["agent_url"]) else None
 
