@@ -1,5 +1,6 @@
 import ast
 from dataclasses import FrozenInstanceError, replace
+from http import HTTPStatus
 from itertools import permutations
 from pathlib import Path
 from types import MappingProxyType
@@ -301,7 +302,7 @@ def test_validation_helpers():
 
     assert _require_int(0, "count") == 0
     assert _require_int(5, "count", minimum=1) == 5
-    for bad_type in (True, False, 1.5, "1", None):
+    for bad_type in (True, False, HTTPStatus.OK, 1.5, "1", None):
         with pytest.raises(TypeError):
             _require_int(bad_type, "count")
     with pytest.raises(ValueError):
@@ -595,7 +596,7 @@ def test_child_spec_rejects_invalid():
     assert (minimal.body, minimal.risk) == ("", "high")
     assert (minimal.project_id, minimal.team_id, minimal.assignee_id, minimal.target_branch) == (None,) * 4
 
-    not_int = (True, False, 1.0, "1", None)
+    not_int = (True, False, HTTPStatus.OK, 1.0, "1", None)
     blank = ("", " \t\n")
     rejected = {
         "order": {TypeError: not_int, ValueError: (0, -1)},
@@ -657,9 +658,11 @@ def test_source_revision_binding_validation():
                 replace(binding, **{name: bad})
 
     for name in ("estimate", "deletions"):
-        for bad in (True, False, 1.0, "1"):
+        for bad in (True, False, HTTPStatus.OK, 1.0, "1"):
             with pytest.raises(TypeError, match=name):
                 _make_revision_binding(**{name: bad})
+            with pytest.raises(TypeError, match=name):
+                replace(sized, **{name: bad})
         with pytest.raises(ValueError, match=name):
             _make_revision_binding(**{name: -1})
         with pytest.raises(ValueError, match=name):
@@ -693,11 +696,9 @@ def test_module_is_pure():
         "dataclasses",
         "types",
         "typing",
-        "lib.load",
         "lib.split_coverage",
     }
     allowed_symbols = {
-        "lib.load": {"is_strict_int"},
         "lib.split_coverage": {"Claim", "Deferral"},
         "types": {"MappingProxyType"},
     }

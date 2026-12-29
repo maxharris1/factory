@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypeVar
 
-from lib.load import is_strict_int
 from lib.split_coverage import Claim, Deferral
 
 if TYPE_CHECKING:
@@ -46,7 +45,7 @@ def _optional_nonempty(value: object, name: str) -> str | None:
 
 
 def _require_int(value: object, name: str, *, minimum: int = 0) -> int:
-    if not is_strict_int(value) or not isinstance(value, int):
+    if type(value) is not int:
         raise TypeError(f"{name} must be an int, got {type(value).__name__}")
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
