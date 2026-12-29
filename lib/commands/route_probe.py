@@ -6,7 +6,7 @@ import http.client
 import ipaddress
 import re
 import ssl
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import urlsplit
@@ -22,9 +22,12 @@ _HEADERS = (("Accept", "application/json"), ("User-Agent", "factory-route-probe"
 _SHARED_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DNS_NAME = re.compile(rf"(?=.{{1,253}}\Z){_LABEL}(?:\.{_LABEL})*", re.ASCII)
+_AUTHORITY = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[0-9A-Za-z.-]+)(?::[0-9]+)?")
 _FORBIDDEN = re.compile(r"[%@?#\\\s]")
 _EXACT_CLASSES: dict[int, HttpClass] = {401: "http_401", 403: "http_403", 503: "http_503"}
 _CLASSES: dict[int, HttpClass] = {2: "http_2xx", 3: "http_3xx", 4: "http_4xx", 5: "http_5xx"}
+_INTERIM_CAP = 10
+_APPROVAL = object()
 
 
 class ProbeRefusal(Exception):
@@ -33,12 +36,15 @@ class ProbeRefusal(Exception):
 
 @dataclass(frozen=True)
 class Origin:
+    """Only `approved_origin()` can build one."""
+
     vantage: Vantage
     scheme: str
     host: str
     port: int
+    approval: InitVar[object] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, approval: object) -> None:
         ip = _ip(self.host)
         if self.vantage == "remote":
             named = ip is not None or _DNS_NAME.fullmatch(self.host)
@@ -48,7 +54,7 @@ class Origin:
             approved = self.scheme == "http" and near and 1024 <= self.port <= 65535
         else:
             approved = False
-        if not approved:
+        if approval is not _APPROVAL or not approved:
             raise ProbeRefusal("origin_refused")
 
 
@@ -76,11 +82,23 @@ def approved_origin(vantage: Vantage, url: str) -> Origin:
         port = parts.port
     except ValueError:
         raise ProbeRefusal("origin_refused") from None
-    if parts.path not in ("", "/") or parts.netloc.endswith(":"):
+    if parts.path not in ("", "/") or not _AUTHORITY.fullmatch(parts.netloc):
         raise ProbeRefusal("origin_refused")
     if port is None:
         port = 443 if vantage == "remote" else 0
-    return Origin(vantage, parts.scheme, parts.hostname or "", port)
+    return Origin(vantage, parts.scheme, parts.hostname or "", port, _APPROVAL)
+
+
+class _FinalResponse(http.client.HTTPResponse):
+    """`http.client` skips only 100, so it would report any other 1xx as the final status."""
+
+    def begin(self) -> None:
+        for _ in range(_INTERIM_CAP):
+            super().begin()
+            if self.status // 100 != 1:
+                return
+            self.headers = None  # type: ignore[assignment]
+        raise http.client.HTTPException("too many interim responses")
 
 
 def _strict_context() -> ssl.SSLContext:
@@ -105,6 +123,7 @@ def fetch(origin: Origin, *, timeout: float) -> Probe:
         if origin.scheme == "https"
         else http.client.HTTPConnection(origin.host, origin.port, timeout=timeout)
     )
+    connection.response_class = _FinalResponse
     try:
         connection.putrequest("GET", "/status.json", skip_accept_encoding=True)
         for name, value in _HEADERS:

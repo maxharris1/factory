@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import shutil
 import socket
 import ssl
@@ -61,8 +62,8 @@ def _local(port: int, timeout: float = 5) -> Probe:
     return fetch(approved_origin("local", f"http://127.0.0.1:{port}"), timeout=timeout)
 
 
-def _remote(port: int) -> Probe:
-    return fetch(approved_origin("remote", f"https://127.0.0.1:{port}"), timeout=5)
+def _remote(port: int, timeout: float = 5) -> Probe:
+    return fetch(approved_origin("remote", f"https://127.0.0.1:{port}"), timeout=timeout)
 
 
 @pytest.fixture(scope="module")
@@ -144,6 +145,10 @@ def test_origin_accepts(vantage: str, url: str, host: str, port: int) -> None:
     ("remote", "https://status..example"),
     ("remote", f"https://{'a' * 64}.example"),
     ("remote", "https://[::1"),
+    ("remote", "https://status.example[::1]"),
+    ("remote", "https://[::1]status.example"),
+    ("remote", "https://[v1.example]"),
+    ("remote", "https://status.\u212aexample"),
     ("remote", " https://status.example"),
     ("remote", "https://status.example\n"),
     ("remote", "https://status.exa\tmple"),
@@ -162,6 +167,9 @@ def test_origin_accepts(vantage: str, url: str, host: str, port: int) -> None:
     ("local", "http://127.0.0.1:8787?a=1"),
     ("local", "http://127.0.0.1:8787#a"),
     ("local", "http://[::1%25lo]:8787"),
+    ("local", "http://dashboard.example[::1]:8787"),
+    ("local", "http://[::1]dashboard.example:8787"),
+    ("local", "http://[::1][::1]:8787"),
     ("other", "https://status.example"),
 ])
 def test_origin_refusals(vantage: str, url: str) -> None:
@@ -181,10 +189,18 @@ def test_origin_refusals(vantage: str, url: str) -> None:
     ("local", "http", "::1%lo", 8787),
     ("local", "http", "127.0.0.1", 80),
     ("other", "https", "status.example", 443),
+    ("remote", "https", "status.example", 443),
+    ("local", "http", "127.0.0.1", 8787),
 ])
-def test_origin_cannot_be_built_unvalidated(fields: tuple[str, str, str, int]) -> None:
+def test_origin_cannot_be_built_directly(fields: tuple[str, str, str, int]) -> None:
     with pytest.raises(ProbeRefusal, match="^origin_refused$"):
         Origin(*fields)
+
+
+def test_approved_origin_cannot_be_rewritten() -> None:
+    origin = approved_origin("local", "http://127.0.0.1:8787")
+    with pytest.raises(ProbeRefusal, match="^origin_refused$"):
+        dataclasses.replace(origin, port=8788)
 
 
 def test_fetch_refuses_a_raw_url_before_connecting() -> None:
@@ -215,6 +231,29 @@ def test_redirect_not_followed(status: int) -> None:
             probe = _local(port)
         assert (probe.outcome, probe.http_class, probe.body) == ("redirect_refused", "http_3xx", b"")
         assert _untouched(target)
+
+
+@pytest.mark.parametrize("interim", [100, 102, 103, 199])
+@pytest.mark.parametrize(("final", "outcome", "http_class", "body"), [
+    (b"302 Found\r\nLocation: /login", "redirect_refused", "http_3xx", b""),
+    (b"200 OK", "http_response", "http_2xx", b"{}"),
+])
+def test_final_status_decides_after_interim(
+    interim: int, final: bytes, outcome: str, http_class: str, body: bytes,
+) -> None:
+    hints = b"HTTP/1.1 %d Interim\r\nLink: </a>\r\n\r\n" % interim
+    with _server(hints * 2 + b"HTTP/1.1 " + final + b"\r\nContent-Length: 2\r\n\r\n{}") as (port, _):
+        probe = _local(port)
+    assert (probe.outcome, probe.http_class, probe.body) == (outcome, http_class, body)
+
+
+@pytest.mark.parametrize("reply", [
+    b"HTTP/1.1 103 Early Hints\r\n\r\n",
+    b"HTTP/1.1 103 Early Hints\r\n\r\n" * 100 + OK,
+], ids=["no-final", "flood"])
+def test_interim_replies_are_not_a_result(reply: bytes) -> None:
+    with _server(reply) as (port, _):
+        assert _local(port).outcome == "transport_error"
 
 
 def test_strict_context_attributes() -> None:
@@ -275,19 +314,19 @@ def test_plain_tcp_on_https_is_tls_error() -> None:
         assert _remote(port).outcome == "tls_error"
 
 
-@pytest.mark.parametrize("probe", [
-    lambda port: _local(port, timeout=0.3),
-    lambda port: fetch(Origin("remote", "https", "127.0.0.1", port), timeout=0.3),
-], ids=["http", "tls-handshake"])
+@pytest.mark.parametrize("probe", [_local, _remote], ids=["http", "tls-handshake"])
 def test_timeout_is_separate(probe) -> None:
     with _canary() as silent:
-        assert probe(port_of(silent)).outcome == "timeout"
+        assert probe(port_of(silent), timeout=0.3).outcome == "timeout"
 
 
-def test_refused_connect_is_transport_error() -> None:
-    with reserved_port() as closed:
-        assert _local(port_of(closed)).outcome == "transport_error"
-        assert _remote(port_of(closed)).outcome == "transport_error"
+@pytest.mark.parametrize("probe", [_local, _remote], ids=["http", "https"])
+def test_refused_connect_is_transport_error(probe, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> socket.socket:
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    assert probe(8787).outcome == "transport_error"
 
 
 def test_non_http_reply_is_transport_error() -> None:
@@ -296,7 +335,7 @@ def test_non_http_reply_is_transport_error() -> None:
 
 
 @pytest.mark.parametrize(("status", "http_class"), [
-    (199, "http_other"), (200, "http_2xx"), (204, "http_2xx"), (400, "http_4xx"), (401, "http_401"),
+    (200, "http_2xx"), (204, "http_2xx"), (400, "http_4xx"), (401, "http_401"),
     (403, "http_403"), (404, "http_4xx"), (500, "http_5xx"), (503, "http_503"), (600, "http_other"),
 ])
 def test_http_classes(status: int, http_class: str) -> None:
