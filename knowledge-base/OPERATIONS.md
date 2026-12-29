@@ -152,7 +152,17 @@ uses Supabase's public GitHub container registry, with Linux amd64
 manifest digests from [images.lock](../scripts/crm_pilot/images.lock).
 Keep the image set aligned with the pinned CRM Supabase CLI. A failed
 pull stops before creating the stack. Start and reset use the same
-registry and private daemon.
+registry and private daemon. Before fetching CRM, the pilot executes
+only `/bin/true` from the pinned Postgres image without networking or
+capabilities. This checks container execution separately from image pulls.
+A probe pass does not prove database health.
+
+If the supervisor exits with code 4, the [boot report](../scripts/crm_pilot/boot-status.sh)
+shows whether Supabase returned successfully, its last recognized phase
+and the furthest observed lifecycle
+event for each service. Docker keeps a limited history. An unobserved event
+does not prove a service failed or never started. Teardown stops healthy
+containers too, so a stop by itself is not a diagnosis.
 
 The pilot uses a [narrow launch wrapper](../scripts/crm_pilot/bin/npx)
 for the pinned supervisor. It skips Studio, Postgres Meta, image processing,

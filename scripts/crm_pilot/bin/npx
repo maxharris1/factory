@@ -11,5 +11,9 @@ fi
 grep -qx 'project_id = "atomic-crm-e2e-lane-4"' .supabase-e2e/supabase/config.toml
 # Keep database, auth, API gateway, REST, realtime, storage, local mail and Edge.
 # Never pass --ignore-health-check. Only the diagnostic category leaves this VM.
-exec "$PILOT_NPX" "$@" --exclude studio,postgres-meta,imgproxy,logflare,vector,supavisor \
-  >"$HOME/stack.log" 2>&1
+rc=0
+"$PILOT_NPX" "$@" --exclude studio,postgres-meta,imgproxy,logflare,vector,supavisor \
+  >"$HOME/stack.log" 2>&1 || rc=$?
+# Only the exit code survives into the supervisor's private scratch area.
+printf '%s\n' "$rc" >"$HOME/stack.exit"
+exit "$rc"
