@@ -36,6 +36,8 @@ empty_daemon() {
   [[ -z $containers && -z $volumes ]]
 }
 empty_daemon
+export SUPABASE_INTERNAL_IMAGE_REGISTRY=ghcr.io
+bash "$root/prepare-images.sh"
 echo 'stage=pinned-source'
 # Container users map to subordinate UIDs. Let them read bind-mounted files
 # while keeping the home and runtime directories private to the test account.
