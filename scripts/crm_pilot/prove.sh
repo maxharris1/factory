@@ -48,16 +48,24 @@ git checkout -q --detach FETCH_HEAD
 [[ $(git rev-parse HEAD) == "$revision" ]]
 echo "revision=$revision"
 export CRM_PILOT_ROOT="$PWD" FACTORY_LANE_SLOT=4 CHECK_LOCAL_CRM_TIMEOUT=1500 CI=true HUSKY=0 NO_COLOR=1
+# Keep the tracked checkout intact. Bind the narrow launcher to this process only.
+export PILOT_NPX
+PILOT_NPX=$(command -v npx)
+[[ $PILOT_NPX == /* && -x $root/bin/npx ]]
+export PATH="$root/bin:$PATH"
 echo 'stage=isolated-browser'
 result=0
 sh scripts/check-local-crm.sh bash "$root/exercise.sh" >../proof.txt 2>../private.log || result=$?
 # Keep raw service, test and environment output off the public Actions log.
 grep -Ex '(edge_(users|google_connect)=(ready|boot-error|connection-error|response-error|timeout|oversize|unexpected-http-[0-9]{3})|browser_cases=16|synthetic_rows=24|reset_readback=ok|reseed_cases=2|reseed_rows=6|teardown=(failed|stopped|not-started))' ../proof.txt || true
+bash "$root/diagnose.sh" ../proof.txt "$HOME/stack.log"
 echo "supervisor_exit=$result"
+empty_daemon
+echo daemon_empty=yes
 [[ $result == 0 ]]
 for line in result=PASS "revision=$revision" lane_slot=4 edge_users=ready edge_google_connect=ready \
   browser_cases=16 synthetic_rows=24 reset_readback=ok reseed_cases=2 reseed_rows=6 teardown=stopped; do
   grep -Fxq "$line" ../proof.txt
 done
-empty_daemon
+[[ -f "$HOME/stack.log" ]]
 echo 'isolated_crm_trial=passed'
