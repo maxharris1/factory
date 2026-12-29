@@ -1,0 +1,60 @@
+name: Disposable CRM verification
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: crm-verification
+  cancel-in-progress: false
+
+jobs:
+  prove:
+    if: github.repository == 'maxharris1/factory' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Prepare a separate unprivileged account on this disposable VM
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_KIND" = github-hosted
+          command -v docker dockerd
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends uidmap slirp4netns fuse-overlayfs rootlesskit
+          for tool in dockerd rootlesskit newuidmap newgidmap slirp4netns; do command -v "$tool"; done
+          sudo useradd --user-group --create-home --shell /bin/bash crmproof
+          sudo chmod 700 /home/crmproof
+          grep -q '^crmproof:' /etc/subuid
+          grep -q '^crmproof:' /etc/subgid
+          sudo install -m 700 -d -o crmproof -g crmproof /home/crmproof/runtime
+          node_bin=$(find "$RUNNER_TOOL_CACHE/node" -path '*/24.*/x64/bin/node' -type f | sort -V | tail -1)
+          test -x "$node_bin"
+          echo "NODE_BIN=$(dirname "$node_bin")" >> "$GITHUB_ENV"
+      - name: Check the pinned CRM build against private Docker
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_KIND" = github-hosted
+          # Public source only. Never expose the Actions workspace or job environment to the checkout.
+          cd /tmp
+          sudo -u crmproof env -i PATH="$NODE_BIN:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            HOME=/home/crmproof USER=crmproof XDG_RUNTIME_DIR=/home/crmproof/runtime \
+            GIT_TERMINAL_PROMPT=0 FACTORY_COMMIT="$GITHUB_SHA" bash -eu <<'PILOT'
+          umask 077
+          cd "$HOME"
+          echo stage=rootless-launcher
+          mkdir -m 700 bin
+          curl --fail --silent --show-error --max-time 60 --retry 2 \
+            https://raw.githubusercontent.com/moby/moby/v28.0.4/contrib/dockerd-rootless.sh \
+            -o bin/dockerd-rootless.sh
+          echo '5a4fcf228be8e5d2fd6c0676c858372a2afb95144675d02f215301272c344f65  bin/dockerd-rootless.sh' | sha256sum -c -
+          chmod 700 bin/dockerd-rootless.sh
+          export PATH="$HOME/bin:$PATH"
+          git init -q factory
+          git -C factory fetch -q --depth=1 https://github.com/maxharris1/factory.git "$FACTORY_COMMIT"
+          git -C factory checkout -q FETCH_HEAD -- scripts/crm_pilot
+          bash factory/scripts/crm_pilot/prove.sh
+          PILOT
