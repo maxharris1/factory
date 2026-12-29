@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import posixpath
 import re
 import sqlite3
@@ -12,6 +14,7 @@ from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
 
+from lib import job_detail
 from lib.dispatch.bookkeeping import LockLedger, locked_write
 from lib.dispatch.helpers import (
     _comment_link,
@@ -72,6 +75,7 @@ if TYPE_CHECKING:
 
 
 _SPLIT_COHORT_LABEL = "factory:v2"
+SIZE_APPROVAL_STALE = "size-approval-stale"
 
 
 def _split_issue_number(ticket: TrackedTicket) -> str:
@@ -1381,6 +1385,46 @@ def _breakdown_text(plan_text: str) -> str:
     return f"{counts} (sums to estimate {estimate})"
 
 
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _criteria_texts(ticket: TrackedTicket) -> list[str]:
+    from lib.dispatch.detail import _ticket_criteria
+
+    return [criterion.text for criterion in _ticket_criteria(ticket, full=True).criteria]
+
+
+def size_inputs(ticket: TrackedTicket, plan_comment_id: str, plan_text: str) -> dict[str, object]:
+    criteria = _criteria_texts(ticket)
+    return {
+        "repo": ticket.repo.lower(),
+        "ticket_id": ticket.ticket_id,
+        "head": ticket.current_head,
+        "plan_comment_id": plan_comment_id if any(item.id == plan_comment_id for item in ticket.comments) else None,
+        "plan_sha256": _sha256(plan_text),
+        "estimate": plan_estimate(plan_text),
+        "deletions": plan_deletions(plan_text),
+        "breakdown": _breakdown_text(plan_text),
+        "plan_max_lines": ticket.factory.plan_max_lines,
+        "plan_max_criteria": ticket.factory.plan_max_criteria,
+        "plan_padding_factor": ticket.factory.plan_padding_factor,
+        "criteria": len(criteria),
+        "criteria_sha256": _sha256(json.dumps(criteria, separators=(",", ":"))),
+    }
+
+
+def _changed_inputs(recorded: object, current: Mapping[str, object]) -> str:
+    if not isinstance(recorded, dict) or recorded.keys() != current.keys():
+        return "no usable record of the approved inputs"
+    named = {"plan_sha256": "plan text", "criteria_sha256": "criteria text"}
+    return "; ".join(
+        named.get(key, f"{key} {recorded[key]} -> {value}")
+        for key, value in current.items()
+        if recorded[key] != value
+    )
+
+
 @dataclass(frozen=True)
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
@@ -1875,8 +1919,23 @@ class PlanCoordinator:
         plan_text: str,
         generation: int,
         over_size: _PlanSize,
+        notes: str = "",
+        stale_approval_id: str | None = None,
     ) -> None:
         sizes = f"size: {over_size.sizes}\n" if over_size.sizes else ""
+        detail = json.loads(
+            self.port._project_wake_detail(
+                ticket,
+                f"plan-over-size: {over_size.reason}, {plan_url}\n"
+                f"{sizes}"
+                f"breakdown: {_breakdown_text(plan_text)}\n"
+                f"stop: {over_size.stop}\n"
+                f"{notes}"
+                f"{proposed_split(plan_text)}",
+            )
+        )
+        detail["size_inputs"] = size_inputs(ticket, comment_id, plan_text)
+        stale = "" if stale_approval_id is None else f":stale:{stale_approval_id}"
         self.queue.enqueue_in_transaction(
             connection,
             self.port._grok_request(
@@ -1888,20 +1947,77 @@ class PlanCoordinator:
                     source_comment_id=comment_id,
                     timeout_seconds=ticket.job_timeout_minutes * 60,
                     generation=generation,
-                    detail=self.port._project_wake_detail(
-                        ticket,
-                        f"plan-over-size: {over_size.reason}, {plan_url}\n"
-                        f"{sizes}"
-                        f"breakdown: {_breakdown_text(plan_text)}\n"
-                        f"stop: {over_size.stop}\n"
-                        f"{proposed_split(plan_text)}",
-                    ),
+                    detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
                 )
             ),
             dedupe_key=(
                 f"plan-size:{_scope(ticket.repo, ticket.ticket_id)}:"
-                f"{comment_id}"
+                f"{comment_id}{stale}"
             ),
+        )
+
+    def refuse_stale_size_approval(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        approval: Comment,
+        *,
+        plan_comment_id: str,
+        plan_text: str,
+        generation: int,
+    ) -> bool:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        stops = connection.execute(
+            """
+            SELECT detail, created_at FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND source_comment_id = ?
+              AND action = 'clarify' AND dedupe_key LIKE 'plan-size:%'
+            ORDER BY rowid
+            """,
+            (*key, plan_comment_id),
+        ).fetchall()
+        details = [job_detail.as_object(stop["detail"]) or {} for stop in stops]
+        changed = _changed_inputs(
+            details[-1].get("size_inputs") if details else None,
+            size_inputs(ticket, plan_comment_id, plan_text),
+        )
+        if not changed and approval.predates(stops[-1]["created_at"]):
+            changed = "the approval predates this stop"
+        if not changed:
+            return False
+        first = str(details[0].get("detail", "")) if details else ""
+        first_stop = first.partition("\n")[0].removeprefix("plan-over-size: ")
+        self._enqueue_plan_size_wake(
+            connection,
+            ticket,
+            comment_id=plan_comment_id,
+            plan_url=next(
+                (_comment_link(item) for item in ticket.comments if item.id == plan_comment_id),
+                f"comment:{plan_comment_id}",
+            ),
+            plan_text=plan_text,
+            generation=generation,
+            over_size=self._stop_size(ticket, plan_text, "approval needs fresh review"),
+            notes=f"changed: {changed}\n" + (f"first stop: {first_stop}\n" if first_stop else ""),
+            stale_approval_id=approval.id,
+        )
+        connection.execute(
+            "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
+            (*key, approval.id, SIZE_APPROVAL_STALE),
+        )
+        return True
+
+    def _stop_size(self, ticket: TrackedTicket, plan_text: str, why: str, *notes: str | None) -> _PlanSize:
+        estimate = plan_estimate(plan_text)
+        size = (
+            self._plan_size(ticket, estimate, plan_deletions(plan_text))
+            if estimate is not None
+            else _PlanSize("", "")
+        )
+        return _PlanSize(
+            reason="; ".join(filter(None, (size.reason if size.stop else why, *notes))),
+            stop="; ".join(filter(None, (size.stop, why))),
+            sizes="" if size.stop else size.reason,
         )
 
     def _auto_split_parts(
@@ -2022,18 +2138,7 @@ class PlanCoordinator:
         if capped is not None:
             self._comment_split_limit(ticket, pending.comment_id, capped, filed)
         already = f"parts already filed: {', '.join(f'#{child}' for child in filed)}" if filed else None
-        estimate = plan_estimate(pending.plan_text)
-        size = (
-            self._plan_size(ticket, estimate, plan_deletions(pending.plan_text))
-            if estimate is not None
-            else _PlanSize("", "")
-        )
-        rejected = "auto-split rejected"
-        parked = _PlanSize(
-            reason="; ".join(filter(None, (size.reason if size.stop else rejected, capped, already))),
-            stop="; ".join(filter(None, (size.stop, rejected))),
-            sizes="" if size.stop else size.reason,
-        )
+        parked = self._stop_size(ticket, pending.plan_text, "auto-split rejected", capped, already)
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2273,9 +2378,7 @@ class PlanCoordinator:
             self.port.record_poll_error(ticket.repo, ticket.ticket_id, "abandoned-label")
 
     def _plan_size(self, ticket: TrackedTicket, estimate: int, deletions: int | None) -> _PlanSize:
-        from lib.dispatch.detail import _ticket_criteria
-
-        criteria = len(_ticket_criteria(ticket, full=True).criteria)
+        criteria = len(_criteria_texts(ticket))
         max_lines = ticket.factory.plan_max_lines
         max_criteria = ticket.factory.plan_max_criteria
         factor = ticket.factory.plan_padding_factor

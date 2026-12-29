@@ -85,6 +85,13 @@ A plan may add an optional `Breakdown:` line under its `Estimate:`. The
 The estimate, deletions and criteria alone decide the size
 ([size tests](../tests/test_plan_size.py)).
 
+A size stop records the repository, ticket, head, plan, estimate breakdown, criteria
+and project limits it was made on. An approval builds once, and only if those
+inputs are unchanged and it was posted after the stop. Otherwise the dispatcher
+records `size-approval-stale`, builds nothing and asks for a fresh review that names
+the change. A stop with no usable record needs a fresh review too
+([size tests](../tests/test_plan_size.py)).
+
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
 A material finding is `already-satisfied` only when independent rechecks pass
 on every exposed head at the current intent revision. The record links each
