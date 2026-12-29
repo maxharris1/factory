@@ -435,6 +435,60 @@ def test_a_failed_group_feeds_nothing(fault: str, message: str) -> None:
     assert len(source.reads((THEIRS,))) == (LINEAR_INTAKE_MAX_PAGES if fault == "endless" else 1)
 
 
+class PagedStateLinear(FakeLinear):
+    """The real client over a fake transport where one state's pages never end."""
+
+    def __init__(self, nodes: dict[str, dict], endless: str):
+        super().__init__()
+        self.nodes = nodes
+        self.endless = endless
+        self.reads: list[str] = []
+        self.client = LinearIntakeClient(self, dict.fromkeys(["proj-1", "proj-2"], "acme/linear-app"))
+
+    def linear_intake(self, project_ids, state, assignees):
+        return self.client.linear_intake(project_ids, state, assignees)
+
+    def _linear_request(self, document: dict) -> dict:
+        state = document["variables"]["state"]
+        self.reads.append(state)
+        more = state == self.endless
+        return {"data": {"issues": {
+            "nodes": [self.nodes[state]],
+            "pageInfo": {"hasNextPage": more, "endCursor": f"page-{len(self.reads)}" if more else None},
+        }}}
+
+
+@pytest.mark.parametrize(
+    ("endless", "fed_keys", "queued"),
+    [("Triage", ["AUT-7"], 0), ("In Progress", [], 1)],
+    ids=["natural-state-capped", "regular-state-capped"],
+)
+def test_a_capped_state_leaves_the_other_state_feeding(
+    tmp_path: Path, endless: str, fed_keys: list[str], queued: int
+) -> None:
+    def entered(number: int, state: str) -> dict:
+        moved = {"createdAt": "2026-11-12T21:00:00Z", "actor": {"id": "max-linear-id"},
+                 "toState": {"name": state}}
+        return owned_node(number, "proj-1", OURS, description=linear_issue("AUT-7").body,
+                          history={"nodes": [moved]})
+
+    linear = PagedStateLinear(
+        {"In Progress": entered(7, "In Progress"), "Triage": entered(8, "Triage")}, endless
+    )
+    shared = ALLOWLIST + f"        proj-2: [{OURS}, {ALSO_OURS}]\n"
+    orch = TWO_PROJECTS.replace("{assignees}", "      natural_linear_state: Triage\n" + shared)
+    feeder, _, _, _ = make_feeder(tmp_path, orch=orch, linear=linear, factory_text=LINEAR_FACTORY_MD)
+    messages: list[str] = []
+    feeder.log = messages.append
+
+    report = feeder.feed_once()
+
+    assert (fed(report), report.natural_queued, report.errors) == (fed_keys, queued, 1)
+    assert any("Linear intake has over 40 pages" in line for line in messages)
+    other = "In Progress" if endless == "Triage" else "Triage"
+    assert (linear.reads.count(endless), linear.reads.count(other)) == (LINEAR_INTAKE_MAX_PAGES, 1)
+
+
 def test_grouped_nodes_keep_their_own_fields() -> None:
     moved_by_other = {"nodes": [
         {"createdAt": "2026-11-12T21:00:00Z", "actor": {"id": "other"}, "toState": {"name": "In Progress"}},
