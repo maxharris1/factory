@@ -2042,6 +2042,9 @@ class ActiveWorker:
     def sweep_bucket(self) -> None:
         pass
 
+    def poll_followers(self) -> None:
+        pass
+
 
 @pytest.fixture
 def qa_worker(monkeypatch: pytest.MonkeyPatch):

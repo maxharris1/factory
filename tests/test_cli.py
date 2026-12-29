@@ -1191,6 +1191,9 @@ class SweepingWorker:
         self.calls.append("sweep")
         self.swept.set()
 
+    def poll_followers(self) -> None:
+        pass
+
     def has_active_work(self) -> bool:
         return False
 
