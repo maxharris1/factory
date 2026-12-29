@@ -34,17 +34,23 @@ echo stage=container-probe
 # Keep one 60-second budget for the single probe. Never echo Docker output.
 probe="crm-probe-$(cat /proc/sys/kernel/random/uuid)"
 deadline=$((SECONDS+60))
+remove() {
+  local label=$1
+  shift
+  if timeout 15 docker "$@" "$probe" >"$log" 2>&1; then
+    echo "$label=removed"
+  elif grep -Eqi 'no such (object|container|volume)' "$log"; then
+    echo "$label=absent"
+  else
+    echo "$label=failed"
+    return 1
+  fi
+}
 cleanup() {
   local rc=$?
   trap - EXIT
-  if timeout 15 docker rm -fv "$probe" >"$log" 2>&1; then
-    echo probe_cleanup=removed
-  elif grep -Eqi 'no such (object|container)' "$log"; then
-    echo probe_cleanup=absent
-  else
-    echo probe_cleanup=failed
-    rc=1
-  fi
+  remove probe_cleanup rm -fv || rc=1
+  remove probe_volume_cleanup volume rm || rc=1
   rm -f "$log"
   if ((rc)); then echo container_probe=failed; else echo container_probe=passed; fi
   exit "$rc"
@@ -62,6 +68,7 @@ failure() {
   elif grep -Eqi 'read-only file system|EROFS' "$log"; then echo probe_error=read-only
   elif grep -Eqi 'no such image|image .*not found|manifest unknown' "$log"; then echo probe_error=image
   elif grep -Eqi 'exec format|executable file not found|stat /bin/true|exec /bin/true' "$log"; then echo probe_error=entrypoint
+  elif grep -Eqi 'volume' "$log"; then echo probe_error=volume
   elif grep -Eqi 'mount|overlay|snapshotter' "$log"; then echo probe_error=filesystem
   elif grep -Eqi 'no such file or directory|not found' "$log"; then echo probe_error=missing-file
   elif grep -Eqi 'unknown flag|invalid argument|invalid reference' "$log"; then echo probe_error=invalid-argument
@@ -85,7 +92,11 @@ step() {
   echo "probe_${phase}_rc=$rc"
   if ((rc)); then failure; fi
 }
+# Docker copies the image's data directory into a new volume during create, as
+# it does for the Supabase database. Exercise that copy on a disposable volume.
+step volume create "$probe"
 step create --name "$probe" --pull=never --network=none --read-only --cap-drop ALL \
+  --mount "type=volume,src=$probe,dst=/var/lib/postgresql/data" \
   --entrypoint /bin/true "$postgres"
 step start "$probe"
 step wait "$probe"
