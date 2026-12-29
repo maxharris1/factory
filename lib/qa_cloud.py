@@ -170,8 +170,9 @@ _LOCAL_DOCKER_TELEMETRY_COMMAND = ("claude", "-p", "--output-format", "stream-js
 TELEMETRY_FINISH_TIMEOUT = 0.5
 TELEMETRY_POLL_TIMEOUT = 0.2
 TELEMETRY_POLL_INTERVAL = 1
-# The last read and the reader's stop each get TELEMETRY_FINISH_TIMEOUT; the rest is for the final write.
-FOLLOWER_FINISH_LIMIT = 2 * TELEMETRY_FINISH_TIMEOUT + TELEMETRY_POLL_TIMEOUT
+# The wait for a read in progress, the last read and the reader's stop each get TELEMETRY_FINISH_TIMEOUT;
+# the rest is for the final write.
+FOLLOWER_FINISH_LIMIT = 3 * TELEMETRY_FINISH_TIMEOUT + TELEMETRY_POLL_TIMEOUT
 TELEMETRY_DB_TIMEOUT = 0.15
 _TELEMETRY_DB_MARGIN = 0.05
 _TELEMETRY_JOIN_MARGIN = 0.02
@@ -4252,7 +4253,9 @@ class QaWorker:
         return self._replay_locks.setdefault(row.lane_id, threading.Lock())
 
     def _hand_over(self, row: LaneRow) -> None:
-        """A `LaneStream` row counts replay records in `events`; the follower's session counts transcript events."""
+        """A `LaneStream` row counts replay records in `events`; the follower's session counts transcript events.
+
+        A row that is already final keeps its count: no later write would restore it."""
         with self._stream_lock:
             stream = self._streams.get(row.lane_id)
             if stream is not None:
@@ -4262,7 +4265,8 @@ class QaWorker:
         with self.queue.connect() as connection:
             telemetry.ensure_table(connection)
             connection.execute(
-                f"UPDATE {telemetry.TABLE} SET harness = ?, events = 0"
+                f"UPDATE {telemetry.TABLE} SET harness = ?,"
+                " events = CASE WHEN finished_at IS NULL THEN 0 ELSE events END"
                 " WHERE job_id = ? AND parent_job_id = ? AND harness = ?",
                 (_cloud_harness(row), row.lane_id, row.job_id, row.runner),
             )
@@ -5708,7 +5712,7 @@ class QaWorker:
         def finish() -> None:
             lock = None if lane.follower.has_session else self._replay_lock(row)
             try:
-                if lock is not None and not lock.acquire(timeout=TELEMETRY_POLL_TIMEOUT):
+                if lock is not None and not lock.acquire(timeout=TELEMETRY_FINISH_TIMEOUT):
                     lock = None
                     if not lane.follower.has_session:
                         lane.follower.close(timeout=TELEMETRY_FINISH_TIMEOUT)

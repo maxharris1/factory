@@ -891,3 +891,86 @@ def test_poll_followers_shares_a_lane_with_the_tick(tmp_path, monkeypatch, rival
         assert final == (True, 0, "exit 0", {"Write": 2})
         worker.poll_followers()
         assert (qa._final_row(lab, row.lane_id), worker._followers) == (final, {})
+
+
+@pytest.mark.parametrize("holder", ["first-poll", "lane-stream"])
+def test_finish_waits_out_whoever_holds_an_unopened_lane(tmp_path, monkeypatch, replay_root, holder):
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 20)
+    monkeypatch.setattr(qa_cloud, "FOLLOWER_FINISH_LIMIT", 60)
+    lab, row = qa._followed_lab(tmp_path, qa._replay_env(replay_root, "shared"))
+    worker, reading, release = lab.worker, threading.Event(), threading.Event()
+    lane = worker._followers[row.lane_id]
+    qa._put_batch(lab, row, 1, *qa._edits(row.runner, "t1"))
+
+    def slow_activity(_agent_id):
+        reading.set()
+        assert release.wait(30)
+        return []
+
+    with hung_listing(lab.storage) if holder == "first-poll" else contextlib.nullcontext() as listing:
+        if holder == "first-poll":
+            reading, release, hold = listing.entered, listing.release, worker.poll_followers
+        else:
+            lab.fakes[row.runner].activity, hold = slow_activity, worker.stream_activity
+            worker._owe_activity(row)
+        holding = threading.Thread(target=hold, daemon=True)
+        finishing = threading.Thread(target=worker._finish_follower, args=(row, "reported"), daemon=True)
+        try:
+            holding.start()
+            assert reading.wait(10)
+            assert not lane.follower.has_session
+            finishing.start()
+            finishing.join(2 * qa_cloud.TELEMETRY_POLL_TIMEOUT)
+            assert finishing.is_alive(), lab.logs
+        finally:
+            release.set()
+        for thread in (holding, finishing):
+            thread.join(20)
+            assert not thread.is_alive()
+
+    assert qa._final_row(lab, row.lane_id) == (True, 0, "exit 0", {"Write": 1})
+    assert not [line for line in lab.logs if "follower" in line]
+
+
+def test_finish_gives_up_on_a_first_poll_that_never_returns(tmp_path):
+    lab, row = qa._followed_lab(tmp_path, {})
+    qa._put_batch(lab, row, 1, *qa._edits(row.runner, "t1"))
+    with hung_listing(lab.storage) as listing:
+        lab.worker.poll_followers()
+        assert listing.entered.wait(10)
+        began = time.monotonic()
+        lab.worker._finish_follower(row, "reported")
+        assert time.monotonic() - began < qa_cloud.FOLLOWER_FINISH_LIMIT + 2
+        assert not listing.release.is_set()
+    assert [line for line in lab.logs if "follower" in line] == [
+        f"qa lane 1 of {row.run_id}: telemetry follower finish failed (TimeoutError)"
+    ]
+
+
+def test_late_hand_over_keeps_the_events_of_a_finished_row(tmp_path, monkeypatch, replay_root):
+    handover = qa._HandoverLab(tmp_path, replay_root, monkeypatch)
+    lab, row, worker = handover.lab, handover.row, handover.lab.worker
+    lane = worker._followers[row.lane_id]
+
+    def stored():
+        return lab.run.rows("SELECT harness, events, finished_at, exit_code FROM job_telemetry")
+
+    [(_, events, *unfinished)] = stored()
+    assert events > 1 and unfinished == [None, None]
+    qa._put_batch(lab, row, 1, said("batch one"))
+    with worker._stream_lock:
+        worker.poll_followers()
+        wait_for(lambda: lane.follower.has_session)
+        worker._finish_follower(row, "reported")
+        [(_, *final)] = stored()
+        assert (final[0], final[2]) == (events, 0) and final[1] is not None
+    lane.poll_thread.join(10)
+    assert not lane.poll_thread.is_alive()
+    assert stored() == [("claude", *final)]
+
+    records = handover.records()
+    handover.activity.say("legacy two")
+    lab.worker = lab.new_worker()
+    lab.worker._owe_activity(row)
+    lab.worker.stream_activity()
+    assert (handover.records(), stored()) == (records, [("claude", *final)])

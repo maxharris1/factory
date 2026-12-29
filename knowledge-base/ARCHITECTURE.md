@@ -633,7 +633,8 @@ tick, every 15 seconds by default, reads them too; the two take turns on a lane,
 waits at most 0.2 seconds for it. The session's events are captured alike whether
 `ORCH_REPLAY_ROOT` and `ORCH_QA_PROGRESS_ROOT` are set or not, and after the first
 checkpoint ([QA telemetry tests](../tests/test_qa_cloud_telemetry.py)).
-Before a lane's end state is stored, the worker reads its last batches and
+Before a lane's end state is stored, the worker waits up to 0.5 seconds for a read still
+in progress on a lane with no session yet, then reads its last batches and
 writes the final row with that state's exit: `reported` 0, `gap` 1, `timed-out` 124,
 `cancelled` and `dropped` 143; checkpoints uploaded with the result are appended after
 that. A restarted worker follows its running lanes again, including one that closes or is
