@@ -69,7 +69,10 @@ def test_private_stack_diagnostics_are_bounded(tmp_path):
     for message, label in (("x509: invalid", "tls"), ("no space left on device", "disk"),
                            ("permission denied", "permission"), ("unhealthy", "unhealthy"),
                            ("rate limit", "rate-limit"), ("failed to resolve reference", "image-pull"),
-                           ("connection refused", "network"), ("private", "unclassified")):
+                           ("connection refused", "network"), ("OCI runtime create failed", "runtime"),
+                           ("failed to create docker network", "container-network"),
+                           ("invalid mount config", "mount"), ("SQLSTATE 40001", "database"),
+                           ("error running container", "container"), ("private", "unclassified")):
         log.write_text(message + "\ninvalid-secret=redact\n::warning::private\n")
         result = subprocess.run(["bash", PILOT / "diagnose.sh", proof, log], check=True,
                                 capture_output=True, text=True)
@@ -101,10 +104,14 @@ def test_stack_launcher_only_narrows_pinned_start(tmp_path):
         config.write_text('project_id = "atomic-crm-e2e-lane-4"\n')
         result = run(*args)
         assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+        assert (tmp_path / "stack.exit").read_text() == "0\n"
         assert (tmp_path / "stack.log").read_text().split() == [
             "--no-install", "supabase", *args, "--exclude",
             "studio,postgres-meta,imgproxy,logflare,vector,supavisor",
         ]
+        env["PILOT_NPX"] = "/bin/false"
+        assert run(*args).returncode == 1
+        assert (tmp_path / "stack.exit").read_text() == "1\n"
 
 
 def test_isolated_images_are_pinned_and_scoped(tmp_path, monkeypatch):
@@ -120,6 +127,7 @@ def test_isolated_images_are_pinned_and_scoped(tmp_path, monkeypatch):
     docker = tmp_path / "docker"
     docker.write_text('#!/bin/sh\nif [ "$1" = info ]; then echo rootless; exit; fi\n'
                       'echo "$@" >> "$HOME/calls"\n'
+                      'if [ "$1" = run ] && [ -f "$HOME/probe" ]; then echo "OCI runtime PRIVATE" >&2; exit 1; fi\n'
                       'if [ -f "$HOME/fail" ]; then echo "rate limit PRIVATE" >&2; exit 1; fi\n')
     docker.chmod(0o700)
     runtime = tmp_path / "runtime"
@@ -138,8 +146,59 @@ def test_isolated_images_are_pinned_and_scoped(tmp_path, monkeypatch):
             assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
             source = f"ghcr.io/supabase/{tag.split(':')[0]}@{digest}"
             expected += [f"pull --platform linux/amd64 {source}", f"image tag {source} ghcr.io/supabase/{tag}"]
+        postgres = next(digest for tag, digest in rows if tag.startswith("postgres:"))
+        expected.append("run --rm --pull=never --network=none --read-only --cap-drop ALL "
+                        f"--entrypoint /bin/true ghcr.io/supabase/postgres@{postgres}")
         assert (tmp_path / "calls").read_text().splitlines() == expected
+        (tmp_path / "probe").touch()
+        failed = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        assert failed.returncode and "container_probe=failed" in failed.stdout and "stack=runtime" in failed.stdout
+        assert "PRIVATE" not in failed.stdout + failed.stderr
         (tmp_path / "fail").touch()
         failed = subprocess.run(cmd, env=env, capture_output=True, text=True)
         assert failed.returncode and "stack=rate-limit" in failed.stdout
         assert "PRIVATE" not in failed.stdout + failed.stderr
+
+
+def test_boot_report_limits_output_to_known_service_milestones(tmp_path, monkeypatch):
+    import socket
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    monkeypatch.chdir(runtime)
+    log = tmp_path / "log"
+    log.write_text("Starting database...\nInitialising schema...\nApplying migration PRIVATE\nStopping containers...")
+    docker = tmp_path / "docker"
+    docker.write_text("""#!/bin/sh
+[ "$1" = events ] || exit 2
+case "$*" in *"label=com.supabase.cli.project=atomic-crm-e2e-lane-4 "*) ;; *) exit 1 ;; esac
+[ ! -f "$HOME/error" ] || { echo PRIVATE >&2; exit 1; }
+echo "create supabase_db_atomic-crm-e2e-lane-4"
+echo "start supabase_db_atomic-crm-e2e-lane-4"
+echo "health_status: healthy supabase_db_atomic-crm-e2e-lane-4"
+echo "die supabase_db_atomic-crm-e2e-lane-4"
+echo "start supabase_storage_atomic-crm-e2e-lane-4"
+echo "create supabase_kong_atomic-crm-e2e-lane-4"
+echo "start supabase_auth_atomic-crm-e2e-lane-6"
+echo "::error::PRIVATE"
+""")
+    docker.chmod(0o700)
+    env = {"HOME": str(tmp_path), "PATH": f"{tmp_path}:/usr/bin:/bin",
+           "DOCKER_HOST": f"unix://{runtime}/docker.sock"}
+    def report():
+        r = subprocess.run(["bash", PILOT / "boot-status.sh", log], env=env,
+                           check=True, text=True, capture_output=True)
+        assert not r.stderr and "PRIVATE" not in r.stdout
+        return r.stdout.splitlines()
+    assert report() == ["supabase_start=unconfirmed", "boot_phase=migration", "service_events=unavailable"]
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind("docker.sock")
+        (tmp_path / "stack.exit").write_text("1\n")
+        assert report() == [
+            "supabase_start=failed", "boot_phase=migration", "service_db=healthy", "service_kong=created",
+            "service_auth=unobserved", "service_rest=unobserved", "service_inbucket=unobserved",
+            "service_realtime=unobserved", "service_storage=started", "service_edge_runtime=unobserved",
+        ]
+        (tmp_path / "error").touch()
+        log.write_text("Starting database...\n")
+        (tmp_path / "stack.exit").write_text("0\n")
+        assert report() == ["supabase_start=passed", "boot_phase=database", "service_events=unavailable"]

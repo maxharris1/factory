@@ -37,7 +37,11 @@ empty_daemon() {
 }
 empty_daemon
 export SUPABASE_INTERNAL_IMAGE_REGISTRY=ghcr.io
-bash "$root/prepare-images.sh"
+if ! bash "$root/prepare-images.sh"; then
+  if empty_daemon; then echo daemon_empty=yes; else echo daemon_empty=no; fi
+  exit 1
+fi
+empty_daemon || exit 1
 echo 'stage=pinned-source'
 # Container users map to subordinate UIDs. Let them read bind-mounted files
 # while keeping the home and runtime directories private to the test account.
@@ -61,6 +65,9 @@ sh scripts/check-local-crm.sh bash "$root/exercise.sh" >../proof.txt 2>../privat
 # Keep raw service, test and environment output off the public Actions log.
 grep -Ex '(edge_(users|google_connect)=(ready|boot-error|connection-error|response-error|timeout|oversize|unexpected-http-[0-9]{3})|browser_cases=16|synthetic_rows=24|reset_readback=ok|reseed_cases=2|reseed_rows=6|teardown=(failed|stopped|not-started))' ../proof.txt || true
 bash "$root/diagnose.sh" ../proof.txt "$HOME/stack.log"
+if [[ $result == 4 ]]; then
+  bash "$root/boot-status.sh" "$HOME/stack.log" || echo service_events=unavailable
+fi
 echo "supervisor_exit=$result"
 empty_daemon
 echo daemon_empty=yes
