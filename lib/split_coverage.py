@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from lib.feeder.template import parse_intake
@@ -287,11 +287,10 @@ def _extract_req_tags(criterion: str) -> tuple[list[tuple[tuple[str, ...], tuple
     return tags, "".join(parts)
 
 
-def claims_from_child(slice_id: str, body: str) -> tuple[Claim, ...]:
-    """Parse explicit `(req: <id>[, <id>])` and optional `proof: <id>` tags from a child ticket body."""
-    intake = parse_intake(body, ())
+def claims_from_criteria(slice_id: str, criteria: Iterable[str]) -> tuple[Claim, ...]:
+    """Parse explicit `(req: <id>[, <id>])` and optional `proof: <id>` tags from acceptance criteria."""
     claims: list[Claim] = []
-    for position, criterion in enumerate(intake.criteria, start=1):
+    for position, criterion in enumerate(criteria, start=1):
         tags, outside = _extract_req_tags(criterion)
         if not tags:
             continue
@@ -308,6 +307,27 @@ def claims_from_child(slice_id: str, body: str) -> tuple[Claim, ...]:
     return tuple(claims)
 
 
+def claims_from_child(slice_id: str, body: str) -> tuple[Claim, ...]:
+    return claims_from_criteria(slice_id, parse_intake(body, ()).criteria)
+
+
+def _partition_deferrals(
+    known_outcomes: Collection[str], deferrals: Iterable[Deferral]
+) -> tuple[set[str], set[str]]:
+    valid: set[str] = set()
+    invalid: set[str] = set()
+    for deferral in deferrals:
+        if (
+            deferral.outcome_id in known_outcomes
+            and _nonempty(deferral.decision)
+            and _nonempty(deferral.destination)
+        ):
+            valid.add(deferral.outcome_id)
+        else:
+            invalid.add(deferral.outcome_id)
+    return valid - invalid, invalid
+
+
 def check_coverage(
     initiative: Initiative,
     claims: Iterable[Claim],
@@ -316,18 +336,7 @@ def check_coverage(
     slices = {item.id for item in initiative.slices}
     outcomes = {item.id: item for item in initiative.outcomes}
 
-    invalid_deferrals: set[str] = set()
-    valid_deferrals: set[str] = set()
-    for deferral in deferrals:
-        if (
-            deferral.outcome_id in outcomes
-            and _nonempty(deferral.decision)
-            and _nonempty(deferral.destination)
-        ):
-            valid_deferrals.add(deferral.outcome_id)
-        else:
-            invalid_deferrals.add(deferral.outcome_id)
-    deferred = valid_deferrals - invalid_deferrals
+    deferred, invalid_deferrals = _partition_deferrals(outcomes, deferrals)
 
     unknown: set[str] = set()
     claiming_slices: dict[str, set[str]] = {}
@@ -365,6 +374,39 @@ def check_coverage(
         downgraded=tuple(downgraded),
         unassigned=tuple(unassigned),
         unknown=tuple(sorted(unknown)),
+        invalid_deferrals=tuple(sorted(invalid_deferrals)),
+        deferred=tuple(sorted(deferred)),
+    )
+
+
+def _proofs_by_outcome(claims: Iterable[Claim]) -> dict[str, set[str]]:
+    proofs: dict[str, set[str]] = {}
+    for claim in claims:
+        proofs.setdefault(claim.outcome_id, set()).update(claim.proof_ids)
+    return proofs
+
+
+def check_split_claims(
+    required: Iterable[Claim],
+    carried: Iterable[Claim],
+    deferrals: Iterable[Deferral] = (),
+) -> CoverageReport:
+    required_proofs = _proofs_by_outcome(required)
+    carried_proofs = _proofs_by_outcome(carried)
+    deferred, invalid_deferrals = _partition_deferrals(required_proofs, deferrals)
+
+    missing: list[str] = []
+    downgraded: list[tuple[str, tuple[str, ...]]] = []
+    for outcome_id in sorted(required_proofs.keys() - deferred):
+        if outcome_id not in carried_proofs:
+            missing.append(outcome_id)
+        elif dropped := required_proofs[outcome_id] - carried_proofs[outcome_id]:
+            downgraded.append((outcome_id, tuple(sorted(dropped))))
+
+    return CoverageReport(
+        missing=tuple(missing),
+        downgraded=tuple(downgraded),
+        unknown=tuple(sorted(carried_proofs.keys() - required_proofs.keys())),
         invalid_deferrals=tuple(sorted(invalid_deferrals)),
         deferred=tuple(sorted(deferred)),
     )

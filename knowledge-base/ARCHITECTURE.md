@@ -127,6 +127,14 @@ edge. Lineage stays within one repository and covers GitHub tickets only, not
 Linear. Work already fed is never re-gated. The new rule applies only to new
 admissions ([lineage tests](../tests/test_feeder_gates.py)).
 
+The [feeder gates](../lib/feeder_gates.py) still require a merged PR or completed
+ticket. The offline [review target check](../lib/verified_dependency.py) accepts
+only an authorized `verified-review-head` policy. It matches fresh snapshots to
+the trusted project, state ID, name and optional team, then checks the open,
+non-draft PR against the expected repository, number and base branch. It returns
+the full head and base commit IDs for further checks. A generic `started` state
+alone is insufficient ([target tests](../tests/test_verified_dependency.py)).
+
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
 the PR's own number if there is no such row. With `follow_up.max_depth` set, the
