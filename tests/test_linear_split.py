@@ -1,5 +1,6 @@
 import ast
 from dataclasses import FrozenInstanceError, replace
+from http import HTTPStatus
 from itertools import permutations
 from pathlib import Path
 from types import MappingProxyType
@@ -7,14 +8,18 @@ from types import MappingProxyType
 import pytest
 
 from lib.followups import SplitPart, split_issue
+from lib.journeys import Journey
 from lib.linear_split import (
     DECISION_STATE,
     SCHEMA_VERSION,
     LinearAncestryEdge,
+    LinearChildSpec,
     LinearIssueSnapshot,
     LinearPlanSnapshot,
     LinearSplitTarget,
     NativeBlockerEdge,
+    SourceRevisionBinding,
+    SplitDefect,
     _nonempty,
     _require_int,
     _require_nonempty,
@@ -245,6 +250,39 @@ def _make_split_target(**overrides):
     return LinearSplitTarget(**defaults)
 
 
+def _make_child_spec(**overrides):
+    defaults = {
+        "order": 1,
+        "part_id": "part-1",
+        "source_part_index": 1,
+        "title": "Add the models",
+        "body": "## Goal",
+        "risk": "low",
+        "estimate": 120,
+        "project_id": "project-uuid-1",
+        "team_id": "team-uuid-1",
+        "assignee_id": "user-uuid-1",
+        "target_branch": "main",
+    }
+    defaults.update(overrides)
+    return LinearChildSpec(**defaults)
+
+
+def _make_revision_binding(**overrides):
+    defaults = {
+        "repo": "maxharris1/factory",
+        "issue_id": "issue-uuid-1",
+        "identifier": "LIN-10",
+        "updated_at": "2026-12-29T12:00:00Z",
+        "description_sha256": "a" * 64,
+        "intent_revision": "3f9a10ca27495083",
+        "plan_comment_id": "comment-1",
+        "plan_sha256": "b" * 64,
+    }
+    defaults.update(overrides)
+    return SourceRevisionBinding(**defaults)
+
+
 def test_constants():
     assert SCHEMA_VERSION == 1
     assert DECISION_STATE == "waiting-max-size"
@@ -264,7 +302,7 @@ def test_validation_helpers():
 
     assert _require_int(0, "count") == 0
     assert _require_int(5, "count", minimum=1) == 5
-    for bad_type in (True, False, 1.5, "1", None):
+    for bad_type in (True, False, HTTPStatus.OK, 1.5, "1", None):
         with pytest.raises(TypeError):
             _require_int(bad_type, "count")
     with pytest.raises(ValueError):
@@ -281,6 +319,9 @@ def test_validation_helpers():
         (_make_plan_snapshot(), "author", "other"),
         (_make_split_target(), "target_child_state", "Backlog"),
         (NativeBlockerEdge("part-1", None, "part-2"), "blocked_part_id", "part-3"),
+        (_make_child_spec(), "title", "Changed"),
+        (_make_revision_binding(), "plan_sha256", "c" * 64),
+        (SplitDefect("too-deep", "Split is too deep"), "code", "other"),
     ],
     ids=[
         "LinearAncestryEdge",
@@ -288,6 +329,9 @@ def test_validation_helpers():
         "LinearPlanSnapshot",
         "LinearSplitTarget",
         "NativeBlockerEdge",
+        "LinearChildSpec",
+        "SourceRevisionBinding",
+        "SplitDefect",
     ],
 )
 def test_models_are_frozen(instance, attr, new_value):
@@ -499,6 +543,149 @@ def test_native_blocker_edge_replace_revalidates():
         replace(edge, relation_type="relates_to")
 
 
+CHILD_SPEC_STR_SEQUENCES = (
+    "labels",
+    "touches",
+    "out_of_scope",
+    "requires",
+    "design_refs",
+    "requirement_ids",
+    "proofs",
+    "blocked_by_parts",
+    "external_blockers",
+)
+
+
+def test_child_spec_collections_are_normalized_and_typed():
+    samples = {name: ["first", "second"] for name in CHILD_SPEC_STR_SEQUENCES}
+    samples["claims"] = [SEEK, PROGRESS]
+    samples["journeys"] = [Journey("replay"), Journey("upload-file", new=True)]
+
+    for name, items in samples.items():
+        assert getattr(_make_child_spec(), name) == ()
+
+        expected = tuple(items)
+        from_generator = _make_child_spec(**{name: (item for item in items)})
+        assert getattr(from_generator, name) == expected
+        source = list(items)
+        spec = _make_child_spec(**{name: source})
+        source.append(source[0])
+        assert getattr(spec, name) == expected
+        assert isinstance(getattr(spec, name), tuple)
+
+        for bad_collection in ("bare-string", b"bare-bytes", bytearray(b"bare-bytearray"), 42, None):
+            with pytest.raises(TypeError, match=name):
+                _make_child_spec(**{name: bad_collection})
+            with pytest.raises(TypeError, match=name):
+                replace(spec, **{name: bad_collection})
+
+    for name in CHILD_SPEC_STR_SEQUENCES:
+        for bad_item in (None, 1, b"bytes", SEEK):
+            with pytest.raises(TypeError, match=name):
+                _make_child_spec(**{name: ("ok", bad_item)})
+    for bad_claim in (None, "seek", Deferral("seek", DECISION_URL, FOLLOW_UP)):
+        with pytest.raises(TypeError, match="claims"):
+            _make_child_spec(claims=(SEEK, bad_claim))
+
+
+def test_child_spec_rejects_invalid():
+    minimal = _make_child_spec(
+        body="", risk="high", estimate=0, project_id=None, team_id=None, assignee_id=None, target_branch=None
+    )
+    assert (minimal.order, minimal.source_part_index, minimal.estimate) == (1, 1, 0)
+    assert (minimal.body, minimal.risk) == ("", "high")
+    assert (minimal.project_id, minimal.team_id, minimal.assignee_id, minimal.target_branch) == (None,) * 4
+
+    not_int = (True, False, HTTPStatus.OK, 1.0, "1", None)
+    blank = ("", " \t\n")
+    rejected = {
+        "order": {TypeError: not_int, ValueError: (0, -1)},
+        "source_part_index": {TypeError: not_int, ValueError: (0, -1)},
+        "estimate": {TypeError: not_int, ValueError: (-1,)},
+        "part_id": {TypeError: (None, 1), ValueError: blank},
+        "title": {TypeError: (None, 1), ValueError: blank},
+        "body": {TypeError: (None, 1, b"body")},
+        "risk": {TypeError: (None, 1, ["low"]), ValueError: ("", "medium", "LOW", " low")},
+        "project_id": {TypeError: (1, b"id"), ValueError: blank},
+        "team_id": {TypeError: (1, b"id"), ValueError: blank},
+        "assignee_id": {TypeError: (1, b"id"), ValueError: blank},
+        "target_branch": {TypeError: (1, b"main"), ValueError: blank},
+    }
+    for name, cases in rejected.items():
+        for exc_type, bad_values in cases.items():
+            for bad in bad_values:
+                with pytest.raises(exc_type, match=name):
+                    _make_child_spec(**{name: bad})
+                with pytest.raises(exc_type, match=name):
+                    replace(minimal, **{name: bad})
+
+
+def test_child_spec_requires_explicit_routing_fields():
+    required = {
+        "order": 1,
+        "part_id": "part-1",
+        "source_part_index": 1,
+        "title": "Add the models",
+        "body": "",
+        "risk": "low",
+        "estimate": 0,
+    }
+    with pytest.raises(TypeError, match="project_id.*team_id.*assignee_id.*target_branch"):
+        LinearChildSpec(**required)
+
+
+def test_source_revision_binding_validation():
+    binding = _make_revision_binding()
+    assert (binding.estimate, binding.deletions) == (None, None)
+    sized = _make_revision_binding(estimate=0, deletions=12)
+    assert (sized.estimate, sized.deletions) == (0, 12)
+
+    for name in (
+        "repo",
+        "issue_id",
+        "identifier",
+        "updated_at",
+        "description_sha256",
+        "intent_revision",
+        "plan_comment_id",
+        "plan_sha256",
+    ):
+        assert getattr(_make_revision_binding(**{name: ""}), name) == ""
+        for bad in (None, 1, b"bytes"):
+            with pytest.raises(TypeError, match=name):
+                _make_revision_binding(**{name: bad})
+            with pytest.raises(TypeError, match=name):
+                replace(binding, **{name: bad})
+
+    for name in ("estimate", "deletions"):
+        for bad in (True, False, HTTPStatus.OK, 1.0, "1"):
+            with pytest.raises(TypeError, match=name):
+                _make_revision_binding(**{name: bad})
+            with pytest.raises(TypeError, match=name):
+                replace(sized, **{name: bad})
+        with pytest.raises(ValueError, match=name):
+            _make_revision_binding(**{name: -1})
+        with pytest.raises(ValueError, match=name):
+            replace(sized, **{name: -1})
+
+
+def test_split_defect_validation():
+    defect = SplitDefect("too-deep", "Split is too deep")
+    assert (defect.part_id, defect.field) == (None, None)
+    located = SplitDefect("bad-risk", "Risk is not allowed", part_id="part-1", field="risk")
+    assert (located.part_id, located.field) == ("part-1", "risk")
+
+    for name in ("code", "message", "part_id", "field"):
+        for blank in ("", " \t\n"):
+            with pytest.raises(ValueError, match=name):
+                replace(located, **{name: blank})
+        with pytest.raises(TypeError, match=name):
+            replace(located, **{name: 1})
+    for name in ("code", "message"):
+        with pytest.raises(TypeError, match=name):
+            replace(located, **{name: None})
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -509,15 +696,18 @@ def test_module_is_pure():
         "dataclasses",
         "types",
         "typing",
-        "lib.load",
         "lib.split_coverage",
     }
     allowed_symbols = {
-        "lib.load": {"is_strict_int"},
-        "lib.split_coverage": {"Deferral"},
+        "lib.split_coverage": {"Claim", "Deferral"},
         "types": {"MappingProxyType"},
     }
-    allowed_type_checking = {"lib.factory_md", "lib.orch_yml", "lib.initiative_requirements"}
+    allowed_type_checking = {
+        "lib.factory_md",
+        "lib.initiative_requirements",
+        "lib.journeys",
+        "lib.orch_yml",
+    }
 
     runtime_imports: list[tuple[str, set[str]]] = []
     type_checking_imports: set[str] = set()

@@ -101,19 +101,37 @@ def test_scoped_briefs(action):
         return render_brief(entry, bot="codex-bot", context=None, factory_root="/home/factory")
 
     marker = "Isolated CRM evidence"
+    assert (REPO, 414) == (Reviewed().repo, Reviewed().pr)
     assert marker not in brief(job(pr="415"))
     assert marker not in brief(job(repo="owner/elsewhere"))
     if action == "plan":
         assert marker not in brief(job())
         return
-    body = brief(job())
-    assert marker in body and "post-review QA" in body
-    if action == "review":
-        assert "independent GET" in body
-    else:
+    bodies = [brief(job())]
+    if action != "review":
         render = render_cloud_build_brief if action == "build" else render_cloud_fix_brief
-        assert "hosted proof pending" in render(job(), _factory(), _targets()).text
+        bodies.append(render(job(), _factory(), _targets()).text)
         assert marker not in render(job(pr="415"), _factory(), _targets()).text
+    for body in bodies:
+        section, = re.findall(rf"^## {marker}\n\n(.+)$", body, re.M)
+        assert "`python -m lib.isolated_proof <bundle.json>`" in section
+        assert "only when" in section and "`provenance=trusted` and `credit=yes`" in section
+        assert "check name, green status or job summary alone proves nothing" in section
+        assert "`pr.headRefOid` is the exact PR head" in section
+        for field in _bundle():
+            assert f"`{field}`" in section
+        *first, last = _AREAS
+        assert f"Report {', '.join(first)} and {last} separately, each as passed, failed or unverified" in section
+        assert "Look for Settings" not in section and "/checks" not in section
+        assert ("Do not launch another run, wait for post-review QA, release the hold or infer a QA verdict."
+                in section)
+        if action == "review":
+            assert "First derive your own expected behavior" in section and "independent GET" in section
+            assert "Collect the bundle from GitHub yourself" in section
+            assert "never credit one the candidate or builder supplied" in section
+        else:
+            assert "Never claim hosted proof without that verdict" in section
+            assert "mark hosted proof pending" in section
 
 
 @pytest.mark.parametrize("fault", ["pass", "assertion", "setup", "reset", "regression"])
