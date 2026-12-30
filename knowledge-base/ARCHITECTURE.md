@@ -103,6 +103,13 @@ against both the new proposal and the saved proposal's contents. The split
 stays in `waiting-max-size` pending an operator decision
 ([freshness tests](../tests/test_linear_split.py)).
 
+The [private Linear split receipt](../lib/max_actions.py) groups children and
+blocker relations by repository, parent issue, plan comment and fingerprint.
+The file retains verbatim branches. Use `LinearSplitReceipt.render()` for
+redacted text. Replaying identical content leaves the file untouched, while
+new results atomically replace a partial receipt at the same path
+([receipt tests](../tests/test_linear_split_handoff.py)).
+
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
 A material finding is `already-satisfied` only when independent rechecks pass
 on every exposed head at the current intent revision. The record links each

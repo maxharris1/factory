@@ -330,6 +330,26 @@ def redact(text: str) -> str:
     return ENCODED_MARK if _redact_pass(text) != text else text
 
 
+def redact_identifier(text: str, *, secret_patterns: Sequence[re.Pattern[bytes]]) -> str:
+    """Mask a sensitive identifier as a unit, allowing long opaque IDs.
+
+    Use redact() for free text. Both raw and decoded identifiers are checked
+    against the caller's token patterns and the non-opaque redaction rules.
+    """
+    if not text.isprintable():
+        return "[redacted]"
+    decoded, _, settled = _decode_map(text)
+    if not settled:
+        return ENCODED_MARK
+    for candidate in {text, decoded}:
+        if _apply_rules(candidate, _NON_OPAQUE_RULES)[2]:
+            return "[redacted]"
+        encoded = candidate.encode()
+        if any(pattern.search(encoded) for pattern in secret_patterns):
+            return "[redacted]"
+    return text
+
+
 def _starts_inside_key_block(decoded_lines: Sequence[str]) -> bool:
     for line in decoded_lines:
         begin = _KEY_BEGIN.search(line)
@@ -400,5 +420,6 @@ __all__ = [
     "Rule",
     "SECRET_NAME",
     "redact",
+    "redact_identifier",
     "redact_key_blocks",
 ]
