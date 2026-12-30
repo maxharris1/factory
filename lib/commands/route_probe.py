@@ -1,7 +1,8 @@
-"""Read-only transport for the operator route probe."""
+"""Read-only operator probe of the approved remote and local routes."""
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import http.client
@@ -11,11 +12,14 @@ import os
 import re
 import ssl
 import stat
+import sys
 import tempfile
+import warnings
+from collections.abc import Sequence
 from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn, get_args
 from urllib.parse import urlsplit
 
 from lib.config_overlay import effective, overlay_enabled, overlay_path, read_overlay
@@ -50,6 +54,17 @@ _ENV_VALUE = re.compile(
 )
 _ENV_ADDRESS = re.compile(r"""(["']?)([0-9.]*)\1""")
 _PORT = re.compile(r"[0-9]{1,5}")
+_TIMEOUT = 5.0
+_LABELS = (
+    "usage", "no_origin", "ambiguous_origin", "config_unreadable", "config_invalid", "origin_refused",
+    "interrupted", "internal",
+)
+_FIELDS = {
+    "vantage": re.compile("|".join(get_args(Vantage))),
+    "outcome": re.compile("|".join(get_args(Outcome))),
+    "http_class": re.compile("|".join(get_args(HttpClass))),
+    "observed_at": re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", re.ASCII),
+}
 
 
 class ProbeRefusal(Exception):
@@ -303,3 +318,70 @@ def fetch(origin: Origin, *, timeout: float) -> Probe:
         return probe("transport_error")
     finally:
         connection.close()
+
+
+class _SafeParser(argparse.ArgumentParser):
+    """argparse's own message would echo the argument it refuses."""
+
+    def error(self, message: str) -> NoReturn:
+        raise ProbeRefusal("usage")
+
+
+class _Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None) -> None:
+        if getattr(namespace, self.dest) is not None:
+            raise ProbeRefusal("usage")
+        setattr(namespace, self.dest, values)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _SafeParser(prog="route_probe", description=__doc__, allow_abbrev=False)
+    parser.add_argument("--config", action=_Once, metavar="PATH", help="JSON file naming the remote and local origins")
+    parser.add_argument("--orch", action=_Once, metavar="PATH", help="orch.yml whose evidence_url is the remote origin")
+    parser.add_argument("--http-env", action=_Once, metavar="PATH", help="dashboard env file naming the local origin")
+    parser.add_argument("--json", action="store_true", help="print one JSON line")
+    return parser
+
+
+def _render(probes: Sequence[Probe], as_json: bool) -> str:
+    rows = [{name: getattr(probe, name) for name in _FIELDS} for probe in probes]
+    if not all(_FIELDS[name].fullmatch(value) for row in rows for name, value in row.items()):
+        raise ProbeRefusal("internal")
+    if as_json:
+        return json.dumps({"schema": "factory-route-probe/v1", "probes": rows}, sort_keys=True) + "\n"
+    return "".join(" ".join(f"{name}={value}" for name, value in row.items()) + "\n" for row in rows)
+
+
+def _write(text: str) -> None:
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError:
+        # At exit Python flushes the unwritten text again and prints its own error if that fails.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        raise
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Return 0 if every probe read a whole 2xx response, 1 if any did not, 2 if there is no result."""
+    try:
+        # A warning prints a source path.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            args = _parser().parse_args(argv)
+            origins = _origins(config=args.config, orch=args.orch, http_env=args.http_env)
+            probes = [fetch(origin, timeout=_TIMEOUT) for origin in origins]
+            _write(_render(probes, args.json))
+        return 0 if all((probe.outcome, probe.http_class) == ("http_response", "http_2xx") for probe in probes) else 1
+    except ProbeRefusal as refusal:
+        label = str(refusal) if str(refusal) in _LABELS else "internal"
+    except KeyboardInterrupt:
+        label = "interrupted"
+    except Exception:
+        label = "internal"
+    sys.stderr.write(f"route_probe: error={label}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
