@@ -20,6 +20,8 @@ from lib.intake_live import (
     LINEAR_RELATIONS_QUERY,
     LINEAR_SPLIT_CHILDREN_MAX_PAGES,
     LINEAR_SPLIT_CHILDREN_QUERY,
+    LINEAR_SPLIT_SOURCE_QUERY,
+    LINEAR_TEAM_SCOPE_QUERY,
     LinearIntakeClient,
     LinearWriteRefused,
     LinearWriteUnconfirmed,
@@ -28,10 +30,12 @@ from lib.outbound import mask
 from lib.ownership import RELEASED
 from lib.poll.errors import PollSourceError, RetryablePollSourceError
 from lib.linear_split import (
+    CreatedLinearChild,
     LinearChildMarker,
     LinearChildSpec,
     LinearIssueSnapshot,
     LinearPlanSnapshot,
+    LinearSplitCreateResult,
     LinearSplitDecision,
     LinearSplitProposal,
     LinearSplitTarget,
@@ -40,6 +44,7 @@ from lib.linear_split import (
     SplitDefect,
     child_marker,
     child_marker_prefix,
+    create_linear_split_children,
     decision_defects,
     find_child_markers,
     parse_child_marker,
@@ -1138,3 +1143,738 @@ def test_split_child_and_blocks_reads_pass_the_write_gate(db: Database) -> None:
 
     assert client.linear_split_children(SOURCE) == (GRAPHQL,)
     assert client.linear_blocks(ISSUE_ID) == ("blocker-1",)
+
+
+def _create_fixture(
+    *,
+    takers: tuple[str, ...] | None = ("user-uuid-1",),
+    assignee: dict[str, str] | None = None,
+    set_assignee: bool = True,
+    target_child_state: str | None = "Backlog",
+    target_child_state_type: str | None = "backlog",
+    labels: tuple[str, ...] = ("Bug", "risk: high"),
+) -> tuple[dict[str, Any], dict[str, Any], LinearSplitTarget, LinearSplitProposal, LinearSplitDecision, Approvals]:
+    source_reply = copy.deepcopy(SOURCE_REPLY)
+    source_reply["issue"]["description"] = (
+        "Risk: high\nPlan first: yes\nDepends on: none\nConflicts with: none\n\n"
+        "## Goal\nShip export and docs.\n\n"
+        "## Acceptance criteria\n"
+        "- Export [req:o1 proof:unit]\n"
+        "- Docs [req:o2 proof:docs]\n"
+    )
+    source_reply["issue"]["inverseRelations"] = _page()
+    source_reply["issue"]["labels"] = _page(*({"name": name} for name in labels))
+    if not set_assignee:
+        source_reply["issue"]["assignee"] = assignee
+    elif assignee is not None:
+        source_reply["issue"]["assignee"] = assignee
+    source_reply["comment"]["body"] = (
+        "Estimate: 500\n\n## Proposed split\n\n"
+        "### Part 1: Export\nEstimate: 250\nDepends on: none\n- ac-1: Export [req:o1 proof:unit]\n\n"
+        "### Part 2: Docs\nEstimate: 250\nDepends on: part 1\n- ac-2: Docs [req:o2 proof:docs]\n"
+    )
+    scope_reply = copy.deepcopy(SCOPE_REPLY)
+    scope_reply["team"]["states"] = _page(
+        {"id": "state-backlog", "name": "Backlog", "type": "backlog"},
+        {"id": "state-todo", "name": "Todo", "type": "unstarted"},
+        {"id": "state-done", "name": "Done", "type": "completed"},
+    )
+    mapped = {} if takers is None else {"project-uuid-1": frozenset(takers)}
+    target = LinearSplitTarget(
+        factory=FactoryConfig(
+            base_branch="main",
+            tickets="linear",
+            builder_harness="claude",
+            reviewer_harness="codex",
+            rounds_low=1,
+            rounds_high=3,
+            verify="pytest",
+            ship="handoff",
+            skills=(),
+            plan_max_lines=300,
+            plan_max_criteria=6,
+        ),
+        project=Project(
+            repo="acme/app",
+            linear_project_ids=frozenset({"project-uuid-1", "project-uuid-2"}),
+            intake=Intake(linear_state="Ready", linear_assignees=MappingProxyType(mapped)),
+        ),
+        target_child_state=target_child_state,
+        target_child_state_type=target_child_state_type,
+    )
+    snapshot, plan = _read_source(FakeSource(source_reply))
+    preview = preview_linear_split(snapshot, plan, target)
+    assert preview.ok and preview.proposal is not None
+    decision = LinearSplitDecision(
+        source_issue_id=preview.proposal.binding.issue_id,
+        plan_comment_id=preview.proposal.binding.plan_comment_id,
+        fingerprint=preview.proposal.fingerprint,
+        decided_by="linear:user-uuid-1",
+        decision_comment_id="decision-comment-1",
+        decided_at="2026-12-29T13:00:00Z",
+    )
+    approvals = Approvals(logins=frozenset({"maxharris1"}), linear_users=frozenset({"linear:user-uuid-1"}))
+    return source_reply, scope_reply, target, preview.proposal, decision, approvals
+
+
+def _child_node(
+    proposal: LinearSplitProposal,
+    part_index: int,
+    *,
+    issue_id: str,
+    identifier: str,
+    branch: str,
+    marker: str | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    spec = proposal.children[part_index]
+    actual_marker = (
+        child_marker(proposal.binding.issue_id, proposal.fingerprint, spec.part_id) if marker is None else marker
+    )
+    description = f"{spec.body.rstrip(chr(10))}\n\n{actual_marker}\n" if actual_marker else spec.body
+    node: dict[str, Any] = {
+        "id": issue_id,
+        "identifier": identifier,
+        "title": spec.title,
+        "description": description,
+        "project": {"id": spec.project_id},
+        "team": {"id": spec.team_id},
+        "assignee": None if spec.assignee_id is None else {"id": spec.assignee_id},
+        "gitBranchName": branch,
+    }
+    node.update(overrides)
+    return node
+
+
+def _mutations(source: FakeSource) -> list[dict[str, Any]]:
+    return [doc for doc in source.documents if doc["query"].lstrip().startswith("mutation")]
+
+
+def test_created_child_and_create_result_are_frozen_and_validate_fields() -> None:
+    child = CreatedLinearChild(
+        part_id="part-1",
+        linear_id="child-uuid-1",
+        identifier="AUT-11",
+        branch="Max/AUT-11-Export",
+        adopted=False,
+    )
+    with pytest.raises(FrozenInstanceError):
+        child.branch = "other"
+    for changes, error in (
+        ({"part_id": "1"}, ValueError),
+        ({"linear_id": " child-uuid-1"}, ValueError),
+        ({"linear_id": ""}, ValueError),
+        ({"identifier": "aut-11"}, ValueError),
+        ({"branch": "max/aut-12-wrong"}, ValueError),
+        ({"adopted": 1}, TypeError),
+    ):
+        with pytest.raises(error):
+            replace(child, **changes)
+
+    ok_result = LinearSplitCreateResult(children=(child,))
+    assert ok_result.ok is True
+    assert ok_result.relations_added == ()
+    assert ok_result.stopped is None
+    with pytest.raises(FrozenInstanceError):
+        ok_result.stopped = SplitDefect("x", "y")
+
+    stopped = LinearSplitCreateResult(children=(child,), stopped=SplitDefect("stop", "stopped"))
+    assert stopped.ok is False
+    bad_stopped: Any = "not-a-defect"
+    with pytest.raises(TypeError):
+        LinearSplitCreateResult(stopped=bad_stopped)
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"activate": False}], ids=["default", "explicit-false"])
+def test_create_inactive_by_default_stops_privately_with_zero_requests(kwargs: dict[str, Any]) -> None:
+    _, _, target, proposal, decision, approvals = _create_fixture()
+    source = FakeSource()
+    client = LinearIntakeClient(source, REPOS)
+
+    result = create_linear_split_children(
+        proposal, decision, client=client, target=target, approvals=approvals, **kwargs
+    )
+
+    assert result.ok is False
+    assert result.children == ()
+    assert result.relations_added == ()
+    assert result.stopped is not None
+    assert (result.stopped.code, result.stopped.field) == ("adapter-inactive", "activate")
+    assert source.documents == []
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"activate": 1},
+        {"activate": "true"},
+        {"target": object()},
+        {"approvals": object()},
+    ],
+)
+def test_create_rejects_wrong_argument_types_with_zero_requests(bad_kwargs: dict[str, Any]) -> None:
+    _, _, target, proposal, decision, approvals = _create_fixture()
+    source = FakeSource()
+    client = LinearIntakeClient(source, REPOS)
+    call_kwargs: dict[str, Any] = {
+        "client": client,
+        "target": target,
+        "approvals": approvals,
+        "activate": False,
+        **bad_kwargs,
+    }
+    with pytest.raises(TypeError):
+        create_linear_split_children(proposal, decision, **call_kwargs)
+    assert source.documents == []
+
+
+def test_create_refuses_untrusted_mismatched_or_stale_decision_before_each_write() -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+
+    for bad_decision, bad_approvals, expected_code in (
+        (decision, replace(approvals, linear_users=frozenset({"linear:other"})), "untrusted-decision-author"),
+        (replace(decision, source_issue_id="other-issue"), approvals, "decision-source-mismatch"),
+        (replace(decision, plan_comment_id="other-comment"), approvals, "decision-plan-comment-mismatch"),
+        (replace(decision, fingerprint="f" * 64), approvals, "decision-fingerprint-mismatch"),
+    ):
+        fake = FakeSource()
+        result = create_linear_split_children(
+            proposal,
+            bad_decision,
+            client=LinearIntakeClient(fake, REPOS),
+            target=target,
+            approvals=bad_approvals,
+            activate=True,
+        )
+        assert result.ok is False
+        assert result.children == ()
+        assert result.stopped is not None and result.stopped.code == expected_code
+        assert fake.documents == []
+
+    stale_before_first = _changed(source_reply, "issue.updatedAt", "2026-12-29T12:10:00.000Z")
+    fake_first = FakeSource({"issues": _page()}, stale_before_first)
+    res_first = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake_first, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert res_first.ok is False
+    assert res_first.children == ()
+    assert res_first.stopped is not None and res_first.stopped.code == "source-updated-after-plan"
+    assert _mutations(fake_first) == []
+
+    part1_node = _child_node(proposal, 0, issue_id="child-1", identifier="AUT-11", branch="Max/AUT-11-Export")
+    edited_between = _changed(source_reply, "issue.description", source_reply["issue"]["description"] + "\nExtra.\n")
+    fake_between = FakeSource(
+        {"issues": _page()},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": part1_node}},
+        edited_between,
+    )
+    res_between = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake_between, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert res_between.ok is False
+    assert res_between.stopped is not None and res_between.stopped.code == "stale-proposal"
+    assert res_between.children == (
+        CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export", adopted=False),
+    )
+    assert len(_mutations(fake_between)) == 1
+
+
+def test_create_writes_children_in_scope_and_uses_returned_branch_verbatim() -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+    original_fingerprint = proposal.fingerprint
+    part1_node = _child_node(proposal, 0, issue_id="child-1", identifier="AUT-11", branch="Max/AUT-11-Export-Model")
+    part2_node = _child_node(proposal, 1, issue_id="child-2", identifier="AUT-12", branch="Max/AUT-12-Docs-Guide")
+
+    fake = FakeSource(
+        {"issues": _page()},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": part1_node}},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": part2_node}},
+    )
+    result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+
+    assert result.ok is True
+    assert result.stopped is None
+    assert result.relations_added == ()
+    assert proposal.fingerprint == original_fingerprint
+    assert result.children == (
+        CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export-Model", adopted=False),
+        CreatedLinearChild("part-2", "child-2", "AUT-12", "Max/AUT-12-Docs-Guide", adopted=False),
+    )
+
+    queries = [doc["query"] for doc in fake.documents]
+    assert queries == [
+        LINEAR_SPLIT_CHILDREN_QUERY,
+        LINEAR_SPLIT_SOURCE_QUERY,
+        LINEAR_TEAM_SCOPE_QUERY,
+        LINEAR_ISSUE_CREATE_MUTATION,
+        LINEAR_SPLIT_SOURCE_QUERY,
+        LINEAR_TEAM_SCOPE_QUERY,
+        LINEAR_ISSUE_CREATE_MUTATION,
+    ]
+    creates = _mutations(fake)
+    assert len(creates) == 2
+    for idx, (doc, spec) in enumerate(zip(creates, proposal.children, strict=True)):
+        expected_marker = child_marker(proposal.binding.issue_id, proposal.fingerprint, spec.part_id)
+        assert expected_marker not in spec.body
+        sent = doc["variables"]["input"]
+        assert sent == {
+            "teamId": TEAM_ID,
+            "projectId": "project-uuid-1",
+            "assigneeId": "user-uuid-1",
+            "stateId": "state-backlog",
+            "labelIds": ["label-1", "label-2"],
+            "title": spec.title,
+            "description": f"{spec.body.rstrip(chr(10))}\n\n{expected_marker}\n",
+        }
+
+
+def test_create_allows_unassigned_children_when_project_has_no_taker_filter() -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture(
+        takers=None, assignee=None, set_assignee=False, labels=()
+    )
+    part1_node = _child_node(proposal, 0, issue_id="child-1", identifier="AUT-11", branch="max/aut-11-export")
+    part2_node = _child_node(proposal, 1, issue_id="child-2", identifier="AUT-12", branch="max/aut-12-docs")
+    fake = FakeSource(
+        {"issues": _page()},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": part1_node}},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": part2_node}},
+    )
+    result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert result.ok is True
+    assert [doc["variables"]["input"]["assigneeId"] for doc in _mutations(fake)] == [None, None]
+    assert [doc["variables"]["input"]["labelIds"] for doc in _mutations(fake)] == [[], []]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_code"),
+    [
+        ({"project": {"id": "project-uuid-9"}}, "child-project-out-of-scope"),
+        ({"project": {"id": "project-uuid-2"}}, "child-project-mismatch"),
+        ({"assignee": {"id": "user-uuid-9"}}, "child-assignee-out-of-scope"),
+        ({"team": {"id": "team-uuid-9"}}, "child-team-mismatch"),
+        ({"title": "Wrong title"}, "child-title-mismatch"),
+        ({"gitBranchName": "max/aut-99-wrong"}, "invalid-child-branch"),
+        ({"description": "No marker here"}, "child-marker-missing"),
+        (
+            {"description": f"<!-- orch-linear-split source={ISSUE_ID} proposal={'f' * 64} part=part-1 -->\n"},
+            "child-marker-mismatch",
+        ),
+    ],
+    ids=[
+        "project-out-of-scope",
+        "project-mismatch",
+        "assignee-out-of-scope",
+        "team-mismatch",
+        "title-mismatch",
+        "invalid-branch",
+        "marker-missing",
+        "marker-mismatch",
+    ],
+)
+def test_returned_issue_out_of_scope_stops_before_next_write(
+    overrides: dict[str, Any], expected_code: str
+) -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+    bad_part1 = _child_node(
+        proposal, 0, issue_id="child-1", identifier="AUT-11", branch="Max/AUT-11-Export", **overrides
+    )
+    fake = FakeSource(
+        {"issues": _page()},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": bad_part1}},
+    )
+    result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert result.ok is False
+    assert result.children == ()
+    assert result.stopped is not None
+    assert (result.stopped.code, result.stopped.part_id) == (expected_code, "part-1")
+    assert len(_mutations(fake)) == 1
+
+
+@pytest.mark.parametrize(
+    ("target_state", "target_state_type", "live_states", "expected_code"),
+    [
+        (None, None, None, "missing-target-child-state"),
+        ("Done", None, None, "child-state-closed"),
+        ("Backlog", "unstarted", None, "child-state-type-mismatch"),
+        ("Missing", None, None, "child-state-unresolved"),
+    ],
+    ids=["unset-state", "closed-live-state", "type-mismatch", "missing-state"],
+)
+def test_create_rejects_unset_closed_mismatched_or_missing_live_state_unsent(
+    target_state: str | None,
+    target_state_type: str | None,
+    live_states: list[dict[str, str]] | None,
+    expected_code: str,
+) -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture(
+        target_child_state=target_state,
+        target_child_state_type=target_state_type,
+    )
+    if live_states is not None:
+        scope_reply["team"]["states"] = _page(*live_states)
+    replies: list[Any] = [{"issues": _page()}, source_reply]
+    if target_state is not None:
+        replies.append(scope_reply)
+    fake = FakeSource(*replies)
+
+    result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert result.ok is False
+    assert result.children == ()
+    assert result.stopped is not None and result.stopped.code == expected_code
+    assert _mutations(fake) == []
+
+
+def test_create_stops_privately_on_unresolved_label_and_write_refused(db: Database) -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+    missing_label_scope = _changed(scope_reply, "issueLabels", _page())
+    fake_label = FakeSource({"issues": _page()}, source_reply, missing_label_scope)
+    res_label = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake_label, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert res_label.ok is False
+    assert res_label.stopped is not None and res_label.stopped.code == "child-labels-unresolved"
+    assert _mutations(fake_label) == []
+
+    gated = GatedSource(
+        WriteGate(db.connect, shared_config(linear=True)),
+        {"issues": _page()},
+        source_reply,
+        scope_reply,
+    )
+    res_refused = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(gated, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert res_refused.ok is False
+    assert res_refused.children == ()
+    assert res_refused.stopped is not None
+    assert (res_refused.stopped.code, res_refused.stopped.part_id) == ("write-refused", "part-1")
+    assert _mutations(gated) == []
+
+
+def test_create_unconfirmed_write_reconciles_once_without_retry() -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+    part1_node = _child_node(proposal, 0, issue_id="child-1", identifier="AUT-11", branch="Max/AUT-11-Export")
+    part2_node = _child_node(proposal, 1, issue_id="child-2", identifier="AUT-12", branch="Max/AUT-12-Docs")
+
+    fake_unsettled = FakeSource(
+        {"issues": _page()},
+        source_reply,
+        scope_reply,
+        TimeoutError("secret-echo-timeout"),
+        {"issues": _page()},
+    )
+    res_unsettled = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake_unsettled, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert res_unsettled.ok is False
+    assert res_unsettled.children == ()
+    assert res_unsettled.stopped is not None
+    assert (res_unsettled.stopped.code, res_unsettled.stopped.part_id) == ("write-unconfirmed", "part-1")
+    assert "secret-echo-timeout" not in res_unsettled.stopped.message
+    assert len(_mutations(fake_unsettled)) == 1
+
+    fake_settled = FakeSource(
+        {"issues": _page()},
+        source_reply,
+        scope_reply,
+        TimeoutError("secret-echo-timeout"),
+        {"issues": _page(part1_node)},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": part2_node}},
+    )
+    res_settled = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake_settled, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert res_settled.ok is True
+    assert res_settled.stopped is None
+    assert res_settled.children == (
+        CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export", adopted=True),
+        CreatedLinearChild("part-2", "child-2", "AUT-12", "Max/AUT-12-Docs", adopted=False),
+    )
+    assert len(_mutations(fake_settled)) == 2
+
+    drifted_part1 = _child_node(proposal, 0, issue_id="child-99", identifier="AUT-11", branch="Max/AUT-11-Export")
+    fake_drift = FakeSource(
+        {"issues": _page()},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": part1_node}},
+        source_reply,
+        scope_reply,
+        TimeoutError("secret-echo-2"),
+        {"issues": _page(drifted_part1, part2_node)},
+    )
+    res_drift = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake_drift, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert res_drift.ok is False
+    assert res_drift.stopped is not None and res_drift.stopped.code == "reconcile-drift"
+    assert res_drift.children == (
+        CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export", adopted=False),
+    )
+    assert len(_mutations(fake_drift)) == 2
+
+
+def test_create_turns_read_exceptions_into_secret_safe_stops_and_propagates_base_exceptions() -> None:
+    source_reply, _, target, proposal, decision, approvals = _create_fixture()
+    for replies, expected_code in (
+        ([RuntimeError("secret-echo-children")], "reconcile-read-failed"),
+        ([{"issues": _page()}, RuntimeError("secret-echo-source")], "source-read-failed"),
+        ([{"issues": _page()}, source_reply, RuntimeError("secret-echo-scope")], "team-scope-read-failed"),
+    ):
+        fake = FakeSource(*replies)
+        result = create_linear_split_children(
+            proposal,
+            decision,
+            client=LinearIntakeClient(fake, REPOS),
+            target=target,
+            approvals=approvals,
+            activate=True,
+        )
+        assert result.ok is False
+        assert result.stopped is not None
+        assert result.stopped.code == expected_code
+        assert "secret-echo" not in result.stopped.message
+        assert _mutations(fake) == []
+
+    with pytest.raises(KeyboardInterrupt):
+        create_linear_split_children(
+            proposal,
+            decision,
+            client=LinearIntakeClient(FakeSource(KeyboardInterrupt()), REPOS),
+            target=target,
+            approvals=approvals,
+            activate=True,
+        )
+
+
+def test_reconcile_adopts_existing_children_before_retry() -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+    part1_node = _child_node(proposal, 0, issue_id="child-1", identifier="AUT-11", branch="Max/AUT-11-Export")
+    part2_node = _child_node(proposal, 1, issue_id="child-2", identifier="AUT-12", branch="Max/AUT-12-Docs")
+    quoted_prefix = child_marker_prefix(proposal.binding.issue_id)
+    prose_mention = {
+        **copy.deepcopy(part1_node),
+        "id": "unrelated-1",
+        "identifier": "AUT-99",
+        "title": "Unrelated docs",
+        "description": f"Notes:\n```\n{quoted_prefix}proposal={proposal.fingerprint} part=part-1 -->\n```\nInline `{quoted_prefix}`.\n",
+    }
+
+    fake_retry = FakeSource(
+        {"issues": _page(prose_mention, part1_node)},
+        source_reply,
+        scope_reply,
+        {"issueCreate": {"success": True, "issue": part2_node}},
+    )
+    first_result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake_retry, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert first_result.ok is True
+    assert first_result.stopped is None
+    assert first_result.children == (
+        CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export", adopted=True),
+        CreatedLinearChild("part-2", "child-2", "AUT-12", "Max/AUT-12-Docs", adopted=False),
+    )
+    creates = _mutations(fake_retry)
+    assert len(creates) == 1
+    assert creates[0]["variables"]["input"]["title"] == proposal.children[1].title
+
+    fake_complete = FakeSource({"issues": _page(part2_node, part1_node)})
+    second_result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(fake_complete, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert second_result.ok is True
+    assert second_result.stopped is None
+    assert second_result.children == (
+        CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export", adopted=True),
+        CreatedLinearChild("part-2", "child-2", "AUT-12", "Max/AUT-12-Docs", adopted=True),
+    )
+    assert [doc["query"] for doc in fake_complete.documents] == [LINEAR_SPLIT_CHILDREN_QUERY]
+    assert _mutations(fake_complete) == []
+
+    m1 = child_marker(proposal.binding.issue_id, proposal.fingerprint, "part-1")
+    m2 = child_marker(proposal.binding.issue_id, proposal.fingerprint, "part-2")
+    for bad_nodes, expected_code in (
+        (
+            [part1_node, _child_node(proposal, 0, issue_id="child-1b", identifier="AUT-13", branch="max/aut-13-dup")],
+            "reconcile-duplicate-child",
+        ),
+        (
+            [
+                _child_node(
+                    proposal,
+                    0,
+                    issue_id="child-old",
+                    identifier="AUT-14",
+                    branch="max/aut-14-old",
+                    marker=child_marker(proposal.binding.issue_id, "f" * 64, "part-1"),
+                )
+            ],
+            "reconcile-foreign-fingerprint",
+        ),
+        (
+            [
+                _child_node(
+                    proposal,
+                    0,
+                    issue_id="child-extra",
+                    identifier="AUT-15",
+                    branch="max/aut-15-extra",
+                    marker=child_marker(proposal.binding.issue_id, proposal.fingerprint, "part-9"),
+                )
+            ],
+            "reconcile-unknown-part",
+        ),
+        (
+            [
+                _child_node(
+                    proposal,
+                    0,
+                    issue_id="child-bad-marker",
+                    identifier="AUT-16",
+                    branch="max/aut-16-bad",
+                    description=f"<!-- orch-linear-split source={proposal.binding.issue_id} broken -->\n",
+                )
+            ],
+            "reconcile-malformed-marker",
+        ),
+        (
+            [
+                _child_node(
+                    proposal,
+                    0,
+                    issue_id="child-two-markers",
+                    identifier="AUT-17",
+                    branch="max/aut-17-two",
+                    description=f"{m1}\n{m2}\n",
+                )
+            ],
+            "reconcile-ambiguous-marker",
+        ),
+        (
+            [
+                _child_node(
+                    proposal,
+                    0,
+                    issue_id="child-bad-scope",
+                    identifier="AUT-18",
+                    branch="max/aut-18-scope",
+                    project={"id": "project-uuid-9"},
+                )
+            ],
+            "child-project-out-of-scope",
+        ),
+        (
+            [
+                _child_node(
+                    proposal,
+                    0,
+                    issue_id="child-null-desc",
+                    identifier="AUT-19",
+                    branch="max/aut-19-null",
+                    description=None,
+                )
+            ],
+            "reconcile-malformed-child",
+        ),
+    ):
+        fake_bad = FakeSource({"issues": _page(*bad_nodes)})
+        bad_result = create_linear_split_children(
+            proposal,
+            decision,
+            client=LinearIntakeClient(fake_bad, REPOS),
+            target=target,
+            approvals=approvals,
+            activate=True,
+        )
+        assert bad_result.ok is False
+        assert bad_result.children == ()
+        assert bad_result.stopped is not None and bad_result.stopped.code == expected_code
+        assert _mutations(fake_bad) == []
