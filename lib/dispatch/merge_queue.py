@@ -1573,6 +1573,9 @@ class MergeQueueMixin:
         if stop is not None and not stop.waits_for_ci:
             # Reported before any other wait, so no update, fix or QA job starts.
             return self._hold_wait(ticket, row, head)
+        if self.holds.refuse_stale_pins(ticket):
+            # "held" lets the PRs behind it merge.
+            return QueueWait("held", "a verified pin went stale")
         base_wait = self._base_update_wait(ticket, row, head)
         if base_wait is not None:
             return base_wait

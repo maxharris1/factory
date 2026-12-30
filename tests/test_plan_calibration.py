@@ -234,7 +234,6 @@ def test_confirmed_ship_does_not_sample_a_snapshot_of_another_head(
             repo=shipping.repo, ticket_id=shipping.ticket_id, head=HEAD,
             approver="tracy-site", source_comment_id="ok", approve_comment_id="approve",
         )
-        dispatcher.ship.prepare_external(request)
         dispatcher.ship.finish_external(request, "completed", None)
         dispatcher.ship.settle_external_ships(stale)
         dispatcher.ship.settle_external_ships(stale)
