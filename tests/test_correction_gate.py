@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from lib.correction_gate import (
-    CORRECTION_GATE_REASONS, CorrectionDecision, CorrectionPairing, CorrectionRefused,
+    CORRECTION_GATE_REASONS, CorrectionDecision, CorrectionDiff, CorrectionPairing, CorrectionRefused,
     PreparedCorrection, SelectedCorrection, check_relationships, correction_blocker_waits, gate_verified_results,
 )
 from lib.contract_packet import (
@@ -50,6 +50,8 @@ FIXED_FILES = tuple(sorted((path, _sha256(data)) for path, data in FIXED.items()
 PAIR = CorrectionPairing(
     C, PREPARED, 77, HEAD, DIGEST, "secret-operator", private=True, authorized=True, correction_files=FIXED_FILES,
 )
+DIFF = CorrectionDiff(HEAD, PREPARED.base_sha, FIXED_FILES, complete=True)
+DIFFS = {B: DIFF}
 POLICY_B = replace(POLICY, dependency=B, expected_pr_number=77, expected_source_sha=HEAD)
 ORDINARY = {D: GateLines(frozenset({A})), E: GateLines(frozenset({F})), F: GateLines()}
 GATED = {C: GateLines(frozenset({A, B})), **ORDINARY}
@@ -297,7 +299,8 @@ A_DONE = OPEN | {A: RefStatus(Progress.DONE)}
 
 
 def gate(*, gated=GATED, statuses=OPEN, policies=POLICIES, evidence=EVIDENCE, pairings=(PAIR,), **kwargs):
-    return correction_blocker_waits(gated, statuses, policies, evidence, pairings, now=NOW, **{"enabled": True, **kwargs})
+    kwargs = {"enabled": True, "correction_diffs": DIFFS, **kwargs}
+    return correction_blocker_waits(gated, statuses, policies, evidence, pairings, now=NOW, **kwargs)
 
 
 def test_ac1_prepares_b_from_a_while_c_stays_blocked():
@@ -396,7 +399,7 @@ def test_ac1_native_completion_of_both_still_releases():
 ])
 def test_ac1_requires_an_exact_result_for_each_edge(blocker, change):
     results = verified(A) | verified(B) | verified(blocker, **change)
-    kept, decisions = gate_verified_results(GATED, results, [PAIR], enabled=True)
+    kept, decisions = gate_verified_results(GATED, results, [PAIR], correction_diffs=DIFFS, enabled=True)
     assert not kept and decisions[C].reasons == ("correction-unverified",)
 
 
@@ -408,7 +411,7 @@ def test_ac1_releases_only_on_both_exact_results():
     assert C not in waits and results.keys() == POLICIES.keys()
     assert decisions == {C: CorrectionDecision(C, (), SELECTED)}
     exact = verified(A) | verified(B)
-    kept, _ = gate_verified_results(GATED, exact, [PAIR], enabled=True)
+    kept, _ = gate_verified_results(GATED, exact, [PAIR], correction_diffs=DIFFS, enabled=True)
     assert kept.keys() == exact.keys() and all(kept[pair] is exact[pair] for pair in exact)
 
 
@@ -417,7 +420,13 @@ def test_ac1_gated_relationships_fail_closed(reason, pairings, gated, consumers,
     green = verified(A) | verified(B)
     exact = {(consumer, blocker): green[C, blocker] for consumer in consumers for blocker in (A, B)}
     kwargs = {**kwargs, "results": exact | kwargs.get("results", {})}
-    kept, decisions = gate_verified_results(gated, pairings=pairings, enabled=True, **kwargs)
+    diffs = {
+        item.prepared.correction: replace(
+            DIFF, head_sha=item.correction_head_sha, base_sha=item.prepared.base_sha, files=item.correction_files,
+        )
+        for item in pairings if item.prepared is not None
+    }
+    kept, decisions = gate_verified_results(gated, pairings=pairings, correction_diffs=diffs, enabled=True, **kwargs)
     assert all(reason in decisions[consumer].reasons for consumer in consumers)
     assert not {consumer for consumer, _ in kept} & set(consumers)
     statuses = {ref: RefStatus(Progress.OPEN) for lines in gated.values() for ref in lines.blocked_by}
@@ -434,14 +443,14 @@ def test_ac1_ordinary_consumers_and_native_relations_unchanged(monkeypatch, enab
     inputs = dict(GATED), dict(OPEN), dict(POLICIES), dict(EVIDENCE), [PAIR]
     before = copy.deepcopy(inputs)
     native, _ = evaluate_blocker_waits(*inputs[:4], now=NOW)
-    waits, _, _ = correction_blocker_waits(*inputs, now=NOW, enabled=enabled)
+    waits, _, _ = correction_blocker_waits(*inputs, now=NOW, correction_diffs=DIFFS, enabled=enabled)
     assert inputs == before
     assert {ref: waits.get(ref) for ref in ORDINARY} == {ref: native.get(ref) for ref in ORDINARY}
     assert D not in waits and waits[E].open_blockers == (F,)
 
     results = {(D, A): verified(A)[C, A], (E, F): rejected(F, "missing-approval")[C, F]} | verified(A)
     before = copy.deepcopy(results)
-    kept, _ = gate_verified_results(GATED, results, [PAIR], enabled=enabled)
+    kept, _ = gate_verified_results(GATED, results, [PAIR], correction_diffs=DIFFS, enabled=enabled)
     assert results == before
     assert kept.keys() == {(D, A), (E, F)} and all(kept[pair] is results[pair] for pair in kept)
     with pytest.raises(TypeError):
@@ -450,7 +459,9 @@ def test_ac1_ordinary_consumers_and_native_relations_unchanged(monkeypatch, enab
 
 @pytest.mark.parametrize("off", [{}, {"enabled": 1}])
 def test_ac1_gate_default_off(off):
-    waits, results, decisions = correction_blocker_waits(GATED, OPEN, POLICIES, EVIDENCE, [PAIR], now=NOW, **off)
+    waits, results, decisions = correction_blocker_waits(
+        GATED, OPEN, POLICIES, EVIDENCE, [PAIR], now=NOW, correction_diffs=DIFFS, **off,
+    )
     assert decisions == {C: CorrectionDecision(C, ("correction-disabled",))}
     assert set(waits[C].open_blockers) == {A, B} and D not in waits
     assert results.keys() == {(D, A)}
@@ -470,6 +481,7 @@ def refuses(outcome, *reasons):
     )),
     *(("correction-unpaired", {"pairings": [replace(PAIR, correction_files=files)]}) for files in (
         (), None, list(FIXED_FILES), (("src/one.py", "nope"),), FIXED_FILES[:1] * 2, PREPARED.files,
+        *(tuple(item for item in files if item[0] == path) for files in (PREPARED.files, FIXED_FILES) for path in FIXED),
     )),
 ])
 def test_ac2_requires_explicit_private_pairing(reason, change):
@@ -537,7 +549,7 @@ def test_ac2_requires_an_exact_policy_behind_each_result(blocker, policy_change)
         "verified_policy": replace(policy, **policy_change),
     }
     kept, decisions = gate_verified_results(
-        GATED, verified(A) | verified(B) | verified(blocker, **change), [PAIR], enabled=True,
+        GATED, verified(A) | verified(B) | verified(blocker, **change), [PAIR], correction_diffs=DIFFS, enabled=True,
     )
     assert not kept and decisions[C] == CorrectionDecision(C, ("correction-unverified",))
 
@@ -566,7 +578,9 @@ def test_ac2_a_approval_never_counts_for_b(reasons, change, statuses):
     verified(A, verified_policy=POLICY_B), {(C, B): verified(A)[C, A]}, {(C, A): verified(B)[C, B]},
 ])
 def test_ac2_a_result_never_counts_for_b(results):
-    kept, decisions = gate_verified_results(GATED, verified(A) | verified(B) | results, [PAIR], enabled=True)
+    kept, decisions = gate_verified_results(
+        GATED, verified(A) | verified(B) | results, [PAIR], correction_diffs=DIFFS, enabled=True,
+    )
     assert not kept and INHERITED in decisions[C].reasons and decisions[C].selected is None
 
 
@@ -574,6 +588,51 @@ def test_ac2_an_old_approval_beside_a_fresh_one_does_not_block():
     old = replace(GOOD.reviews.reviews[0], reviewer="earlier")
     both = replace(GOOD_B, reviews=replace(GOOD_B.reviews, reviews=(old, *GOOD_B.reviews.reviews)))
     assert gate(evidence=EVIDENCE | {(C, B): both})[2][C].selected == SELECTED
+
+
+ON_A = GOOD.reviews.reviews[0]
+ON_B = GOOD_B.reviews.reviews[0]
+EARLIER = replace(ON_A, reviewer="earlier", head_sha=HEAD, submitted_at=ON_A.submitted_at - 1)
+
+
+def reviewed(on_a, on_b):
+    return EVIDENCE | {
+        (C, A): replace(GOOD, reviews=replace(GOOD.reviews, reviews=on_a)),
+        (C, B): replace(GOOD_B, reviews=replace(GOOD_B.reviews, reviews=on_b)),
+    }
+
+
+@pytest.mark.parametrize("statuses", [OPEN, _all_done(GATED)])
+@pytest.mark.parametrize("on_a,on_b", [
+    ((EARLIER, ON_A), (EARLIER, ON_A)),
+    ((EARLIER, ON_A), (EARLIER,)),
+    ((replace(EARLIER, base_sha=None), ON_A), (replace(EARLIER, reviewer=" Earlier"),)),
+    ((replace(EARLIER, state="DISMISSED"), ON_A), (EARLIER,)),
+    ((EARLIER, ON_A), (replace(EARLIER, state="CHANGES_REQUESTED", submitted_at=EARLIER.submitted_at - 1), EARLIER, ON_B)),
+])
+def test_ac2_an_approval_given_on_a_for_bs_head_never_counts_for_b(on_a, on_b, statuses):
+    evidence = reviewed(on_a, on_b)
+    assert evaluate_blocker_waits(GATED, OPEN, POLICIES, evidence, now=NOW)[1][C, B].satisfied
+    stale = ("correction-stale",) if ON_A in on_b else ()
+    refuses(gate(evidence=evidence, statuses=statuses), *stale, INHERITED)
+
+
+def test_ac2_a_change_request_seen_on_both_still_blocks_b():
+    objection = replace(EARLIER, state="CHANGES_REQUESTED")
+    evidence = reviewed((objection, replace(ON_A, reviewer="earlier")), (objection, ON_B))
+    refuses(gate(evidence=evidence), "correction-unverified")
+
+
+def test_ac2_replayed_approval_is_found_on_another_consumers_read_of_a():
+    evidence = reviewed((ON_A,), (EARLIER,))
+    evidence[D, A] = replace(GOOD, reviews=replace(GOOD.reviews, reviews=(EARLIER, ON_A)))
+    refuses(gate(evidence=evidence), INHERITED)
+
+
+@pytest.mark.parametrize("on_b", [(EARLIER, ON_A, ON_B), (ON_B,), (replace(EARLIER, submitted_at=ON_A.submitted_at),)])
+def test_ac2_bs_own_approval_counts_beside_as_history(on_b):
+    _, results, decisions = gate(evidence=reviewed((EARLIER, ON_A), on_b))
+    assert decisions[C] == CorrectionDecision(C, (), SELECTED) and results.keys() == POLICIES.keys()
 
 
 def test_ac2_selects_only_corrected_bytes():
@@ -594,6 +653,45 @@ def test_ac2_selects_only_corrected_bytes():
             check_binding(record, packet, content, source_revision=revision, consumer=C.key)
 
 
+OLD_FILES = dict(PREPARED.files)
+
+
+@pytest.mark.parametrize("files", [
+    {**OLD_FILES, "docs/two.md": OTHER_DIGEST}, {**OLD_FILES, "src/new.py": OTHER_DIGEST},
+    {**dict(FIXED_FILES), "src/new.py": OTHER_DIGEST},
+])
+def test_ac2_declared_files_must_be_the_corrections_own(files):
+    files = tuple(sorted(files.items()))
+    declared = {"pairings": [replace(PAIR, correction_files=files)]}
+    refuses(gate(**declared), "correction-stale")
+    refuses(gate(**declared, statuses=_all_done(GATED)), "correction-stale")
+    kept, decisions = gate_verified_results(
+        GATED, verified(A) | verified(B), correction_diffs=DIFFS, enabled=True, **declared,
+    )
+    assert not kept and decisions[C] == CorrectionDecision(C, ("correction-stale",))
+
+
+@pytest.mark.parametrize("reason,diffs", [
+    ("correction-unverified", {}), ("correction-unverified", {A: DIFF}), ("correction-unverified", {B: None}),
+    ("correction-unverified", {B: replace(DIFF, complete=False)}), ("correction-unverified", {B: replace(DIFF, complete=1)}),
+    ("correction-stale", {B: replace(DIFF, head_sha=PR.head_sha)}), ("correction-stale", {B: replace(DIFF, base_sha=MOVED)}),
+    ("correction-stale", {B: replace(DIFF, files=PREPARED.files)}), ("correction-stale", {B: replace(DIFF, files=None)}),
+    ("correction-stale", {B: DIFF, replace(B, repo="Org/Repo"): replace(DIFF, files=PREPARED.files)}),
+])
+def test_ac2_selection_needs_a_complete_diff_at_the_corrections_revision(reason, diffs):
+    refuses(gate(correction_diffs=diffs), reason)
+
+
+def test_ac2_a_correction_may_add_a_file_and_list_files_in_any_order():
+    files = (("src/new.py", OTHER_DIGEST), *reversed(FIXED_FILES))
+    _, _, decisions = gate(
+        pairings=[replace(PAIR, correction_files=files)],
+        correction_diffs={replace(B, repo="Org/Repo"): replace(DIFF, files=files[::-1])},
+    )
+    assert decisions[C] == CorrectionDecision(C, (), replace(SELECTED, files=tuple(sorted(files))))
+    assert not any(secret in repr(DIFF) for secret in (HEAD, PR.base_sha, "src/one.py"))
+
+
 LINEAR_B = Ref("linear", "org/repo", "TEAM-9")
 FORWARD = PAIR, POLICY, POLICY_B
 REVERSE = (
@@ -610,6 +708,7 @@ def test_ac2_no_inherited_approval_across_trackers(pairing, policy_a, policy_b):
     inputs = {
         "gated": blocked(C, source, correction), "pairings": [pairing], "policies": policies,
         "evidence": dict(zip(edges, (GOOD, GOOD_B))), "statuses": _all_done(blocked(C, source, correction)),
+        "correction_diffs": {correction: DIFF},
     }
     _, results, decisions = gate(**inputs)
     assert decisions[C] == CorrectionDecision(C, (), replace(SELECTED, correction=correction))
@@ -623,7 +722,9 @@ def test_ac2_no_inherited_approval_across_trackers(pairing, policy_a, policy_b):
         for other in ((C, twin(edge[1])), (twin(C), edge[1])):
             for given in (results | {other: results[edge]}, {**results, other: results[edge], edge: None}):
                 given = {key: value for key, value in given.items() if value is not None}
-                kept, refused = gate_verified_results(inputs["gated"], given, [pairing], enabled=True)
+                kept, refused = gate_verified_results(
+                    inputs["gated"], given, [pairing], correction_diffs={correction: DIFF}, enabled=True,
+                )
                 assert refused[C] == CorrectionDecision(C, (INHERITED,))
                 assert not any(consumer == C for consumer, _ in kept)
 
