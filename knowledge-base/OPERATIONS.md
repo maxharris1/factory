@@ -1179,9 +1179,11 @@ The [route probe](../lib/commands/route_probe.py) prints one classified row for
 each vantage, then `remote_availability`. Exit 0 means the remote route is
 `available` and every configured route gave a fresh `valid_read`; only an HTTP
 200 can. Exit 1 means a route fell short, and exit 2 means there is no result.
-A local 401, or any run without a remote route, reports `unverified` and exits 1.
-The [probe tests](../tests/test_route_probe.py) cover stale poller reports,
-clock skew and the 180-second age limit.
+A local 401 alone, like any run without a remote route, reports `unverified` and
+exits 1. When both routes are probed, only the remote result decides
+`remote_availability`; a local 401 still makes the run exit 1, even beside
+`available`. The [probe tests](../tests/test_route_probe.py) cover stale poller
+reports, clock skew and the 180-second age limit.
 
 ## Refresh a live dashboard handler
 
