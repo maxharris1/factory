@@ -53,6 +53,7 @@ from lib.linear_split import (
     render_private_preview,
     source_revision_binding,
     split_depths,
+    verify_proposal_freshness,
 )
 from lib.orch_yml import Intake, Project
 from lib.split_coverage import (
@@ -1484,8 +1485,12 @@ def _edit_project(**changes):
     return {"target": _policy_target(project=_policy_project(**changes))}
 
 
+def _project_with_intake(**changes):
+    return _policy_project(intake=replace(_policy_project().intake, **changes))
+
+
 def _edit_intake(**changes):
-    return _edit_project(intake=replace(_policy_project().intake, **changes))
+    return {"target": _policy_target(project=_project_with_intake(**changes))}
 
 
 def test_canonical_target_policy():
@@ -1585,26 +1590,53 @@ def test_canonical_target_policy_rejects_invalid(target, exc_type):
         canonical_target_policy(target)
 
 
+def _shuffle(values):
+    return tuple(values)[::-1] * 2
+
+
+def _shuffled_target(target):
+    def reverse_keys(mapping):
+        return dict(reversed(mapping.items()))
+
+    factory, project = target.factory, target.project
+    return replace(
+        target,
+        factory=replace(
+            factory,
+            hold=replace(factory.hold, paths=_shuffle(factory.hold.paths)),
+            qa=replace(factory.qa, paths=_shuffle(factory.qa.paths)),
+        ),
+        project=replace(
+            project,
+            linear_project_ids=_shuffle(project.linear_project_ids),
+            intake=replace(
+                project.intake,
+                linear_assignees={
+                    key: _shuffle(users) for key, users in reverse_keys(project.intake.linear_assignees).items()
+                },
+                base_branches=reverse_keys(project.intake.base_branches),
+            ),
+        ),
+        ancestry={key: _shuffle(edges) for key, edges in reverse_keys(target.ancestry).items()},
+        deferrals=_shuffle(target.deferrals),
+        expected_source_updated_at=None,
+        expected_source_revision=None,
+    )
+
+
 def test_proposal_fingerprint_is_order_invariant():
     inputs = _fingerprint_inputs()
     digest = proposal_fingerprint(**inputs)
     assert re.fullmatch(r"[0-9a-f]{64}", digest)
     assert proposal_fingerprint(**_fingerprint_inputs()) == digest
 
-    def shuffle(values):
-        return tuple(values)[::-1] * 2
-
-    def reverse_keys(mapping):
-        return dict(reversed(mapping.items()))
-
-    target, first = inputs["target"], inputs["children"][0]
-    factory, project = target.factory, target.project
+    first = inputs["children"][0]
     set_like = ("labels", "touches", "requires", "requirement_ids", "proofs", "blocked_by_parts", "external_blockers")
     coverage = replace(
         FINGERPRINT_COVERAGE,
-        downgraded=shuffle((outcome, shuffle(proofs)) for outcome, proofs in FINGERPRINT_COVERAGE.downgraded),
+        downgraded=_shuffle((outcome, _shuffle(proofs)) for outcome, proofs in FINGERPRINT_COVERAGE.downgraded),
         **{
-            name: shuffle(getattr(FINGERPRINT_COVERAGE, name))
+            name: _shuffle(getattr(FINGERPRINT_COVERAGE, name))
             for name in ("missing", "unassigned", "unknown", "invalid_deferrals", "deferred")
         },
     )
@@ -1612,36 +1644,14 @@ def test_proposal_fingerprint_is_order_invariant():
         "children": (
             replace(
                 first,
-                claims=shuffle(replace(claim, proof_ids=shuffle(claim.proof_ids)) for claim in first.claims),
-                **{name: shuffle(getattr(first, name)) for name in set_like},
+                claims=_shuffle(replace(claim, proof_ids=_shuffle(claim.proof_ids)) for claim in first.claims),
+                **{name: _shuffle(getattr(first, name)) for name in set_like},
             ),
             inputs["children"][1],
         ),
-        "blocker_edges": shuffle(inputs["blocker_edges"]),
+        "blocker_edges": _shuffle(inputs["blocker_edges"]),
         "coverage": coverage,
-        "target": replace(
-            target,
-            factory=replace(
-                factory,
-                hold=replace(factory.hold, paths=shuffle(factory.hold.paths)),
-                qa=replace(factory.qa, paths=shuffle(factory.qa.paths)),
-            ),
-            project=replace(
-                project,
-                linear_project_ids=shuffle(project.linear_project_ids),
-                intake=replace(
-                    project.intake,
-                    linear_assignees={
-                        key: shuffle(users) for key, users in reverse_keys(project.intake.linear_assignees).items()
-                    },
-                    base_branches=reverse_keys(project.intake.base_branches),
-                ),
-            ),
-            ancestry={key: shuffle(edges) for key, edges in reverse_keys(target.ancestry).items()},
-            deferrals=shuffle(target.deferrals),
-            expected_source_updated_at=None,
-            expected_source_revision=None,
-        ),
+        "target": _shuffled_target(inputs["target"]),
     }
     for name, value in shuffled.items():
         assert proposal_fingerprint(**(inputs | {name: value})) == digest, name
@@ -4070,11 +4080,18 @@ def test_render_private_preview_rejects_non_result(value):
 
 def _preview_inputs(*, source=None, plan=None, target=None):
     base_source, base_plan, base_target = _e2e_inputs()
-    return (
-        replace(base_source, **(source or {})),
-        replace(base_plan, **(plan or {})),
-        replace(base_target, **({"deferrals": ()} | (target or {}))),
-    )
+    issue = replace(base_source, **(source or {}))
+    snapshot = replace(base_plan, **(plan or {}))
+    overrides = target or {}
+    initiative = overrides.get("initiative", base_target.initiative)
+    exclusions = () if initiative is None else tuple(item.text for item in initiative.exclusions)
+    binding = source_revision_binding(issue, snapshot, exclusions=exclusions)
+    defaults = {
+        "deferrals": (),
+        "expected_source_updated_at": issue.updated_at,
+        "expected_source_revision": binding.intent_revision,
+    }
+    return issue, snapshot, replace(base_target, **(defaults | overrides))
 
 
 def _edited_plan(*edits):
@@ -4188,7 +4205,10 @@ def test_preview_linear_split_is_deterministic_across_part_and_dag_reorderings()
     "changed, fields",
     [
         ({"source": {"description": E2E_SOURCE_BODY + "\nMore context.\n"}}, {"description_sha256"}),
-        ({"source": {"updated_at": "2026-12-30T00:00:00Z"}}, {"updated_at"}),
+        (
+            {"source": {"updated_at": "2026-12-30T00:00:00Z"}, "plan": {"created_at": "2026-12-30T00:05:00Z"}},
+            {"updated_at"},
+        ),
         ({"plan": {"plan_text": E2E_PLAN + "\n"}}, {"plan_sha256"}),
         ({"plan": {"comment_id": "comment-2"}}, {"plan_comment_id"}),
     ],
@@ -4454,12 +4474,12 @@ def _qa_surface(path, qa_path="lib/dashboard_static/**"):
         ),
         ({"plan": _edited_plan(("Depends on: none", "Depends on: #12"))}, ["github-blocker-ref"], None),
         (
-            {"target": {"project": _edit_intake(linear_state="todo")["target"].project}},
+            {"target": {"project": _project_with_intake(linear_state="todo")}},
             ["child-state-intake"],
             CoverageReport(),
         ),
         (
-            {"target": {"project": _edit_intake(natural_linear_state="Todo")["target"].project}},
+            {"target": {"project": _project_with_intake(natural_linear_state="Todo")}},
             ["child-state-intake"],
             CoverageReport(),
         ),
@@ -4469,6 +4489,20 @@ def _qa_surface(path, qa_path="lib/dashboard_static/**"):
             ["target-branch-mismatch"],
             CoverageReport(),
         ),
+        ({"target": {"expected_source_updated_at": "2026-12-29T11:59:00Z"}}, ["stale-source"], CoverageReport()),
+        ({"target": {"expected_source_revision": "old"}}, ["stale-source-revision"], CoverageReport()),
+        (
+            {"plan": {"source_updated_at": "2026-12-29T11:59:00Z"}},
+            ["plan-captured-older-revision"],
+            CoverageReport(),
+        ),
+        ({"plan": {"source_description_sha256": "0" * 64}}, ["plan-captured-older-revision"], CoverageReport()),
+        ({"plan": {"source_intent_revision": "old"}}, ["plan-captured-older-revision"], CoverageReport()),
+        ({"plan": {"created_at": "2026-12-29T12:59:00+01:00"}}, ["source-updated-after-plan"], CoverageReport()),
+        ({"plan": {"edited_at": "2026-12-29T12:06:00Z"}}, ["plan-edited"], CoverageReport()),
+        ({"source": {"updated_at": "bad"}}, ["invalid-timestamp"], CoverageReport()),
+        ({"plan": {"created_at": "bad"}}, ["invalid-timestamp"], CoverageReport()),
+        ({"plan": {"created_at": "2026-12-29T12:05:00"}}, ["invalid-timestamp"], CoverageReport()),
     ],
     ids=[
         "not-oversized",
@@ -4531,6 +4565,16 @@ def _qa_surface(path, qa_path="lib/dashboard_static/**"):
         "child-state-natural-intake",
         "child-state-closed",
         "target-branch-mismatch",
+        "stale-source",
+        "stale-source-revision",
+        "plan-captured-updated-at",
+        "plan-captured-description",
+        "plan-captured-intent",
+        "source-updated-after-plan",
+        "plan-edited",
+        "invalid-source-timestamp",
+        "invalid-plan-timestamp",
+        "naive-timestamp",
     ],
 )
 def test_preview_linear_split_fails_closed(changed, codes, coverage):
@@ -4546,6 +4590,32 @@ def test_preview_linear_split_fails_closed(changed, codes, coverage):
     preview = render_private_preview(result)
     assert "## Rejected\n" in preview
     assert "`waiting-max-size`" in preview
+
+
+def test_preview_linear_split_reports_each_stale_field():
+    result = preview_linear_split(
+        *_preview_inputs(
+            source={"updated_at": "bad"},
+            plan={
+                "created_at": "2026-12-29",
+                "edited_at": "",
+                "source_updated_at": "",
+                "source_description_sha256": "",
+                "source_intent_revision": "",
+            },
+            target={"expected_source_updated_at": "", "expected_source_revision": ""},
+        )
+    )
+    assert [(defect.code, defect.field) for defect in result.defects] == [
+        ("stale-source", "updated_at"),
+        ("stale-source-revision", "intent_revision"),
+        ("plan-captured-older-revision", "source_updated_at"),
+        ("plan-captured-older-revision", "source_description_sha256"),
+        ("plan-captured-older-revision", "source_intent_revision"),
+        ("invalid-timestamp", "updated_at"),
+        ("invalid-timestamp", "created_at"),
+        ("plan-edited", "edited_at"),
+    ]
 
 
 BOLD_CRITERIA = (
@@ -4702,6 +4772,105 @@ def test_preview_linear_split_rejects_invalid_input(position, match):
         preview_linear_split(*inputs)
 
 
+STALE_PROPOSAL = ("stale-proposal",)
+
+
+@pytest.mark.parametrize(
+    "changed, codes",
+    [
+        ({"source": {"repo": "MaxHarris1/Factory"}}, STALE_PROPOSAL),
+        ({"source": {"issue_id": "another-id"}}, STALE_PROPOSAL),
+        ({"source": {"identifier": "LIN-11"}}, STALE_PROPOSAL),
+        ({"source": {"description": E2E_SOURCE_BODY.replace("Export replays.", "Save replays.")}}, STALE_PROPOSAL),
+        ({"source": {"description": E2E_SOURCE_BODY.replace("the format", "the file format")}}, STALE_PROPOSAL),
+        ({"source": {"project_id": "proj-b"}}, ("assignee-not-taker",)),
+        ({"source": {"team_id": "team-2"}}, STALE_PROPOSAL),
+        ({"source": {"assignee_id": "u2"}}, ("assignee-not-taker",)),
+        ({"source": {"labels": ("api",)}}, STALE_PROPOSAL),
+        ({"source": {"target_branch": "dev"}}, STALE_PROPOSAL),
+        ({"source": {"blocked_by": ("LIN-3",)}}, STALE_PROPOSAL),
+        (
+            {"source": {"updated_at": "2026-12-30T00:00:00Z"}, "plan": {"created_at": "2026-12-30T00:05:00Z"}},
+            STALE_PROPOSAL,
+        ),
+        ({"plan": {"plan_text": E2E_PLAN + "\n"}}, STALE_PROPOSAL),
+        ({"plan": {"comment_id": "comment-2"}}, STALE_PROPOSAL),
+        ({"plan": {"plan_url": "https://linear.app/team/issue/LIN-10#comment-2"}}, STALE_PROPOSAL),
+        ({"plan": {"edited_at": "2026-12-29T12:10:00Z"}}, ("plan-edited",)),
+        ({"plan": {"created_at": "2026-12-29T11:59:59Z"}}, ("source-updated-after-plan",)),
+        ({"target": {"factory": _policy_factory(tickets="github")}}, ("tickets-not-linear",)),
+        ({"target": {"factory": _policy_factory(base_branch="other")}}, STALE_PROPOSAL),
+        ({"target": {"factory": _policy_factory(project_base="other")}}, STALE_PROPOSAL),
+        ({"target": {"factory": _policy_factory(plan_max_lines=301)}}, STALE_PROPOSAL),
+        ({"target": {"factory": _policy_factory(plan_max_criteria=7)}}, STALE_PROPOSAL),
+        ({"target": {"factory": _policy_factory(plan_padding_factor=1.7)}}, STALE_PROPOSAL),
+        ({"target": {"factory": _policy_factory(split_max_depth=3)}}, STALE_PROPOSAL),
+        ({"target": {"factory": _policy_factory(hold=HoldConfig(paths=("bin/",)))}}, STALE_PROPOSAL),
+        ({"target": {"factory": _policy_factory(qa=None)}}, STALE_PROPOSAL),
+        ({"target": {"project": _policy_project(repo="maxharris1/other")}}, ("repo-mismatch",)),
+        ({"target": {"project": _policy_project(linear_project_ids=frozenset({"proj-a"}))}}, STALE_PROPOSAL),
+        ({"target": {"project": _policy_project(shared_repo=False)}}, STALE_PROPOSAL),
+        (
+            {"target": {"project": _project_with_intake(linear_assignees={"proj-a": frozenset({"u3"})})}},
+            STALE_PROPOSAL,
+        ),
+        ({"target": {"project": _project_with_intake(base_branches={"proj-a": "main"})}}, STALE_PROPOSAL),
+        ({"target": {"project": _project_with_intake(linear_state="Ready")}}, STALE_PROPOSAL),
+        ({"target": {"project": _project_with_intake(natural_linear_state="Natural")}}, STALE_PROPOSAL),
+        ({"target": {"target_child_state": "Backlog"}}, STALE_PROPOSAL),
+        ({"target": {"target_child_state_type": "unstarted"}}, STALE_PROPOSAL),
+        ({"target": {"ancestry": {}}}, STALE_PROPOSAL),
+        ({"target": {"initiative": replace(_e2e_inputs()[2].initiative, id="init-2")}}, STALE_PROPOSAL),
+        ({"target": {"initiative": replace(_e2e_inputs()[2].initiative, version=3)}}, STALE_PROPOSAL),
+        ({"target": {"deferrals": (Deferral("guide", DECISION_URL, FOLLOW_UP),)}}, STALE_PROPOSAL),
+        ({"target": {"expected_source_updated_at": "2026-12-29T11:00:00Z"}}, ("stale-source",)),
+        ({"target": {"expected_source_revision": "old"}}, ("stale-source-revision",)),
+    ],
+)
+def test_verify_proposal_freshness_rejects_each_material_edit(changed, codes):
+    proposal = preview_linear_split(*_preview_inputs()).proposal
+    source, plan, target = _preview_inputs(**changed)
+    rerun = preview_linear_split(source, plan, target)
+
+    defects = verify_proposal_freshness(proposal, source=source, plan=plan, target=target)
+
+    assert tuple(defect.code for defect in defects) == codes
+    if codes == STALE_PROPOSAL:
+        assert rerun.ok and rerun.proposal.fingerprint != proposal.fingerprint
+    else:
+        assert not rerun.ok and defects == rerun.defects
+
+
+def test_verify_proposal_freshness_rejects_edited_child_with_original_fingerprint():
+    source, plan, target = _preview_inputs()
+    proposal = preview_linear_split(source, plan, target).proposal
+    first, *others = proposal.children
+    edited = replace(proposal, children=(replace(first, title="Different title"), *others))
+
+    defects = verify_proposal_freshness(edited, source=source, plan=plan, target=target)
+    assert tuple(defect.code for defect in defects) == STALE_PROPOSAL
+
+
+def test_verify_proposal_freshness_accepts_unchanged_and_reordered_inputs():
+    deferrals = tuple(Deferral(key, DECISION_URL, FOLLOW_UP) for key in ("export", "guide"))
+    source, plan, target = _preview_inputs(target={"deferrals": deferrals})
+    plan = replace(plan, created_at=source.updated_at)
+    proposal = preview_linear_split(source, plan, target).proposal
+    assert verify_proposal_freshness(proposal, source=source, plan=plan, target=target) == ()
+
+    captured = replace(
+        plan,
+        created_at="2026-12-29T12:00:00+00:00",
+        source_updated_at=source.updated_at,
+        source_description_sha256=proposal.binding.description_sha256,
+        source_intent_revision=proposal.binding.intent_revision,
+    )
+    reordered = replace(source, labels=source.labels[::-1])
+    assert verify_proposal_freshness(proposal, source=reordered, plan=captured, target=_shuffled_target(target)) == ()
+    with pytest.raises(TypeError, match="proposal"):
+        verify_proposal_freshness(None, source=source, plan=plan, target=target)
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -4710,6 +4879,7 @@ def test_module_is_pure():
         "__future__",
         "collections.abc",
         "dataclasses",
+        "datetime",
         "graphlib",
         "hashlib",
         "json",
@@ -4729,6 +4899,7 @@ def test_module_is_pure():
     }
     allowed_symbols = {
         "dataclasses": {"asdict", "dataclass", "field", "replace"},
+        "datetime": {"datetime"},
         "graphlib": {"CycleError", "TopologicalSorter"},
         "lib.evidence.criteria": {"CriteriaEvidence", "Criterion", "criteria_evidence"},
         "lib.factory_md": {"RECOMMENDED_MAX_DEPTH", "effective_estimate", "padded_estimate", "padding_text"},
