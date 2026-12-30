@@ -2106,6 +2106,32 @@ def _job(row: sqlite3.Row, connection: sqlite3.Connection) -> Job:
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
 
+def _approval_in_force(connection: sqlite3.Connection, repo: str, ticket_id: str) -> str | None:
+    """The handled APPROVE the ticket's completed ship still stands on, None once it waits for an OK or is reopened."""
+    if not all(_has_table(connection, name) for name in ("handled_comments", "handoff_approvals", "ship_intents")):
+        return None
+    row = connection.execute(
+        """
+        SELECT ship.comment_id FROM ticket_state AS state
+        LEFT JOIN handoff_approvals AS handoff
+          ON handoff.repo = state.repo AND handoff.ticket_id = state.ticket_id
+        JOIN ship_intents AS ship
+          ON ship.repo = state.repo AND ship.ticket_id = state.ticket_id AND ship.status = 'completed'
+         AND ship.comment_id = CASE
+                WHEN state.workflow_state = 'handed-off' THEN handoff.comment_id
+                WHEN state.workflow_state IN ('merge-queue', 'updating') AND state.queue_hold_head IS NULL
+                THEN state.approve_comment_id
+             END
+        JOIN handled_comments AS handled
+          ON handled.repo = ship.repo AND handled.ticket_id = ship.ticket_id AND handled.comment_id = ship.comment_id
+        WHERE state.repo = ? AND state.ticket_id = ?
+          AND handled.outcome NOT LIKE 'rejected-%' AND handled.outcome NOT LIKE 'superseded-%'
+        """,
+        (repo, ticket_id),
+    ).fetchone()
+    return None if row is None else str(row["comment_id"])
+
+
 def factory_review_evidence(
     connection: sqlite3.Connection,
     *,
@@ -2120,28 +2146,17 @@ def factory_review_evidence(
     """The PR and review snapshots the dependency evaluator judges, with Factory's writers and verdicts added.
 
     trusted_logins maps a comment author to the bots it may speak for, and families a bot to its harness
-    family. A verdict counts only as the handoff of its bot's one done review job on this PR. An APPROVE must
-    also be unedited, not a qa-evidence check, at the job's exact head, with a recorded base and accepted by the
-    dispatcher. A REVISE or BLOCKED blocks without those.
+    family. A verdict counts only as the handoff of its bot's one done review job on this PR, and never from a
+    report-only evidence check. An APPROVE must also be unedited, not a qa-evidence check, at the job's exact
+    head, with a recorded base and still in force. A REVISE or BLOCKED blocks without those.
     """
+    from lib.dispatch.helpers import add_started_writers
+
     scope = (pull_request.repo.lower(), ticket_id)
-    writers = {
-        f"{row['recipient']}-bot"
-        for row in connection.execute(
-            "SELECT DISTINCT recipient FROM jobs WHERE lower(repo) = ? AND ticket_id = ? "
-            "AND action IN ('build', 'fix', 'update-from-main')",
-            scope,
-        )
-    }
-    accepted: set[str] = set()
-    for table, condition in (("verdict_acceptances", ""), ("ship_intents", " AND status = 'completed'")):
-        if _has_table(connection, table):
-            accepted.update(
-                str(row["comment_id"])
-                for row in connection.execute(
-                    f"SELECT comment_id FROM {table} WHERE repo = ? AND ticket_id = ?{condition}", scope
-                )
-            )
+    started: dict[str, list[dict[str, str]]] = {}
+    add_started_writers(connection, *scope, started)
+    writers = {f"{writer['harness']}-bot" for writer in started.get("writers", ())}
+    in_force = _approval_in_force(connection, *scope)
 
     reviews = list(native_reviews)
     for comment in comments:
@@ -2165,14 +2180,18 @@ def factory_review_evidence(
             continue
         request = _job(rows[0], connection).request
         detail = job_detail.as_object(request.detail) or {}
-        if f"{request.recipient}-bot" != bot or str(detail.get("pr_number")) != str(pull_request.number):
+        if (
+            f"{request.recipient}-bot" != bot
+            or str(detail.get("pr_number")) != str(pull_request.number)
+            or (detail.get("source"), detail.get("qa_gate")) == ("qa-evidence", "report")
+        ):
             continue
         base = detail.get("base_sha")
         approved = fields["verdict"] == "APPROVE"
         if approved and (
             comment.edited_at is not None
             or "check" in fields
-            or comment.id not in accepted
+            or comment.id != in_force
             or fields["head"] != request.head
             or not _FULL_SHA.fullmatch(fields["head"])
             or not isinstance(base, str)
