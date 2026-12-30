@@ -5,11 +5,12 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from lib.evidence.criteria import criteria_evidence
-from lib.factory_md import effective_estimate, padded_estimate, padding_text
+from lib.factory_md import RECOMMENDED_MAX_DEPTH, effective_estimate, padded_estimate, padding_text
 from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import github_refs, parse_gate_lines, unfenced_lines
 from lib.followups import (
@@ -139,6 +140,9 @@ def _freeze_ancestry(
     for key, raw_edges in mapping.items():
         _require_nonempty(key, "ancestry key")
         frozen[key] = _freeze_items(raw_edges, f"ancestry[{key!r}]", LinearAncestryEdge)
+        for edge in frozen[key]:
+            if edge.child_key != key:
+                raise ValueError(f"ancestry[{key!r}] has an edge for child {edge.child_key!r}")
     return MappingProxyType(frozen)
 
 
@@ -1266,3 +1270,36 @@ def proposal_fingerprint(
     }
     serialized = json.dumps(_to_jsonable(payload), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("ascii")).hexdigest()
+
+
+def split_depths(
+    source_key: str, target: LinearSplitTarget
+) -> tuple[tuple[int, int, int] | None, tuple[SplitDefect, ...]]:
+    """Return the source's split depth, its children's and the limit, or None and an `ancestry-cycle` defect.
+
+    A depth is the most split edges on any one path up. Follow-up edges are walked but not counted.
+    """
+    if not isinstance(target, LinearSplitTarget):
+        raise TypeError(f"target must be a LinearSplitTarget, got {type(target).__name__}")
+    _require_nonempty(source_key, "source_key")
+    configured = _checked_attr(target.factory, "split_max_depth", _optional_int)
+    limit = RECOMMENDED_MAX_DEPTH if configured is None else configured
+
+    edges: dict[str, tuple[LinearAncestryEdge, ...]] = {}
+    stack = [source_key]
+    while stack:
+        key = stack.pop()
+        if key not in edges:
+            edges[key] = target.ancestry.get(key, ())
+            stack.extend(edge.parent_key for edge in edges[key])
+
+    parents = {key: sorted({edge.parent_key for edge in edges[key]}) for key in sorted(edges)}
+    depths: dict[str, int] = {}
+    try:
+        for key in TopologicalSorter(parents).static_order():
+            depths[key] = max((depths[edge.parent_key] + (edge.kind == "split") for edge in edges[key]), default=0)
+    except CycleError as error:
+        cycle = " -> ".join(reversed(error.args[1]))
+        return None, (SplitDefect("ancestry-cycle", f"ancestry has a cycle, child to parent: {cycle}", field="ancestry"),)
+    source_depth = depths[source_key]
+    return (source_depth, source_depth + 1, limit), ()
