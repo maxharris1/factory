@@ -6,6 +6,7 @@ import posixpath
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -2006,6 +2007,46 @@ def _target_defects(source: LinearIssueSnapshot, target: LinearSplitTarget) -> t
     return tuple(defects)
 
 
+def _freshness_defects(
+    source: LinearIssueSnapshot, plan: LinearPlanSnapshot, binding: SourceRevisionBinding, target: LinearSplitTarget
+) -> tuple[SplitDefect, ...]:
+    defects: list[SplitDefect] = []
+    if target.expected_source_updated_at is not None and target.expected_source_updated_at != source.updated_at:
+        defects.append(SplitDefect("stale-source", "the source update time has changed", field="updated_at"))
+    if target.expected_source_revision is not None and target.expected_source_revision != binding.intent_revision:
+        defects.append(
+            SplitDefect("stale-source-revision", "the source intent revision has changed", field="intent_revision")
+        )
+    for name, captured, current in (
+        ("source_updated_at", plan.source_updated_at, source.updated_at),
+        ("source_description_sha256", plan.source_description_sha256, binding.description_sha256),
+        ("source_intent_revision", plan.source_intent_revision, binding.intent_revision),
+    ):
+        if captured is not None and captured != current:
+            message = f"the plan's {name} differs from the current source"
+            defects.append(SplitDefect("plan-captured-older-revision", message, field=name))
+
+    def timestamp(value: str, name: str) -> datetime | None:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is not None and parsed.tzinfo is not None:
+            return parsed
+        message = f"{name} must be an ISO timestamp with a time zone"
+        defects.append(SplitDefect("invalid-timestamp", message, field=name))
+        return None
+
+    updated = timestamp(source.updated_at, "updated_at")
+    created = timestamp(plan.created_at, "created_at")
+    if updated is not None and created is not None and updated > created:
+        message = "the source changed after the plan was created"
+        defects.append(SplitDefect("source-updated-after-plan", message, field="updated_at"))
+    if plan.edited_at is not None:
+        defects.append(SplitDefect("plan-edited", "the plan comment was edited", field="edited_at"))
+    return tuple(defects)
+
+
 def _restriction_defects(
     source: LinearIssueSnapshot,
     ordered: Sequence[OrderedSplitPart],
@@ -2099,6 +2140,7 @@ def preview_linear_split(
         message = f"{source.identifier} is at split depth {depths[0]} and the limit is {depths[2]}"
         defects.append(SplitDefect("split-depth-exceeded", message, field="ancestry"))
     defects += _target_defects(source, target)
+    defects += _freshness_defects(source, plan, binding, target)
 
     ordered: tuple[OrderedSplitPart, ...] = ()
     children: tuple[LinearChildSpec, ...] = ()
@@ -2144,3 +2186,26 @@ def preview_linear_split(
         split_max_depth=max_depth,
     )
     return LinearSplitPreviewResult(ok=True, proposal=proposal, defects=(), coverage=coverage, binding=binding)
+
+
+def verify_proposal_freshness(
+    proposal: LinearSplitProposal, *, source: LinearIssueSnapshot, plan: LinearPlanSnapshot, target: LinearSplitTarget
+) -> tuple[SplitDefect, ...]:
+    if not isinstance(proposal, LinearSplitProposal):
+        raise TypeError(f"proposal must be a LinearSplitProposal, got {type(proposal).__name__}")
+    rerun = preview_linear_split(source, plan, target)
+    if rerun.proposal is None:
+        return rerun.defects
+    content_fingerprint = proposal_fingerprint(
+        binding=proposal.binding,
+        children=proposal.children,
+        blocker_edges=proposal.blocker_edges,
+        coverage=proposal.coverage,
+        source_split_depth=proposal.source_split_depth,
+        child_split_depth=proposal.child_split_depth,
+        split_max_depth=proposal.split_max_depth,
+        target=target,
+    )
+    if proposal.fingerprint != rerun.proposal.fingerprint or proposal.fingerprint != content_fingerprint:
+        return (SplitDefect("stale-proposal", "the proposal no longer matches its inputs", field="fingerprint"),)
+    return ()
