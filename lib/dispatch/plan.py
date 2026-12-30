@@ -70,6 +70,7 @@ from lib.pr_title import SOURCES_TABLE
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 if TYPE_CHECKING:
+    from lib.evidence.criteria import CriteriaEvidence
     from lib.feeder.template import IntakeTemplate
     from lib.orch_yml import Project
     from lib.split_coverage import Claim
@@ -1419,11 +1420,16 @@ def _child_owns(child: QaPlan | None, check_text: str, journey: str, owner_suffi
     return False
 
 
-def _unowned(ticket: TrackedTicket, plan: QaPlan, children: Collection[QaPlan | None]) -> tuple[QaCheck, str] | None:
+def _full_criteria(ticket: TrackedTicket) -> CriteriaEvidence:
     from lib.dispatch.detail import _ticket_criteria
+
+    return _ticket_criteria(ticket, full=True)
+
+
+def _unowned(ticket: TrackedTicket, plan: QaPlan, children: Collection[QaPlan | None]) -> tuple[QaCheck, str] | None:
     from lib.intent_snapshot import freeze
 
-    requirements = freeze(_ticket_criteria(ticket, full=True)).requirements
+    requirements = freeze(_full_criteria(ticket)).requirements
     suffixes = {req.ac: f" [id: {req.id}, owner: qa]" for req in requirements if req.owner == "qa"}
     for check in plan.checks:
         owner_suffix = suffixes.get(check.ac)
@@ -1499,9 +1505,7 @@ def _sha256(text: str) -> str:
 
 
 def _criteria_texts(ticket: TrackedTicket) -> list[str]:
-    from lib.dispatch.detail import _ticket_criteria
-
-    return [criterion.text for criterion in _ticket_criteria(ticket, full=True).criteria]
+    return [criterion.text for criterion in _full_criteria(ticket).criteria]
 
 
 def size_inputs(ticket: TrackedTicket, plan_comment_id: str, plan_text: str) -> dict[str, object]:
