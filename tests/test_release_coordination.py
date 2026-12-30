@@ -3,6 +3,7 @@ import socket
 import subprocess
 import traceback
 from dataclasses import fields, replace
+from itertools import product
 from typing import get_args
 
 import pytest
@@ -12,7 +13,9 @@ from lib.artifact_store import scan_public_text
 from lib.contract_packet import (
     VERSIONS, bind_private_record, check_binding, export_packet, generate_synthetic_example, verify_packet,
 )
-from lib.feeder.template import IntakeIssue
+from lib.factory_md import DEFAULT_BACKLOG_LABEL, FactoryConfig, FactoryContext
+from lib.feeder.runner import _Candidate, _in_backlog
+from lib.feeder.template import IntakeIssue, parse_intake
 from lib.feeder_gates import Progress, Ref, RefStatus
 from lib.orch_yml import Intake, OrchConfig, Project
 from lib.release_coordination import (
@@ -122,6 +125,11 @@ CONFIG = OrchConfig(
     poll_seconds=60, projects=(),
     trusted_logins={GITHUB_ACTOR: frozenset()}, trusted_linear_users={f"linear:{LINEAR_ACTOR}": frozenset()},
 )
+FACTORY = FactoryConfig(
+    base_branch="base-sentinel", tickets="github", builder_harness="builder-sentinel",
+    reviewer_harness="reviewer-sentinel", rounds_low=1, rounds_high=3, verify="verify-sentinel", ship="handoff",
+    skills=(),
+)
 
 
 def bind(consumer):
@@ -132,7 +140,7 @@ def bind(consumer):
 
 def side(consumer, project, receipt):
     return ReleaseSide(
-        consumer=consumer, project=project, config=CONFIG, record=bind(consumer), packet_text=PACKET,
+        consumer=consumer, project=project, config=CONFIG, factory=FACTORY, record=bind(consumer), packet_text=PACKET,
         evidence=EVIDENCE, receipt=receipt, policy=POLICY, dependency_evidence=GOOD,
     )
 
@@ -172,6 +180,11 @@ def with_receipt(tracker, /, **changes):
 
 def with_project(tracker, /, **changes):
     return replace(SIDES[tracker], project=replace(SIDES[tracker].project, **changes))
+
+
+def with_factory(tracker, /, **changes):
+    own = SIDES[tracker]
+    return replace(own, factory=replace(own.factory, **changes))
 
 
 def with_record(tracker, /, **changes):
@@ -252,7 +265,22 @@ NATIVE_CASES = [
     ("linear", with_project("linear", linear_project_ids=frozenset()), ("intake-disabled",)),
     ("github", with_receipt("github", labels=("bug",)), ("missing-intake-label",)),
     ("github", with_receipt("github", branch="factory/issue-732"), ("invalid-branch",)),
-    ("github", replace(GITHUB, tickets="linear"), ("intake-disabled",)),
+    ("github", with_factory("github", tickets="linear"), ("intake-disabled",)),
+    ("github", replace(
+        with_factory("github", mode="bootstrap"),
+        receipt=replace(GITHUB.receipt, labels=("factory:ready", DEFAULT_BACKLOG_LABEL.upper())),
+    ), ("in-backlog",)),
+    ("github", replace(
+        with_factory("github", mode="hardening", follow_up_backlog_label="later-sentinel"),
+        receipt=replace(GITHUB.receipt, labels=("factory:ready", "Later-Sentinel")),
+    ), ("in-backlog",)),
+    *(
+        (tracker, with_receipt(tracker, body=f"Target branch: {target}"), ("invalid-branch",))
+        for tracker, target in (
+            ("linear", "two words"), ("github", "two words"),
+            ("linear", LINEAR.receipt.branch), ("github", "factory/issue-731"),
+        )
+    ),
 ]
 ONE_SIDE_BLOCKED = SHARED_CASES + NATIVE_CASES
 
@@ -415,8 +443,12 @@ def bound_input_changes(own):
     yield "packet_text", replace(own, packet_text=PACKET + " ")
     yield "evidence", replace(own, evidence=b"changed")
     yield "consumer", replace(own, consumer=replace(own.consumer, key="9"))
-    yield "tickets", replace(own, tickets="github")
+    for name, value in {
+        "tickets": "changed", "base_branch": "changed", "mode": "bootstrap", "follow_up_backlog_label": "changed",
+    }.items():
+        yield f"factory.{name}", with_factory(own.consumer.tracker, **{name: value})
     yield "project.repo", replace(own, project=replace(own.project, repo="org/changed"))
+    yield "project.factory_ref", replace(own, project=replace(own.project, factory_ref="ref-changed"))
     yield "project.shared_repo", replace(own, project=replace(own.project, shared_repo=True))
     yield "linear_project_ids", replace(
         own, project=replace(own.project, linear_project_ids=own.project.linear_project_ids | {"changed"}),
@@ -558,6 +590,16 @@ CHANGES_AFTER_PREVIEW = [
     ),
     ("linear", with_receipt("linear", branch="sent-11-renamed"), ()),
     ("github", with_receipt("github", labels=("bug",)), ("missing-intake-label",)),
+    ("linear", with_project("linear", intake=replace(
+        LINEAR.project.intake, base_branches={LINEAR_PROJECT: "release"},
+    )), ()),
+    *(
+        case for tracker in SIDES for case in (
+            (tracker, with_project(tracker, factory_ref="release"), ()),
+            (tracker, with_factory(tracker, base_branch="release"), ()),
+            (tracker, with_receipt(tracker, body="Target branch: release"), ()),
+        )
+    ),
 ]
 
 
@@ -570,6 +612,75 @@ def test_change_between_preview_and_intake_blocks_affected_side(tracker, changed
     refused = ("changed-since-preview", *fresh_reasons)
     assert run_intake(shown, tracker, ACTIONS[1:], **{tracker: changed}) == (refused, [])
     assert run_intake(shown, other, ACTIONS[1:], **{tracker: changed}) == ((), APPLIED[other][1][1:])
+
+
+def renamed_consumer(tracker, key):
+    consumer = replace(SIDES[tracker].consumer, key=key)
+    branch = f"{key.lower()}-branch" if tracker == "linear" else None
+    return replace(with_receipt(tracker, key=key, branch=branch), consumer=consumer, record=bind(consumer))
+
+
+@pytest.mark.parametrize("tracker,key", [("linear", "SENT-12"), ("github", "732")])
+def test_replaced_peer_consumer_is_not_the_authorized_pair(tracker, key):
+    replaced = {tracker: renamed_consumer(tracker, key)}
+    assert preview(**replaced).linear.status == preview(**replaced).github.status == "ready"
+    assert run_intake(preview(), OTHER[tracker], **replaced) == (("preview-mismatch",), [])
+    assert run_intake(preview(), tracker, **replaced) == (("preview-mismatch", "changed-since-preview"), [])
+    for name in SIDES:
+        assert run_intake(preview(**replaced), name, **replaced)[0] == ()
+
+
+def test_base_change_that_keeps_the_resolved_base_still_applies():
+    pinned = with_receipt("github", body="Target branch: release")
+    moved = replace(pinned, project=replace(pinned.project, factory_ref="elsewhere"))
+    assert run_intake(preview(github=pinned), "github", github=moved) == APPLIED["github"]
+    mapped = with_project("linear", intake=replace(
+        LINEAR.project.intake, base_branches={LINEAR_PROJECT: FACTORY.base_branch, "other": "release"},
+    ))
+    assert run_intake(preview(), "linear", linear=mapped) == APPLIED["linear"]
+
+
+def test_base_and_backlog_match_the_native_feeder():
+    mapped = replace(LINEAR, project=replace(LINEAR.project, intake=replace(
+        LINEAR.project.intake, base_branches={LINEAR_PROJECT: "mapped"},
+    )))
+    seen = set()
+    for own, target, factory_ref, mode, label in product(
+        (LINEAR, mapped, GITHUB), ("none", "Target branch: release", "Target branch: default"), (None, "ref"),
+        (None, "bootstrap", "hardening"), ("bug", DEFAULT_BACKLOG_LABEL.upper()),
+    ):
+        own = replace(
+            own, project=replace(own.project, factory_ref=factory_ref), factory=replace(FACTORY, mode=mode),
+            receipt=replace(own.receipt, body=target, labels=("factory:ready", label)),
+        )
+        context = FactoryContext(own.factory, "")
+        native = _Candidate(own.project, context, own.receipt, template=parse_intake(target, own.receipt.labels))
+        held, tracker = _in_backlog(context, own.receipt), own.consumer.tracker
+        assert release_coordination._base_branch(own) == native.base
+        assert getattr(preview(**{tracker: own}), tracker).reasons == (("in-backlog",) if held else ())
+        seen.add((native.base, held))
+    assert seen == {
+        *((base, False) for base in ("base-sentinel", "ref", "mapped", "release")),
+        *((base, True) for base in ("base-sentinel", "ref", "release")),
+    }
+
+
+@pytest.mark.parametrize("mode", ["bootstrap", "hardening"])
+def test_backlog_label_holds_only_github_intake_in_a_mode(mode):
+    labels = ("factory:ready", DEFAULT_BACKLOG_LABEL)
+    for tracker in SIDES:
+        unset = with_receipt(tracker, labels=labels)
+        in_mode = replace(with_factory(tracker, mode=mode), receipt=unset.receipt)
+        assert run_intake(preview(**{tracker: unset}), tracker, **{tracker: unset}) == APPLIED[tracker]
+        held = tracker == "github"
+        assert run_intake(preview(**{tracker: in_mode}), tracker, **{tracker: in_mode}) == (
+            (("preview-waits", "in-backlog"), []) if held else APPLIED[tracker]
+        )
+        assert run_intake(preview(**{tracker: unset}), tracker, **{tracker: in_mode}) == (
+            ("changed-since-preview", *(("in-backlog",) if held else ())), [],
+        )
+        unlabelled = with_factory(tracker, mode=mode)
+        assert run_intake(preview(**{tracker: unlabelled}), tracker, **{tracker: unlabelled}) == APPLIED[tracker]
 
 
 @pytest.mark.parametrize("tracker", SIDES)
@@ -599,6 +710,11 @@ def test_blocker_status_is_read_again_at_intake(tracker):
     ("linear", with_receipt("linear", branch="sent-99-other"), "invalid-branch"),
     ("github", with_receipt("github", branch="factory/issue-732"), "invalid-branch"),
     ("github", with_receipt("github", labels=("bug",)), "missing-intake-label"),
+    ("github", replace(
+        with_factory("github", mode="bootstrap"),
+        receipt=replace(GITHUB.receipt, labels=("factory:ready", DEFAULT_BACKLOG_LABEL)),
+    ), "in-backlog"),
+    *((name, with_receipt(name, body="Target branch: two words"), "invalid-branch") for name in SIDES),
 ])
 def test_native_rules_refuse_untrusted_actor_wrong_project_assignee_branch_label(tracker, changed, native):
     for shown, first in ((preview(), "changed-since-preview"), (preview(**{tracker: changed}), "preview-waits")):
