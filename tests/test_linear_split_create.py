@@ -1241,6 +1241,8 @@ def _create_fixture(
     target_child_state: str | None = "Backlog",
     target_child_state_type: str | None = "backlog",
     labels: tuple[str, ...] = ("Bug", "risk: high"),
+    part1_depends: str = "none",
+    part2_depends: str = "part 1",
 ) -> tuple[dict[str, Any], dict[str, Any], LinearSplitTarget, LinearSplitProposal, LinearSplitDecision, Approvals]:
     source_reply = copy.deepcopy(SOURCE_REPLY)
     source_reply["issue"]["description"] = (
@@ -1258,8 +1260,8 @@ def _create_fixture(
         source_reply["issue"]["assignee"] = assignee
     source_reply["comment"]["body"] = (
         "Estimate: 500\n\n## Proposed split\n\n"
-        "### Part 1: Export\nEstimate: 250\nDepends on: none\n- ac-1: Export [req:o1 proof:unit]\n\n"
-        "### Part 2: Docs\nEstimate: 250\nDepends on: part 1\n- ac-2: Docs [req:o2 proof:docs]\n"
+        f"### Part 1: Export\nEstimate: 250\nDepends on: {part1_depends}\n- ac-1: Export [req:o1 proof:unit]\n\n"
+        f"### Part 2: Docs\nEstimate: 250\nDepends on: {part2_depends}\n- ac-2: Docs [req:o2 proof:docs]\n"
     )
     scope_reply = copy.deepcopy(SCOPE_REPLY)
     scope_reply["team"]["states"] = _page(
@@ -1336,6 +1338,21 @@ def _child_node(
 
 def _mutations(source: FakeSource) -> list[dict[str, Any]]:
     return [doc for doc in source.documents if doc["query"].lstrip().startswith("mutation")]
+
+
+def _issue_creates(source: FakeSource) -> list[dict[str, Any]]:
+    return [doc for doc in source.documents if doc["query"] == LINEAR_ISSUE_CREATE_MUTATION]
+
+
+def _blocks_reply(issue_id: str, *blocker_ids: str) -> dict[str, Any]:
+    return {"issue": {"id": issue_id, "inverseRelations": _page(*map(_blocker, blocker_ids))}}
+
+
+def _relation_reply(relation_id: str, blocker_id: str, blocked_id: str) -> dict[str, Any]:
+    relation = {
+        "id": relation_id, "type": "blocks", "issue": {"id": blocker_id}, "relatedIssue": {"id": blocked_id},
+    }
+    return {"issueRelationCreate": {"success": True, "issueRelation": relation}}
 
 
 def test_created_child_and_create_result_are_frozen_and_validate_fields() -> None:
@@ -1524,6 +1541,9 @@ def test_create_writes_children_in_scope_and_uses_returned_branch_verbatim() -> 
         scope_reply,
         {"issues": _page(part1_node)},
         {"issueCreate": {"success": True, "issue": part2_node}},
+        _blocks_reply("child-2"),
+        source_reply,
+        _relation_reply("relation-1", "child-1", "child-2"),
     )
     result = create_linear_split_children(
         proposal,
@@ -1536,7 +1556,7 @@ def test_create_writes_children_in_scope_and_uses_returned_branch_verbatim() -> 
 
     assert result.ok is True
     assert result.stopped is None
-    assert result.relations_added == ()
+    assert result.relations_added == ("relation-1",)
     assert proposal.fingerprint == original_fingerprint
     assert result.children == (
         CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export-Model", adopted=False),
@@ -1554,8 +1574,12 @@ def test_create_writes_children_in_scope_and_uses_returned_branch_verbatim() -> 
         LINEAR_TEAM_SCOPE_QUERY,
         LINEAR_SPLIT_CHILDREN_QUERY,
         LINEAR_ISSUE_CREATE_MUTATION,
+        LINEAR_BLOCKS_QUERY,
+        LINEAR_SPLIT_SOURCE_QUERY,
+        LINEAR_ISSUE_RELATION_CREATE_MUTATION,
     ]
-    creates = _mutations(fake)
+    assert _mutations(fake)[-1]["variables"] == {"issueId": "child-1", "relatedIssueId": "child-2"}
+    creates = _issue_creates(fake)
     assert len(creates) == 2
     for idx, (doc, spec) in enumerate(zip(creates, proposal.children, strict=True)):
         expected_marker = child_marker(proposal.binding.issue_id, proposal.fingerprint, spec.part_id)
@@ -1588,6 +1612,9 @@ def test_create_allows_unassigned_children_when_project_has_no_taker_filter() ->
         scope_reply,
         {"issues": _page(part1_node)},
         {"issueCreate": {"success": True, "issue": part2_node}},
+        _blocks_reply("child-2"),
+        source_reply,
+        _relation_reply("relation-1", "child-1", "child-2"),
     )
     result = create_linear_split_children(
         proposal,
@@ -1598,8 +1625,9 @@ def test_create_allows_unassigned_children_when_project_has_no_taker_filter() ->
         activate=True,
     )
     assert result.ok is True
-    assert [doc["variables"]["input"]["assigneeId"] for doc in _mutations(fake)] == [None, None]
-    assert [doc["variables"]["input"]["labelIds"] for doc in _mutations(fake)] == [[], []]
+    assert result.relations_added == ("relation-1",)
+    assert [doc["variables"]["input"]["assigneeId"] for doc in _issue_creates(fake)] == [None, None]
+    assert [doc["variables"]["input"]["labelIds"] for doc in _issue_creates(fake)] == [[], []]
 
 
 @pytest.mark.parametrize(
@@ -1775,6 +1803,9 @@ def test_create_unconfirmed_write_reconciles_once_without_retry() -> None:
         scope_reply,
         {"issues": _page(part1_node)},
         {"issueCreate": {"success": True, "issue": part2_node}},
+        _blocks_reply("child-2"),
+        source_reply,
+        _relation_reply("relation-1", "child-1", "child-2"),
     )
     res_settled = create_linear_split_children(
         proposal,
@@ -1790,7 +1821,9 @@ def test_create_unconfirmed_write_reconciles_once_without_retry() -> None:
         CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export", adopted=True),
         CreatedLinearChild("part-2", "child-2", "AUT-12", "Max/AUT-12-Docs", adopted=False),
     )
-    assert len(_mutations(fake_settled)) == 2
+    assert res_settled.relations_added == ("relation-1",)
+    assert len(_issue_creates(fake_settled)) == 2
+    assert len(_mutations(fake_settled)) == 3
 
     drifted_part1 = _child_node(proposal, 0, issue_id="child-99", identifier="AUT-11", branch="Max/AUT-11-Export")
     fake_drift = FakeSource(
@@ -1873,6 +1906,9 @@ def test_reconcile_adopts_existing_children_before_retry() -> None:
         scope_reply,
         {"issues": _page(prose_mention, part1_node)},
         {"issueCreate": {"success": True, "issue": part2_node}},
+        _blocks_reply("child-2"),
+        source_reply,
+        _relation_reply("relation-1", "child-1", "child-2"),
     )
     first_result = create_linear_split_children(
         proposal,
@@ -1888,11 +1924,13 @@ def test_reconcile_adopts_existing_children_before_retry() -> None:
         CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export", adopted=True),
         CreatedLinearChild("part-2", "child-2", "AUT-12", "Max/AUT-12-Docs", adopted=False),
     )
-    creates = _mutations(fake_retry)
+    assert first_result.relations_added == ("relation-1",)
+    creates = _issue_creates(fake_retry)
     assert len(creates) == 1
+    assert len(_mutations(fake_retry)) == 2
     assert creates[0]["variables"]["input"]["title"] == proposal.children[1].title
 
-    fake_complete = FakeSource({"issues": _page(part2_node, part1_node)})
+    fake_complete = FakeSource({"issues": _page(part2_node, part1_node)}, _blocks_reply("child-2", "child-1"))
     second_result = create_linear_split_children(
         proposal,
         decision,
@@ -1907,7 +1945,8 @@ def test_reconcile_adopts_existing_children_before_retry() -> None:
         CreatedLinearChild("part-1", "child-1", "AUT-11", "Max/AUT-11-Export", adopted=True),
         CreatedLinearChild("part-2", "child-2", "AUT-12", "Max/AUT-12-Docs", adopted=True),
     )
-    assert [doc["query"] for doc in fake_complete.documents] == [LINEAR_SPLIT_CHILDREN_QUERY]
+    assert second_result.relations_added == ()
+    assert [doc["query"] for doc in fake_complete.documents] == [LINEAR_SPLIT_CHILDREN_QUERY, LINEAR_BLOCKS_QUERY]
     assert _mutations(fake_complete) == []
 
     m1 = child_marker(proposal.binding.issue_id, proposal.fingerprint, "part-1")
@@ -2011,6 +2050,19 @@ def test_reconcile_adopts_existing_children_before_retry() -> None:
         assert _mutations(fake_bad) == []
 
 
+def _stored_blocks(relations: list[list[str]], variables: dict[str, Any]) -> dict[str, Any]:
+    issue_id = variables["issue"]
+    return {"data": _blocks_reply(issue_id, *(blocker for blocker, blocked in relations if blocked == issue_id))}
+
+
+def _store_relation(relations: list[list[str]], variables: dict[str, Any]) -> dict[str, Any]:
+    edge = [variables["issueId"], variables["relatedIssueId"]]
+    if edge in relations:
+        return {"data": None, "errors": [{"message": "relation already exists"}]}
+    relations.append(edge)
+    return {"data": _relation_reply(f"relation-{len(relations)}", *edge)}
+
+
 class _SharedLinearSplitStore:
     def __init__(
         self,
@@ -2023,6 +2075,8 @@ class _SharedLinearSplitStore:
         on_after_children_query: Callable[[dict[str, Any]], None] | None = None,
         unconfirm_parts: set[str] | None = None,
         refuse_once_parts: set[str] | None = None,
+        external_issue: dict[str, str] | None = None,
+        unconfirm_relations: bool = False,
     ) -> None:
         self.source_reply = source_reply
         self.scope_reply = scope_reply
@@ -2032,6 +2086,10 @@ class _SharedLinearSplitStore:
         self.on_after_children_query = on_after_children_query
         self.unconfirm_parts = set() if unconfirm_parts is None else set(unconfirm_parts)
         self.refuse_once_parts = set() if refuse_once_parts is None else set(refuse_once_parts)
+        self.external_issue = external_issue
+        self.unconfirm_relations = unconfirm_relations
+        self.queries: list[str] = []
+        self.relations: list[list[str]] = []
         self.issues: list[dict[str, Any]] = []
         self.created_parts: list[str] = []
         self._next_number = 10
@@ -2039,6 +2097,7 @@ class _SharedLinearSplitStore:
 
     def _linear_request(self, document: dict[str, Any]) -> Any:
         query = document["query"]
+        self.queries.append(query)
         if self.on_before_query is not None:
             self.on_before_query(query)
         if query == LINEAR_SPLIT_CHILDREN_QUERY:
@@ -2084,6 +2143,17 @@ class _SharedLinearSplitStore:
             if should_unconfirm:
                 raise TimeoutError(f"delayed-timeout-{part_id}")
             return {"data": {"issueCreate": {"success": True, "issue": node}}}
+        if query == LINEAR_ISSUE_ID_QUERY:
+            return {"data": {"issue": self.external_issue}}
+        if query == LINEAR_BLOCKS_QUERY:
+            with self._lock:
+                return _stored_blocks(self.relations, document["variables"])
+        if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+            with self._lock:
+                reply = _store_relation(self.relations, document["variables"])
+            if self.unconfirm_relations:
+                raise TimeoutError("secret-echo-relation")
+            return reply
         raise AssertionError(f"unexpected query: {query}")
 
 
@@ -2223,6 +2293,7 @@ def test_reconcile_adopts_children_created_by_overlapping_calls() -> None:
     )
     assert len(timeout_retry_results) == 1
     assert timeout_store.created_parts == ["part-1", "part-2"]
+    assert timeout_store.relations == [["child-10", "child-11"]]
     assert timeout_original.ok is True
     assert timeout_original.children == (
         CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
@@ -2292,6 +2363,7 @@ def test_delayed_lookup_and_concurrent_writers_do_not_duplicate_parts() -> None:
     assert len(delayed_retry_results) == 1
     delayed_retry = delayed_retry_results[0]
     assert delayed_store.created_parts == ["part-1", "part-2"]
+    assert delayed_store.relations == [["child-10", "child-11"]]
     assert delayed_retry.ok is True
     assert delayed_retry.children == (
         CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
@@ -2420,6 +2492,7 @@ def test_delayed_lookup_and_concurrent_writers_do_not_duplicate_parts() -> None:
     assert not worker.is_alive()
     assert len(threaded_original_holder) == 1
     assert threaded_store.created_parts == ["part-1", "part-2"]
+    assert threaded_store.relations == [["child-10", "child-11"]]
     assert threaded_retry.ok is True
     assert threaded_original_holder[0].ok is True
     assert threaded_original_holder[0].children == (
@@ -2472,6 +2545,7 @@ def test_delayed_lookup_and_concurrent_writers_do_not_duplicate_parts() -> None:
 
     assert len(race_results) == 2
     assert barrier_store.created_parts == ["part-1", "part-2"]
+    assert barrier_store.relations == [["child-10", "child-11"]]
     assert any(res.ok for res in race_results)
     for res in race_results:
         if not res.ok:
@@ -2692,6 +2766,18 @@ class _JsonFileLinearSplitStore:
                 finally:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
             return {"data": {"issueCreate": {"success": True, "issue": node}}}
+        if query == LINEAR_BLOCKS_QUERY:
+            return _stored_blocks(self._read_store().get("relations", []), document["variables"])
+        if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+            with open(self.lock_path, "a+", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    data = json.loads(self.store_path.read_text(encoding="utf-8"))
+                    reply = _store_relation(data.setdefault("relations", []), document["variables"])
+                    self.store_path.write_text(json.dumps(data), encoding="utf-8")
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            return reply
         raise AssertionError(f"unexpected query: {query}")
 
 
@@ -2823,6 +2909,7 @@ def test_two_process_delayed_lookup_and_inflight_do_not_duplicate_parts(tmp_path
     store_after = json.loads(store_path.read_text(encoding="utf-8"))
     assert store_after["created_parts"] == ["part-1", "part-2"]
     assert [node["identifier"] for node in store_after["issues"]] == ["AUT-10", "AUT-11"]
+    assert store_after["relations"] == [["child-10", "child-11"]]
     assert result_b == {
         "ok": True,
         "stopped_code": None,
@@ -2888,6 +2975,7 @@ def test_two_process_delayed_lookup_and_inflight_do_not_duplicate_parts(tmp_path
     result_inf_a = json.loads(result_inf_a_path.read_text(encoding="utf-8"))
     inflight_after = json.loads(inflight_store_path.read_text(encoding="utf-8"))
     assert inflight_after["created_parts"] == ["part-1", "part-2"]
+    assert inflight_after["relations"] == [["child-10", "child-11"]]
     assert result_inf_b["ok"] is False
     assert (result_inf_b["stopped_code"], result_inf_b["stopped_part_id"]) == ("concurrent-child-create", "part-2")
     assert result_inf_a["ok"] is True
@@ -3064,3 +3152,296 @@ def test_coordination_fails_closed_when_lock_directory_is_unsafe(
     assert result.stopped is not None
     assert (result.stopped.code, result.stopped.part_id) == ("coordination-lock-failed", "part-1")
     assert store.created_parts == []
+
+
+EXTERNAL_BLOCKER = {"id": "ext-5", "identifier": "AUT-5"}
+BLOCKER_PHASE_QUERIES = {LINEAR_ISSUE_ID_QUERY, LINEAR_BLOCKS_QUERY, LINEAR_ISSUE_RELATION_CREATE_MUTATION}
+
+
+def _blocker_run(
+    client_type: type[LinearIntakeClient] = LinearIntakeClient, **hooks: Any
+) -> tuple[_SharedLinearSplitStore, Callable[[], LinearSplitCreateResult]]:
+    fixture = _create_fixture(part2_depends="part 1, AUT-5")
+    assert [(edge.blocker_part_id, edge.blocker_issue_key) for edge in fixture[3].blocker_edges] == [
+        ("part-1", None), (None, "AUT-5"),
+    ]
+    return _fixture_run(fixture, client_type, **{"external_issue": EXTERNAL_BLOCKER, **hooks})
+
+
+def _fixture_run(
+    fixture: tuple[Any, ...], client_type: type[LinearIntakeClient] = LinearIntakeClient, **hooks: Any
+) -> tuple[_SharedLinearSplitStore, Callable[[], LinearSplitCreateResult]]:
+    source_reply, scope_reply, target, proposal, decision, approvals = fixture
+    store = _SharedLinearSplitStore(source_reply, scope_reply, **hooks)
+
+    def run() -> LinearSplitCreateResult:
+        store.queries.clear()
+        return create_linear_split_children(
+            proposal, decision, client=client_type(store, REPOS), target=target, approvals=approvals, activate=True
+        )
+
+    return store, run
+
+
+def _raise_on(query: str, exc: BaseException, *, hit: int = 1) -> Callable[[str], None]:
+    seen = 0
+
+    def hook(sent: str) -> None:
+        nonlocal seen
+        seen += sent == query
+        if sent == query and seen == hit:
+            raise exc
+
+    return hook
+
+
+def _assert_blocker_stop(result: LinearSplitCreateResult, code: str) -> SplitDefect:
+    assert [child.part_id for child in result.children] == ["part-1", "part-2"]
+    assert result.stopped is not None and result.stopped.code == code
+    assert "secret-echo" not in result.stopped.message
+    return result.stopped
+
+
+def test_blockers_added_once_after_all_endpoints_known() -> None:
+    store, run = _blocker_run()
+
+    first = run()
+
+    assert first.ok is True
+    assert first.relations_added == ("relation-1", "relation-2")
+    assert store.relations == [["child-10", "child-11"], ["ext-5", "child-11"]]
+    last_create = max(i for i, query in enumerate(store.queries) if query == LINEAR_ISSUE_CREATE_MUTATION)
+    assert BLOCKER_PHASE_QUERIES.isdisjoint(store.queries[:last_create])
+    assert store.queries[last_create + 1 :] == [
+        LINEAR_ISSUE_ID_QUERY,
+        LINEAR_BLOCKS_QUERY,
+        LINEAR_SPLIT_SOURCE_QUERY,
+        LINEAR_ISSUE_RELATION_CREATE_MUTATION,
+        LINEAR_SPLIT_SOURCE_QUERY,
+        LINEAR_ISSUE_RELATION_CREATE_MUTATION,
+    ]
+
+    rerun = run()
+    assert rerun.ok is True and rerun.relations_added == ()
+    assert store.queries == [LINEAR_SPLIT_CHILDREN_QUERY, LINEAR_ISSUE_ID_QUERY, LINEAR_BLOCKS_QUERY]
+
+    store.relations.remove(["ext-5", "child-11"])
+    partial = run()
+    assert partial.ok is True and partial.relations_added == ("relation-2",)
+    assert store.queries[3:] == [LINEAR_SPLIT_SOURCE_QUERY, LINEAR_ISSUE_RELATION_CREATE_MUTATION]
+    assert store.relations == [["child-10", "child-11"], ["ext-5", "child-11"]]
+
+
+def test_blockers_skip_an_external_key_naming_a_blocker_already_added() -> None:
+    store, run = _blocker_run(external_issue={"id": "child-10", "identifier": "AUT-5"})
+    result = run()
+    assert result.ok is True and result.relations_added == ("relation-1",)
+    assert store.relations == [["child-10", "child-11"]]
+
+
+@pytest.mark.parametrize(
+    ("external_issue", "code"),
+    [
+        (None, "unresolved-external-blocker"),
+        ({"id": "ext-6", "identifier": "AUT-6"}, "unresolved-external-blocker"),
+        ({"id": "child-11", "identifier": "AUT-5"}, "self-blocker-edge"),
+    ],
+    ids=["unresolved", "mismatched", "resolves-to-blocked-child"],
+)
+def test_blockers_stop_before_any_blocks_read_on_a_bad_external_key(
+    external_issue: dict[str, str] | None, code: str
+) -> None:
+    store, run = _blocker_run(external_issue=external_issue)
+    result = run()
+    _assert_blocker_stop(result, code)
+    assert result.relations_added == ()
+    assert store.queries.count(LINEAR_ISSUE_ID_QUERY) == 1
+    assert LINEAR_BLOCKS_QUERY not in store.queries
+    assert LINEAR_ISSUE_RELATION_CREATE_MUTATION not in store.queries
+
+
+@pytest.mark.parametrize("blocks", [None, "child-10", ["child-10", " "], [" child-10"], [7]])
+def test_blockers_stop_on_malformed_existing_blocks(blocks: Any) -> None:
+    class Client(LinearIntakeClient):
+        def linear_blocks(self, issue_id: str) -> Any:
+            return blocks
+
+    store, run = _blocker_run(Client)
+    defect = _assert_blocker_stop(run(), "blocks-read-failed")
+    assert (defect.part_id, defect.field) == ("part-2", "blocker_edges")
+    assert store.relations == []
+
+
+def test_blockers_stop_when_existing_blocks_cannot_be_read() -> None:
+    store, run = _blocker_run(on_before_query=_raise_on(LINEAR_BLOCKS_QUERY, RuntimeError("secret-echo-blocks")))
+    _assert_blocker_stop(run(), "blocks-read-failed")
+    assert LINEAR_ISSUE_RELATION_CREATE_MUTATION not in store.queries
+
+
+@pytest.mark.parametrize(
+    ("field", "edit", "code"),
+    [
+        ("description", lambda text: f"{text}\nExtra.\n", "stale-proposal"),
+        ("updatedAt", lambda _: "2026-12-29T12:10:00.000Z", "source-updated-after-plan"),
+    ],
+    ids=["description", "updated-at"],
+)
+def test_blockers_recheck_freshness_before_each_relation_write(
+    field: str, edit: Callable[[str], str], code: str
+) -> None:
+    def edit_source(query: str) -> None:
+        if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+            current = store.source_reply["issue"][field]
+            store.source_reply = _changed(store.source_reply, f"issue.{field}", edit(current))
+
+    store, run = _blocker_run(on_before_query=edit_source)
+    result = run()
+    _assert_blocker_stop(result, code)
+    assert result.relations_added == ("relation-1",)
+    assert store.relations == [["child-10", "child-11"]]
+    assert store.queries[-1] == LINEAR_SPLIT_SOURCE_QUERY
+
+
+def test_blockers_stop_on_a_refused_relation_write() -> None:
+    refusal = ForeignTicketError("not written to AUT-10: foreign")
+    store, run = _blocker_run(on_before_query=_raise_on(LINEAR_ISSUE_RELATION_CREATE_MUTATION, refusal))
+    result = run()
+    defect = _assert_blocker_stop(result, "write-refused")
+    assert (defect.part_id, defect.field) == ("part-2", "blocker_edges")
+    assert result.relations_added == () and store.relations == []
+    assert store.queries[-1] == LINEAR_ISSUE_RELATION_CREATE_MUTATION
+
+
+@pytest.mark.parametrize("failed_reconcile", [False, True], ids=["absent", "reconcile-read-failed"])
+def test_blockers_stop_on_an_unsettled_relation_write_without_retry(failed_reconcile: bool) -> None:
+    fail_write = _raise_on(LINEAR_ISSUE_RELATION_CREATE_MUTATION, TimeoutError("secret-echo-write"))
+    fail_read = _raise_on(LINEAR_BLOCKS_QUERY, RuntimeError("secret-echo-read"), hit=2)
+
+    def hook(query: str) -> None:
+        fail_write(query)
+        if failed_reconcile:
+            fail_read(query)
+
+    store, run = _blocker_run(on_before_query=hook)
+    result = run()
+    defect = _assert_blocker_stop(result, "write-unconfirmed")
+    assert "TimeoutError" in defect.message
+    assert result.relations_added == ()
+    assert store.queries[-2:] == [LINEAR_ISSUE_RELATION_CREATE_MUTATION, LINEAR_BLOCKS_QUERY]
+    assert store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == 1
+
+
+def test_blockers_settle_an_unconfirmed_relation_found_on_reconcile() -> None:
+    store, run = _blocker_run(unconfirm_relations=True)
+    result = run()
+    assert result.ok is True and result.relations_added == ()
+    assert store.relations == [["child-10", "child-11"], ["ext-5", "child-11"]]
+    assert store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == 2
+
+
+def _remove_before_reconcile(store: _SharedLinearSplitStore, relation: list[str]) -> Callable[[str], None]:
+    reads = 0
+
+    def hook(query: str) -> None:
+        nonlocal reads
+        reads += query == LINEAR_BLOCKS_QUERY
+        if query == LINEAR_BLOCKS_QUERY and reads == 2:
+            store.relations.remove(relation)
+
+    return hook
+
+
+@pytest.mark.parametrize("already_present", [True, False], ids=["pending-skip", "confirmed-write"])
+def test_blockers_stop_when_reconcile_shows_a_required_blocker_gone(already_present: bool) -> None:
+    store, run = _blocker_run()
+    if already_present:
+        assert run().ok is True
+        store.relations.remove(["child-10", "child-11"])
+        gone, unconfirmed_write = ["ext-5", "child-11"], 1
+    else:
+        gone, unconfirmed_write = ["child-10", "child-11"], 2
+    remove = _remove_before_reconcile(store, gone)
+
+    def hook(query: str) -> None:
+        remove(query)
+        store.unconfirm_relations = store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == unconfirmed_write
+
+    store.on_before_query = hook
+    drifted = run()
+    defect = _assert_blocker_stop(drifted, "reconcile-drift")
+    assert (defect.part_id, defect.field) == ("part-2", "blocker_edges")
+    assert store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == unconfirmed_write
+    assert gone not in store.relations
+
+    store.on_before_query, store.unconfirm_relations = None, False
+    assert run().ok is True
+    assert sorted(store.relations) == [["child-10", "child-11"], ["ext-5", "child-11"]]
+
+
+def test_blockers_ignore_an_unrelated_blocker_gone_on_reconcile() -> None:
+    store, run = _blocker_run(unconfirm_relations=True)
+    store.relations.append(["other-1", "child-11"])
+    store.on_before_query = _remove_before_reconcile(store, ["other-1", "child-11"])
+    assert run().ok is True
+    assert store.relations == [["child-10", "child-11"], ["ext-5", "child-11"]]
+
+
+@pytest.mark.parametrize(
+    ("part1_depends", "part2_depends", "relations"),
+    [
+        ("AUT-12", "part 1", None),
+        ("AUT-12", "AUT-11", None),
+        ("AUT-12", "AUT-5", [["child-12", "child-11"], ["ext-5", "child-12"]]),
+    ],
+    ids=["part-and-key-cycle", "key-cycle", "acyclic"],
+)
+def test_blockers_stop_before_any_relation_write_on_a_cycle_among_resolved_children(
+    part1_depends: str, part2_depends: str, relations: list[list[str]] | None
+) -> None:
+    class Client(LinearIntakeClient):
+        def linear_issue_id(self, key: str) -> Any:
+            return next((issue for issue in [*store.issues, EXTERNAL_BLOCKER] if issue["identifier"] == key), None)
+
+    store, run = _fixture_run(_create_fixture(part1_depends=part1_depends, part2_depends=part2_depends), Client)
+    store._next_number = 11
+    result = run()
+    assert [child.identifier for child in result.children] == ["AUT-11", "AUT-12"]
+    if relations is not None:
+        assert result.ok is True and store.relations == relations
+        return
+    defect = _assert_blocker_stop(result, "dependency-cycle")
+    assert defect.field == "blocker_edges"
+    assert "part-1" in defect.message and "part-2" in defect.message
+    assert result.relations_added == () and store.relations == []
+    assert {LINEAR_BLOCKS_QUERY, LINEAR_ISSUE_RELATION_CREATE_MUTATION}.isdisjoint(store.queries)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "code"),
+    [
+        (ForeignTicketError("secret-echo-foreign"), "write-refused"),
+        (RuntimeError("secret-echo-raised"), "write-unconfirmed"),
+        (" ", "write-unconfirmed"),
+        (None, "write-unconfirmed"),
+    ],
+)
+def test_blockers_classify_raised_and_unexpected_client_outcomes(outcome: Any, code: str) -> None:
+    calls: list[tuple[str, str]] = []
+
+    class Client(LinearIntakeClient):
+        def create_linear_blocks(self, blocker_id: str, blocked_id: str) -> Any:
+            calls.append((blocker_id, blocked_id))
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    _, run = _blocker_run(Client)
+    _assert_blocker_stop(run(), code)
+    assert calls == [("child-10", "child-11")]
+
+
+@pytest.mark.parametrize("query", sorted(BLOCKER_PHASE_QUERIES))
+def test_blockers_propagate_base_exceptions(query: str) -> None:
+    _, run = _blocker_run(on_before_query=_raise_on(query, KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        run()
