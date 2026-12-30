@@ -1175,10 +1175,11 @@ concurrent writers and a kill during the write.
 
 ## Read a dashboard route probe
 
-The [route probe](../lib/commands/route_probe.py) reports HTTP 200 as
-`http_200` and other 2xx responses as `http_2xx`. A successful CLI exit means
-every configured route returned a complete 2xx response. Only a 200 can yield
-a `valid_read` from `classify()`. Check freshness separately for each vantage.
+The [route probe](../lib/commands/route_probe.py) prints one classified row for
+each vantage, then `remote_availability`. Exit 0 means the remote route is
+`available` and every configured route gave a fresh `valid_read`; only an HTTP
+200 can. Exit 1 means a route fell short, and exit 2 means there is no result.
+A local 401, or any run without a remote route, reports `unverified` and exits 1.
 The [probe tests](../tests/test_route_probe.py) cover stale poller reports,
 clock skew and the 180-second age limit.
 
