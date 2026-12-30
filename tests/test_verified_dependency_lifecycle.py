@@ -1,5 +1,8 @@
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -19,7 +22,7 @@ from lib.dispatcher import Dispatcher, ReviewShipper
 from lib.factory_md import HoldConfig
 from lib.feeder import Feeder, runner
 from lib.feeder.runner import VerifiedPins
-from lib.feeder_gates import Progress, Ref, RefStatus
+from lib.feeder_gates import Progress, Ref, RefStatus, blocker_waits
 from lib.queue import JobRequest, SQLiteJobQueue, factory_review_evidence
 from lib.verified_dependency import (
     CheckSnapshot,
@@ -644,6 +647,7 @@ class Intake:
         self.factory_md = factory_md or {"linear": LINEAR_FACTORY_MD, "github": FACTORY_MD}[tracker]
         self.reads = []
         self.logs = []
+        self.comments = [APPROVAL]
         self.change = lambda evidence: evidence
         factory = Factory(self.db)
         factory.job("build", "claude", "c-ready")
@@ -660,7 +664,7 @@ class Intake:
         self.reads.append(pair)
         self.now[0] += 1
         pull_request = replace(PR, read=ReadEnvelope(read_at=self.now[0]))
-        return self.change(evidence_for(self.queue, "TEAM-7", pull_request, [APPROVAL]))
+        return self.change(evidence_for(self.queue, "TEAM-7", pull_request, self.comments))
 
     def feeder(self, pins):
         orch = {
@@ -1247,9 +1251,14 @@ def without_approval(evidence):
     return replace(evidence, reviews=replace(evidence.reviews, reviews=()))
 
 
-def failed_ci(evidence):
-    (check,) = evidence.checks.checks
-    return replace(evidence, checks=replace(evidence.checks, checks=(replace(check, conclusion="failure"),)))
+def with_check(**changes):
+    def change(evidence):
+        (check,) = evidence.checks.checks
+        return replace(evidence, checks=replace(evidence.checks, checks=(replace(check, **changes),)))
+    return change
+
+
+failed_ci = with_check(conclusion="failure")
 
 
 def approved_at(head):
@@ -1266,29 +1275,31 @@ def approved_at(head):
 
 
 class PinnedConsumer:
-    """TEAM-10 fed on a fresh pin, built and reviewed, its APPROVE not yet processed."""
-
-    def __init__(self, tmp_path, *, hold=None, ship="merge"):
-        self.intake = intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    def __init__(self, tmp_path, *others, hold=None, ship="merge", reviewed=True):
+        self.intake = intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"), *others)
         assert intake.enroll() == ["TEAM-10"]
         self.actions = FakeReviewActions()
         self.feeder = intake.feeder(VerifiedPins(PINNED, intake.read))
         self.dispatcher = Dispatcher(
-            intake.db, intake.queue, trusted_logins=TRUSTED_LOGINS, review_actions=self.actions,
-            grok_delivery=FakeGrokDelivery(), feeder=self.feeder,
+            intake.db, intake.queue,
+            trusted_logins={**TRUSTED_LOGINS, "linear": {"linear:max-linear-id": {"grok-bot"}}},
+            review_actions=self.actions, grok_delivery=FakeGrokDelivery(), feeder=self.feeder,
         )
-        self.factory = replace(factory_config(ship=ship), hold=hold)
+        self.factory = replace(factory_config(ship=ship), hold=hold, base_branch="dev")
         self.approve = comment(
             "approve-1", VERDICT.format(round=1, head=CONSUMER_HEAD, verdict="APPROVE", risk="high"),
             author="codex-login", created_at=NOW + 20,
         )
-        build = JobRequest("org/repo", "TEAM-10", "build", "claude", "go-1", 60)
-        intake.queue.enqueue(build, dedupe_key="build-10")
+        self.process(*(replace(post, author=f"linear:{post.author}") for post in intake.linear.posted["uuid-TEAM-10"]))
+        self.upstream = self.upstream_writes()
+        if reviewed:
+            self.build_and_review()
+
+    def build_and_review(self):
         self.finish("claude", "ready-1")
         self.process(comment("ready-1", READY.format(head=CONSUMER_HEAD), author="claude-login"))
         self.finish("codex", "approve-1")
         self.actions.events.clear()
-        self.upstream = self.upstream_writes()
 
     def finish(self, recipient, handoff):
         job = self.intake.queue.claim(recipient)
@@ -1300,7 +1311,10 @@ class PinnedConsumer:
             *comments, head=CONSUMER_HEAD, ci={CONSUMER_HEAD: CIResult("success")},
             factory_config=self.factory, repo="org/repo", ticket_id="TEAM-10",
         )
-        return replace(made, pr_number="501", labels=(), label_events=(), changed_files=("lib/x.py",))
+        return replace(
+            made, pr_number="501", git_branch_name=consumer("TEAM-10").branch, labels=(), label_events=(),
+            changed_files=("lib/x.py",),
+        )
 
     def process(self, *comments):
         self.dispatcher.process(self.ticket(*comments))
@@ -1339,11 +1353,7 @@ class PinnedConsumer:
             assert db.execute("SELECT COUNT(*) FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchone()[0] == 0
 
 
-HELD_REPO = HoldConfig(label=HOLD, approver="max-login", paths=())
-
-
-@pytest.mark.parametrize("hold", [None, HELD_REPO], ids=["no-hold", "hold"])
-@pytest.mark.parametrize("change, reason", [
+UPSTREAM_CHANGES = pytest.mark.parametrize("change, reason", [
     (moved(head_sha=OTHER), "moved-head"),
     (moved(base_sha=OTHER), "moved-base"),
     (reapproved_artifact, "contract-digest-mismatch"),
@@ -1351,6 +1361,13 @@ HELD_REPO = HoldConfig(label=HOLD, approver="max-login", paths=())
     (without_approval, "missing-approval"),
     (failed_ci, "unsuccessful-required-check"),
 ], ids=["head", "base", "digest", "state", "approval", "ci"])
+
+
+HELD_REPO = HoldConfig(label=HOLD, approver="max-login", paths=())
+
+
+@pytest.mark.parametrize("hold", [None, HELD_REPO], ids=["no-hold", "hold"])
+@UPSTREAM_CHANGES
 def test_upstream_change_after_intake_marks_pin_stale_and_refuses_approve(tmp_path, change, reason, hold):
     run = PinnedConsumer(tmp_path, hold=hold)
     before, history = run.pin()
@@ -1536,10 +1553,10 @@ def pinned_twice(tmp_path, ship, during):
     return run
 
 
-def stamp_10(db, *, at, blocker="TEAM-7", number=42):
+def stamp_10(db, *, at, blocker="TEAM-7", number=42, head=HEAD):
     until = at + POLICY.max_read_age_seconds
     queue.stamp_pin(
-        db, queue.VerifiedPin(*EDGE_10[:2], blocker, "TEAM-10", "org/repo", number, HEAD, BASE, DIGEST, at, at, until),
+        db, queue.VerifiedPin(*EDGE_10[:2], blocker, "TEAM-10", "org/repo", number, head, BASE, DIGEST, at, at, until),
         at=at,
     )
 
@@ -2008,3 +2025,267 @@ def test_new_upstream_head_stays_stale_until_new_policy_without_upstream_writes(
     assert (run.handled(), run.actions.merges) == ("merged", [(True, CONSUMER_HEAD)])
     assert run.pin()[1] == [*history, ("intake", "fresh", None)]
     assert run.upstream_writes() == run.upstream
+
+
+def job_states(run):
+    with run.intake.queue.connect() as db:
+        jobs = db.execute(
+            "SELECT ticket_id, action, state FROM jobs WHERE ticket_id != 'TEAM-7' AND recipient != 'grok'"
+        )
+        return [tuple(job) for job in jobs]
+
+
+def test_enrolled_pair_feeds_and_claims_on_verified_pin(tmp_path):
+    waiting = consumer("TEAM-11", "TEAM-7")
+    run = PinnedConsumer(tmp_path, waiting, reviewed=False)
+    intake = run.intake
+    pin, history = run.pin()
+    assert (pin["consumer"], pin["blocker"], pin["state"]) == ("TEAM-10", "TEAM-7", "fresh")
+    assert (pin["source_sha"], pin["base_sha"], pin["artifact_digest"]) == (HEAD, BASE, DIGEST)
+    assert history == [("intake", "fresh", None)]
+
+    job = intake.queue.claim("claude")
+    assert (job.request.ticket_id, job.request.action) == ("TEAM-10", "build")
+    detail = json.loads(job.request.detail)
+    assert (detail["base_branch"], detail["gitBranchName"]) == ("dev", consumer("TEAM-10").branch)
+    handed_out = intake.published() + job.request.detail
+    assert not any(secret in handed_out for secret in (HEAD, BASE, DIGEST, CONTENT.decode()))
+
+    assert intake.queue.claim("claude") is None
+    assert job_states(run) == [("TEAM-10", "build", "running")]
+    assert intake.state("TEAM-11") == ("waiting-blocked", "waiting on TEAM-7")
+    assert intake.linear.issues == [consumer("TEAM-10", "TEAM-7"), waiting]
+    assert run.upstream_writes() == run.upstream
+
+
+def test_unrelated_open_blocker_still_waits(tmp_path):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7", "TEAM-8"))
+    for _ in range(2):
+        assert intake.enroll() == []
+        assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-8")
+    assert intake.pins() == ([], []) and intake.linear.posted == {}
+
+    assert retry_with(intake, ("TEAM-7", "started"), ("TEAM-8", "completed")) == ["TEAM-10"]
+    assert [pin["blocker"] for pin in intake.pins()[0]] == ["TEAM-7"]
+
+
+def test_unenrolled_consumer_waits_in_both_blocker_waits_calls(tmp_path, monkeypatch):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"), consumer("TEAM-11", "TEAM-7"))
+    calls = []
+
+    def recorded(*args, **kwargs):
+        calls.append(blocker_waits(*args, **kwargs))
+        return calls[-1]
+
+    monkeypatch.setattr(runner, "blocker_waits", recorded)
+    assert intake.enroll() == ["TEAM-10"]
+    assert [{ref.key: wait.reason for ref, wait in waits.items()} for waits in calls] == [
+        {"TEAM-11": "waiting on TEAM-7"}, {"TEAM-11": "waiting on TEAM-7"},
+    ]
+
+
+@UPSTREAM_CHANGES
+def test_upstream_change_between_stages_fails_closed(tmp_path, change, reason):
+    queued = PinnedConsumer(tmp_path / "queued", reviewed=False)
+    queued.intake.change = change
+    queued.poll()
+    assert queued.intake.queue.claim("claude") is None
+    assert job_states(queued) == [("TEAM-10", "build", "queued")]
+    assert queued.pin()[0]["state"] == "stale"
+    assert queued.pin()[1] == [("intake", "fresh", None), ("recheck", "stale", reason)]
+
+    running = PinnedConsumer(tmp_path / "running", ship="handoff", reviewed=False)
+    running.poll()
+    assert running.intake.queue.claim("claude") is not None
+    running.intake.change = change
+    running.poll()
+    history = [("intake", "fresh", None), ("recheck", "refreshed", None), ("recheck", "stale", reason)]
+    assert job_states(running) == [("TEAM-10", "build", "running")]
+    assert (running.pin()[0]["state"], running.pin()[1]) == ("stale", history)
+    assert running.gate() == REFUSED
+
+    reviewed = PinnedConsumer(tmp_path / "reviewed", ship="handoff")
+    reviewed.intake.change = change
+    reviewed.assert_refused()
+    assert reviewed.pin()[0]["state"] == "stale"
+    assert reviewed.pin()[1] == [("intake", "fresh", None), ("handoff", "stale", reason)]
+
+
+def plain_comment(intake):
+    intake.comments = [replace(APPROVAL, body="Approved, ship it.")]
+
+
+def edit_review_job(path, value):
+    def substitute(intake):
+        with intake.queue.connect() as db:
+            db.execute(
+                "UPDATE jobs SET detail = json_set(detail, ?, ?) WHERE ticket_id = 'TEAM-7' AND action = 'review'",
+                (path, value),
+            )
+    return substitute
+
+
+def upstream_check(**changes):
+    def substitute(intake):
+        intake.change = with_check(**changes)
+    return substitute
+
+
+def changes_requested(intake):
+    Factory(intake.db).job("review", "codex", "c-revise")
+    intake.comments = [APPROVAL, Comment("c-revise", "factory-login", REVISE, NOW - 50)]
+
+
+@pytest.mark.parametrize("substitute, reason", [
+    (plain_comment, "missing-approval"),
+    (upstream_check(conclusion="neutral"), "unsuccessful-required-check"),
+    (upstream_check(name="docs"), "missing-required-check"),
+    (edit_review_job("$.pr_number", "43"), "missing-approval"),
+    (edit_review_job("$.base_sha", None), "missing-approval"),
+    (changes_requested, "changes-requested"),
+], ids=[
+    "plain-comment", "neutral-check", "unrelated-check", "unrelated-review-job", "missing-base", "changes-requested",
+])
+def test_plain_comment_neutral_check_unrelated_job_missing_base_or_changes_requested_never_substitute(
+    tmp_path, substitute, reason,
+):
+    intake = Intake(tmp_path / "intake", consumer("TEAM-10", "TEAM-7"))
+    substitute(intake)
+    assert intake.enroll() == []
+    assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7")
+    assert intake.pins() == ([], []) and intake.linear.posted == {}
+
+    run = PinnedConsumer(tmp_path / "ship", ship="handoff")
+    substitute(run.intake)
+    run.assert_refused()
+    assert run.pin()[1] == [("intake", "fresh", None), ("handoff", "stale", reason)]
+
+
+@pytest.mark.parametrize("change, claimed, last", [
+    (lambda evidence: evidence, True, ("recheck", "refreshed", None)),
+    (moved(head_sha=OTHER), False, ("recheck", "stale", "moved-head")),
+], ids=["unchanged", "moved"])
+def test_restarted_feeder_reads_the_upstream_before_a_missed_change_can_be_claimed(tmp_path, change, claimed, last):
+    run = PinnedConsumer(tmp_path, reviewed=False)
+    run.intake.change = change
+    run.intake.now[0] = run.pin()[0]["fresh_until"]
+    restarted = SQLiteJobQueue(run.intake.db, clock=lambda: run.intake.now[0])
+    assert restarted.claim("claude") is None
+
+    run.intake.queue = restarted
+    run.feeder = run.intake.feeder(VerifiedPins(PINNED, run.intake.read))
+    run.poll()
+    assert run.pin()[1] == [("intake", "fresh", None), last]
+    assert (restarted.claim("claude") is not None) == claimed
+
+
+@pytest.mark.parametrize("expected", [HEAD, OTHER], ids=["old-policy", "new-policy-undecided"])
+def test_new_head_stays_stale_until_new_policy(tmp_path, expected):
+    run = PinnedConsumer(tmp_path, reviewed=False)
+    before, _ = run.pin()
+    run.intake.change = approved_at(OTHER)
+    policies = {(ENROLLED, UPSTREAM): replace(POLICY, expected_source_sha=expected)}
+    run.feeder.verified_pins = VerifiedPins(policies, run.intake.read)
+    for _ in range(2):
+        run.poll()
+        assert run.intake.queue.claim("claude") is None
+        assert run.pin() == (
+            {**before, "state": "stale"}, [("intake", "fresh", None), ("recheck", "stale", "moved-head")]
+        )
+
+    policies = {(ENROLLED, UPSTREAM): replace(POLICY, expected_source_sha=OTHER)}
+    run.feeder.verified_pins = VerifiedPins(policies, run.intake.read)
+    with run.intake.queue.connect() as db:
+        stamp_10(db, at=run.intake.now[0], head=OTHER)
+    run.poll()
+    assert run.pin()[1][-2:] == [("intake", "fresh", None), ("recheck", "refreshed", None)]
+    assert run.intake.queue.claim("claude").request.ticket_id == "TEAM-10"
+
+
+def test_no_stack_merge_completion_or_default_enrollment(tmp_path):
+    default = Intake(tmp_path / "default", consumer("TEAM-10", "TEAM-7"))
+    assert default.feeder(None).verified_pins.policies == {}
+    assert default.poll(None) == [] and default.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7")
+    assert default.reads == [] and default.pins() == ([], [])
+
+    run = PinnedConsumer(tmp_path / "enrolled", consumer("TEAM-11", "TEAM-7"), ship="handoff")
+    relations = list(run.intake.linear.issues)
+    run.poll()
+    run.process(run.approve)
+    assert (run.handled(), run.actions.handoffs) == ("handed-off", [CONSUMER_HEAD])
+    assert run.actions.merges == run.actions.fast_forwards == []
+    run.poll()
+
+    row = rows(run.intake.db)["TEAM-10"]
+    assert (row["base_branch"], row["branch"]) == ("dev", consumer("TEAM-10").branch)
+    assert row["stack_parent_pr"] is row["stack_parent_branch"] is row["stack_parent_head_at_feed"] is None
+    assert run.intake.state("TEAM-11") == ("waiting-blocked", "waiting on TEAM-7")
+    assert run.intake.linear.issues == relations
+    assert run.upstream_writes() == run.upstream
+
+
+def git(root, *args):
+    identity = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
+                for key, value in (("NAME", "t"), ("EMAIL", "t@example.test"))}
+    return subprocess.run(
+        ["git", "-C", str(root), *args], text=True, capture_output=True, check=True,
+        env={"PATH": os.environ["PATH"], "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", **identity},
+    ).stdout.strip()
+
+
+class GitBackedGitHub(ConsumerGitHub):
+    def __init__(self, root):
+        super().__init__()
+        self.root = root
+        root.mkdir()
+        git(root, "init", "-q", "-b", "dev")
+        self.base = self.commit("build.py", BUILD)
+        git(root, "checkout", "-q", "-b", "max/team-7-work")
+        self.upstream = self.commit("upstream.py", "UNSHIPPED = True\n")
+
+    def commit(self, name, text):
+        (self.root / name).write_text(text)
+        git(self.root, "add", name)
+        git(self.root, "commit", "-q", "-m", name)
+        return git(self.root, "rev-parse", "HEAD")
+
+    def branch_sha(self, repo, branch):
+        return self.base if branch == "dev" else super().branch_sha(repo, branch)
+
+    def create_start_commit(self, repo, base_sha, message):
+        return git(self.root, "commit-tree", f"{base_sha}^{{tree}}", "-p", base_sha, "-m", message)
+
+    def create_branch(self, repo, branch, sha):
+        super().create_branch(repo, branch, sha)
+        git(self.root, "branch", branch, sha)
+
+
+BUILD = """import hashlib, pathlib, sys
+contract = pathlib.Path(sys.argv[1]).read_bytes()
+print("sha256:" + hashlib.sha256(contract).hexdigest())
+"""
+
+
+def test_consumer_builds_standalone_without_upstream_checkout(tmp_path):
+    intake = Intake(tmp_path / "factory", consumer("TEAM-10", "TEAM-7"))
+    github = intake.github = GitBackedGitHub(tmp_path / "origin")
+    assert intake.enroll() == ["TEAM-10"]
+
+    checkout = tmp_path / "checkout"
+    branch = consumer("TEAM-10").branch
+    git(tmp_path, "clone", "-q", "--single-branch", "--branch", branch, github.root.as_uri(), str(checkout))
+    start = github.branches["org/repo", branch]
+    assert git(checkout, "rev-list", "--all").split() == [start, github.base]
+    assert git(checkout, "ls-files") == "build.py"
+    with pytest.raises(subprocess.CalledProcessError):
+        git(checkout, "cat-file", "-e", github.upstream)
+
+    contract = tmp_path / "contract"
+    contract.write_bytes(CONTENT)
+    contract.chmod(0o400)
+    built = subprocess.run(
+        [sys.executable, "build.py", str(contract)], cwd=checkout, text=True, capture_output=True, check=True,
+    )
+    (pin,), _ = intake.pins()
+    assert built.stdout.strip() == pin["artifact_digest"]
+    assert git(checkout, "status", "--porcelain") == ""
