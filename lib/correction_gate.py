@@ -5,9 +5,12 @@ from types import MappingProxyType
 from typing import ClassVar, Literal, TypeGuard, get_args
 
 from lib.feeder.runner import validate_linear_branch
-from lib.feeder_gates import ATTENTION_CYCLE, GateLines, Ref, blocker_waits
+from lib.feeder_gates import ATTENTION_CYCLE, GateLines, Ref, RefStatus, Wait, blocker_waits
 from lib.project_identity import InvalidRepoError, normalize_repo
-from lib.verified_dependency import VerifiedDependencyResult, is_full_sha, is_sha256_digest
+from lib.verified_dependency import (
+    VerifiedDependencyEvidence, VerifiedDependencyPolicy, VerifiedDependencyResult, evaluate_blocker_waits, is_full_sha,
+    is_sha256_digest,
+)
 
 CorrectionGateReason = Literal[
     "correction-disabled", "correction-unpaired", "correction-unauthorized", "correction-blocker-missing",
@@ -18,6 +21,7 @@ CORRECTION_GATE_REASONS = frozenset(get_args(CorrectionGateReason))
 Files = tuple[tuple[str, str], ...]
 _TICKET_KEY = {"github": re.compile(r"[1-9][0-9]*"), "linear": re.compile(r"[A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*")}
 _STALE_RESULT_CODES = frozenset({"moved-head", "moved-base", "stale-read", "stale-evidence", "contract-digest-mismatch"})
+_HELD_PAST_NATIVE_COMPLETION = frozenset({"correction-unpaired", "correction-blocker-missing"})
 
 
 class CorrectionRefused(ValueError):
@@ -288,3 +292,66 @@ def check_relationships(
             if not reasons:
                 resolved[ref] = mine[0]
     return RelationshipReport(MappingProxyType(decisions), MappingProxyType(resolved), untouched)
+
+
+def _pinned_result_proves(result: VerifiedDependencyResult | None, blocker: Ref, pairing: CorrectionPairing) -> bool:
+    if result is None or result.satisfied is not True or result.mode != "verified-review-head":
+        return False
+    policy = result.verified_policy
+    return (
+        policy is not None and _canon_ref(policy.dependency) == blocker
+        and (policy.expected_pr_repo or "").lower() == blocker.repo
+        and type(result.pr_number) is int
+        and (result.pr_number == pairing.correction_pr) is (blocker == pairing.prepared.correction)
+    )
+
+
+def gate_verified_results(
+    gated: Mapping[Ref, GateLines],
+    results: Mapping[tuple[Ref, Ref], VerifiedDependencyResult],
+    pairings: Sequence[CorrectionPairing],
+    *,
+    known_corrections: Collection[Ref] = (),
+    enabled: bool = False,
+) -> tuple[Mapping[tuple[Ref, Ref], VerifiedDependencyResult], Mapping[Ref, CorrectionDecision]]:
+    """Drop every result of a paired consumer unless the source and the correction each have an exact one."""
+    report = check_relationships(
+        pairings, gated, results=results, known_corrections=known_corrections, enabled=enabled,
+    )
+    by_edge = {
+        (_canon_ref(consumer) or consumer, _canon_ref(blocker) or blocker): result
+        for (consumer, blocker), result in results.items()
+    }
+    decisions = dict(report.decisions)
+    for ref, pairing in report.resolved.items():
+        edges = (pairing.prepared.source, pairing.prepared.correction)
+        if not all(
+            _pinned_result_proves(by_edge.get((pairing.consumer, blocker)), blocker, pairing) for blocker in edges
+        ):
+            decisions[ref] = CorrectionDecision(ref, ("correction-unverified",))
+    refused = {_canon_ref(ref) or ref for ref, decision in decisions.items() if decision.reasons}
+    kept = {edge: result for edge, result in results.items() if (_canon_ref(edge[0]) or edge[0]) not in refused}
+    return MappingProxyType(kept), MappingProxyType(decisions)
+
+
+def correction_blocker_waits(
+    gated: Mapping[Ref, GateLines],
+    statuses: Mapping[Ref, RefStatus],
+    policies: Mapping[tuple[Ref, Ref], VerifiedDependencyPolicy],
+    evidence: Mapping[tuple[Ref, Ref], VerifiedDependencyEvidence],
+    pairings: Sequence[CorrectionPairing],
+    *,
+    now: float,
+    known_corrections: Collection[Ref] = (),
+    enabled: bool = False,
+) -> tuple[dict[Ref, Wait], Mapping[tuple[Ref, Ref], VerifiedDependencyResult], Mapping[Ref, CorrectionDecision]]:
+    """`evaluate_blocker_waits`, with each paired consumer's results gated first."""
+    _, results = evaluate_blocker_waits(gated, statuses, policies, evidence, now=now)
+    kept, decisions = gate_verified_results(
+        gated, results, pairings, known_corrections=known_corrections, enabled=enabled,
+    )
+    waits = blocker_waits(gated, statuses, verified_review_heads=kept)
+    for ref, decision in decisions.items():
+        if not _HELD_PAST_NATIVE_COMPLETION.isdisjoint(decision.reasons):
+            waits.setdefault(ref, Wait("waiting on its paired correction"))
+    return waits, kept, decisions

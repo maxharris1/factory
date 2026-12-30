@@ -277,6 +277,18 @@ mismatches, and exact, ancestor, or case/Unicode collisions. The plan grants no
 consumer eligibility, review credit or integration rights
 ([correction tests](../tests/test_correction_input.py)).
 
+The default-off [correction gate](../lib/correction_gate.py) covers a consumer that waits
+on both an original and its correction. It is offline and nothing live calls it. The
+original alone never releases that consumer: each of the two native blockers needs its
+own exact verified result, and the correction's must come from the correction's PR, head
+and digest. A missing, circular, stale or conflicting relationship drops every verified
+result of that consumer, so its native blockers still hold it. If the pairing is missing
+or malformed, or either ticket is not a native blocker, an enabled gate holds the consumer
+even after the original completes. Ordinary consumers keep their results and waits. The
+gate never closes or completes the original.
+Passing it makes the consumer eligible for work and does not mean both PRs can merge: a
+human must reconcile them first ([gate tests](../tests/test_correction_gate.py)).
+
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
 the PR's own number if there is no such row. With `follow_up.max_depth` set, the

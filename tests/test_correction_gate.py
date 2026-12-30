@@ -8,13 +8,13 @@ import pytest
 
 from lib.correction_gate import (
     CORRECTION_GATE_REASONS, CorrectionDecision, CorrectionPairing, CorrectionRefused,
-    PreparedCorrection, SelectedCorrection, check_relationships,
+    PreparedCorrection, SelectedCorrection, check_relationships, correction_blocker_waits, gate_verified_results,
 )
 from lib.correction_input import AllowedFile, BaseTree, SourceManifest, plan_correction_files
-from lib.feeder_gates import GateLines, Ref
-from lib.verified_dependency import VerifiedDependencyResult
+from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits
+from lib.verified_dependency import VerifiedDependencyResult, evaluate_blocker_waits
 from tests.test_correction_input import _bind_for, _entry, _sha256
-from tests.test_verified_dependency import POLICY, PR
+from tests.test_verified_dependency import GOOD, NOW, POLICY, PR
 
 CONTENT = {"src/one.py": b"ONE = 1\n", "docs/two.md": b"# Two\n"}
 
@@ -40,7 +40,8 @@ def gh(number: int) -> Ref:
 PREPARED = _prepare()
 A, B = PREPARED.source, PREPARED.correction
 C, C2, D, E, F = gh(20), gh(21), gh(22), gh(23), gh(24)
-HEAD, DIGEST, MOVED, OTHER_DIGEST = "d" * 40, "sha256:" + "d" * 64, "e" * 40, "sha256:" + "e" * 64
+CORRECTED = b"contract v2\n"
+HEAD, DIGEST, MOVED, OTHER_DIGEST = "d" * 40, _sha256(CORRECTED), "e" * 40, "sha256:" + "e" * 64
 PAIR = CorrectionPairing(C, PREPARED, 77, HEAD, DIGEST, "secret-operator", private=True, authorized=True)
 ORDINARY = {D: GateLines(frozenset({A})), E: GateLines(frozenset({F})), F: GateLines()}
 GATED = {C: GateLines(frozenset({A, B})), **ORDINARY}
@@ -69,7 +70,7 @@ def verified(blocker, **changes):
     result = VerifiedDependencyResult(
         True, "verified-review-head", source_sha=PREPARED.source_head_sha if source else HEAD,
         base_sha=PREPARED.base_sha, artifact_digest=PREPARED.source_artifact_digest if source else DIGEST,
-        verified_policy=POLICY,
+        pr_number=42 if source else 77, verified_policy=replace(POLICY, dependency=blocker),
     )
     return {(C, blocker): replace(result, **changes)}
 
@@ -269,6 +270,146 @@ def test_ac1_default_off_and_closed_reasons():
     for value, name in ((PREPARED, "branch"), (PAIR, "operator"), (selected, "repo"), (report, "untouched")):
         with pytest.raises(FrozenInstanceError):
             setattr(value, name, None)
+
+
+POLICY_B = replace(POLICY, dependency=B, expected_pr_number=77, expected_source_sha=HEAD)
+GOOD_B = replace(
+    GOOD,
+    pull_request=replace(GOOD.pull_request, number=77, head_sha=HEAD),
+    reviews=replace(GOOD.reviews, reviews=tuple(replace(item, head_sha=HEAD) for item in GOOD.reviews.reviews)),
+    checks=replace(GOOD.checks, checks=tuple(replace(item, head_sha=HEAD) for item in GOOD.checks.checks)),
+    contract_artifact=replace(GOOD.contract_artifact, head_sha=HEAD, content=CORRECTED, approved_digest=DIGEST),
+)
+POLICIES = {(C, A): POLICY, (C, B): POLICY_B, (D, A): POLICY}
+EVIDENCE = {(C, A): GOOD, (C, B): GOOD_B, (D, A): GOOD}
+ONLY_A = {pair: GOOD for pair in ((C, A), (D, A))}
+OPEN = {ref: RefStatus(Progress.OPEN) for ref in (A, B, C, D, E, F)}
+A_DONE = OPEN | {A: RefStatus(Progress.DONE)}
+
+
+def gate(*, gated=GATED, statuses=OPEN, policies=POLICIES, evidence=EVIDENCE, pairings=(PAIR,), **kwargs):
+    return correction_blocker_waits(gated, statuses, policies, evidence, pairings, now=NOW, **{"enabled": True, **kwargs})
+
+
+def test_ac1_prepares_b_from_a_while_c_stays_blocked():
+    assert (PREPARED.source_head_sha, PREPARED.plan_source_sha) == (PR.head_sha, PR.head_sha)
+    assert evaluate_blocker_waits(GATED, OPEN, POLICIES, ONLY_A, now=NOW)[1][C, A].satisfied
+    waits, results, decisions = gate(evidence=ONLY_A)
+    assert set(waits[C].open_blockers) == {A, B}
+    assert decisions[C] == CorrectionDecision(C, ("correction-unverified",))
+    assert results.keys() == {(D, A)}
+
+
+FROM_A = replace(POLICY_B, expected_pr_number=42, expected_source_sha=PR.head_sha)
+
+
+@pytest.mark.parametrize("reason,change", [
+    ("correction-unverified", {"policies": {(C, A): POLICY}}),
+    ("correction-unverified", {"evidence": EVIDENCE | {(C, B): replace(GOOD_B, checks=None)}}),
+    ("correction-unverified", {"policies": POLICIES | {(C, B): POLICY}}),
+    ("correction-stale", {"policies": POLICIES | {(C, B): FROM_A}, "evidence": EVIDENCE | {(C, B): GOOD}}),
+    ("correction-stale", {"evidence": EVIDENCE | {(C, B): replace(
+        GOOD_B, contract_artifact=replace(GOOD.contract_artifact, head_sha=HEAD),
+    )}}),
+    ("correction-unverified", {
+        "policies": POLICIES | {(C, B): replace(POLICY_B, expected_pr_number=42)},
+        "evidence": EVIDENCE | {(C, B): replace(GOOD_B, pull_request=replace(GOOD_B.pull_request, number=42))},
+    }),
+    ("correction-blocker-missing", {"gated": GATED | blocked(C, A)}),
+    ("correction-unauthorized", {"pairings": [replace(PAIR, authorized=False)]}),
+    ("correction-disabled", {"enabled": False}),
+])
+def test_ac1_original_alone_never_releases(reason, change):
+    waits, results, decisions = gate(**change)
+    assert A in waits[C].open_blockers
+    assert decisions[C].reasons == (reason,)
+    assert not any(consumer == C for consumer, _ in results)
+
+
+@pytest.mark.parametrize("reason,change", [
+    ("correction-blocker-missing", {"gated": GATED | blocked(C, A)}),
+    ("correction-blocker-missing", {"gated": ORDINARY}),
+    ("correction-unpaired", {"gated": GATED | blocked(C, A), "pairings": [replace(PAIR, prepared=None)]}),
+    ("correction-unverified", {}),
+])
+def test_ac1_original_completing_natively_never_releases(reason, change):
+    waits, _, decisions = gate(statuses=A_DONE, evidence=ONLY_A, **change)
+    assert C in waits and D not in waits
+    assert decisions[C].reasons == (reason,)
+
+
+def test_ac1_native_completion_of_both_still_releases():
+    done = A_DONE | {B: RefStatus(Progress.DONE)}
+    assert C not in gate(statuses=done, evidence={})[0]
+    assert C not in gate(statuses=done, evidence={}, enabled=False)[0]
+
+
+@pytest.mark.parametrize("blocker,change", [
+    (A, {"pr_number": 77}), (A, {"pr_number": None}), (B, {"pr_number": 42}), (B, {"pr_number": None}),
+    *((blocker, change) for blocker in (A, B) for change in (
+        {"satisfied": False}, {"mode": "merged"}, {"verified_policy": None},
+        {"verified_policy": replace(POLICY, dependency=D)},
+        {"verified_policy": replace(POLICY, dependency=blocker, expected_pr_repo="org/other")},
+    )),
+    (B, {"verified_policy": POLICY}),
+])
+def test_ac1_requires_an_exact_result_for_each_edge(blocker, change):
+    results = verified(A) | verified(B) | verified(blocker, **change)
+    kept, decisions = gate_verified_results(GATED, results, [PAIR], enabled=True)
+    assert not kept and decisions[C].reasons == ("correction-unverified",)
+
+
+def test_ac1_releases_only_on_both_exact_results():
+    waits, results, decisions = gate()
+    assert C not in waits and results.keys() == POLICIES.keys()
+    assert decisions == {C: CorrectionDecision(C, ())}
+    exact = verified(A) | verified(B)
+    kept, _ = gate_verified_results(GATED, exact, [PAIR], enabled=True)
+    assert kept.keys() == exact.keys() and all(kept[pair] is exact[pair] for pair in exact)
+
+
+@pytest.mark.parametrize("reason,pairings,gated,consumers,kwargs", MISSING + CIRCULAR + STALE + CONFLICTING)
+def test_ac1_gated_relationships_fail_closed(reason, pairings, gated, consumers, kwargs):
+    green = verified(A) | verified(B)
+    exact = {(consumer, blocker): green[C, blocker] for consumer in consumers for blocker in (A, B)}
+    kwargs = {**kwargs, "results": exact | kwargs.get("results", {})}
+    kept, decisions = gate_verified_results(gated, pairings=pairings, enabled=True, **kwargs)
+    assert all(reason in decisions[consumer].reasons for consumer in consumers)
+    assert not {consumer for consumer, _ in kept} & set(consumers)
+    statuses = {ref: RefStatus(Progress.OPEN) for lines in gated.values() for ref in lines.blocked_by}
+    assert set(consumers) & gated.keys() <= blocker_waits(gated, statuses, verified_review_heads=kept).keys()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_ac1_ordinary_consumers_and_native_relations_unchanged(monkeypatch, enabled):
+    def forbidden(*args, **kwargs):
+        pytest.fail("the gate must stay offline")
+
+    for owner, name in ((subprocess, "run"), (subprocess, "Popen"), (socket, "socket")):
+        monkeypatch.setattr(owner, name, forbidden)
+    inputs = dict(GATED), dict(OPEN), dict(POLICIES), dict(EVIDENCE), [PAIR]
+    before = copy.deepcopy(inputs)
+    native, _ = evaluate_blocker_waits(*inputs[:4], now=NOW)
+    waits, _, _ = correction_blocker_waits(*inputs, now=NOW, enabled=enabled)
+    assert inputs == before
+    assert {ref: waits.get(ref) for ref in ORDINARY} == {ref: native.get(ref) for ref in ORDINARY}
+    assert D not in waits and waits[E].open_blockers == (F,)
+
+    results = {(D, A): verified(A)[C, A], (E, F): rejected(F, "missing-approval")[C, F]} | verified(A)
+    before = copy.deepcopy(results)
+    kept, _ = gate_verified_results(GATED, results, [PAIR], enabled=enabled)
+    assert results == before
+    assert kept.keys() == {(D, A), (E, F)} and all(kept[pair] is results[pair] for pair in kept)
+    with pytest.raises(TypeError):
+        kept[C, A] = results[C, A]
+
+
+@pytest.mark.parametrize("off", [{}, {"enabled": 1}])
+def test_ac1_gate_default_off(off):
+    waits, results, decisions = correction_blocker_waits(GATED, OPEN, POLICIES, EVIDENCE, [PAIR], now=NOW, **off)
+    assert decisions == {C: CorrectionDecision(C, ("correction-disabled",))}
+    assert set(waits[C].open_blockers) == {A, B} and D not in waits
+    assert results.keys() == {(D, A)}
 
 
 def test_correction_gate_not_wired_live():
