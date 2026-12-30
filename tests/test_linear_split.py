@@ -5017,6 +5017,7 @@ def test_module_is_pure():
         "json",
         "posixpath",
         "re",
+        "threading",
         "types",
         "typing",
         "lib.evidence.criteria",
@@ -5072,6 +5073,7 @@ def test_module_is_pure():
             "claims_from_child",
             "claims_from_criteria",
         },
+        "threading": {"Lock"},
         "types": {"MappingProxyType"},
     }
     allowed_type_checking = {

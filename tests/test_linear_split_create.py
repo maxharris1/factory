@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import FrozenInstanceError, asdict, replace
 from pathlib import Path
@@ -30,6 +31,7 @@ from lib.outbound import mask
 from lib.ownership import RELEASED
 from lib.poll.errors import PollSourceError, RetryablePollSourceError
 from lib.linear_split import (
+    _SOURCE_CREATE_STATES,
     CreatedLinearChild,
     LinearChildMarker,
     LinearChildSpec,
@@ -1902,24 +1904,36 @@ class _SharedLinearSplitStore:
         scope_reply: dict[str, Any],
         *,
         on_after_store: Callable[[str, dict[str, Any]], None] | None = None,
+        on_before_store: Callable[[str], None] | None = None,
         on_before_query: Callable[[str], None] | None = None,
+        on_after_children_query: Callable[[dict[str, Any]], None] | None = None,
         unconfirm_parts: set[str] | None = None,
+        refuse_once_parts: set[str] | None = None,
     ) -> None:
         self.source_reply = source_reply
         self.scope_reply = scope_reply
         self.on_after_store = on_after_store
+        self.on_before_store = on_before_store
         self.on_before_query = on_before_query
+        self.on_after_children_query = on_after_children_query
         self.unconfirm_parts = set() if unconfirm_parts is None else set(unconfirm_parts)
+        self.refuse_once_parts = set() if refuse_once_parts is None else set(refuse_once_parts)
         self.issues: list[dict[str, Any]] = []
         self.created_parts: list[str] = []
         self._next_number = 10
+        self._lock = threading.Lock()
 
     def _linear_request(self, document: dict[str, Any]) -> Any:
         query = document["query"]
         if self.on_before_query is not None:
             self.on_before_query(query)
         if query == LINEAR_SPLIT_CHILDREN_QUERY:
-            return {"data": {"issues": _page(*list(self.issues))}}
+            with self._lock:
+                snapshot = list(self.issues)
+            reply = {"data": {"issues": _page(*snapshot)}}
+            if self.on_after_children_query is not None:
+                self.on_after_children_query(reply)
+            return reply
         if query == LINEAR_SPLIT_SOURCE_QUERY:
             return {"data": self.source_reply}
         if query == LINEAR_TEAM_SCOPE_QUERY:
@@ -1928,24 +1942,32 @@ class _SharedLinearSplitStore:
             sent = document["variables"]["input"]
             markers, _ = find_child_markers(sent["description"])
             part_id = markers[0].part_id
-            number = self._next_number
-            self._next_number += 1
-            node = {
-                "id": f"child-{number}",
-                "identifier": f"AUT-{number}",
-                "title": sent["title"],
-                "description": sent["description"],
-                "project": {"id": sent["projectId"]},
-                "team": {"id": sent["teamId"]},
-                "assignee": None if sent["assigneeId"] is None else {"id": sent["assigneeId"]},
-                "gitBranchName": f"Max/AUT-{number}-{part_id}",
-            }
-            self.issues.append(node)
-            self.created_parts.append(part_id)
+            if self.on_before_store is not None:
+                self.on_before_store(part_id)
+            with self._lock:
+                if part_id in self.refuse_once_parts:
+                    self.refuse_once_parts.remove(part_id)
+                    raise ForeignTicketError(f"refused-{part_id}")
+                number = self._next_number
+                self._next_number += 1
+                node = {
+                    "id": f"child-{number}",
+                    "identifier": f"AUT-{number}",
+                    "title": sent["title"],
+                    "description": sent["description"],
+                    "project": {"id": sent["projectId"]},
+                    "team": {"id": sent["teamId"]},
+                    "assignee": None if sent["assigneeId"] is None else {"id": sent["assigneeId"]},
+                    "gitBranchName": f"Max/AUT-{number}-{part_id}",
+                }
+                self.issues.append(node)
+                self.created_parts.append(part_id)
+                should_unconfirm = part_id in self.unconfirm_parts
+                if should_unconfirm:
+                    self.unconfirm_parts.remove(part_id)
             if self.on_after_store is not None:
                 self.on_after_store(part_id, node)
-            if part_id in self.unconfirm_parts:
-                self.unconfirm_parts.remove(part_id)
+            if should_unconfirm:
                 raise TimeoutError(f"delayed-timeout-{part_id}")
             return {"data": {"issueCreate": {"success": True, "issue": node}}}
         raise AssertionError(f"unexpected query: {query}")
@@ -2116,3 +2138,360 @@ def test_reconcile_adopts_children_created_by_overlapping_calls() -> None:
     assert drift_result.children == (
         CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=False),
     )
+
+
+def test_delayed_lookup_and_concurrent_writers_do_not_duplicate_parts() -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+
+    delayed_retry_results: list[LinearSplitCreateResult] = []
+    ran_delayed_retry = False
+
+    def run_retry_before_returning_part1_only_lookup(reply: dict[str, Any]) -> None:
+        nonlocal ran_delayed_retry
+        nodes = reply["data"]["issues"]["nodes"]
+        if not ran_delayed_retry and [node["identifier"] for node in nodes] == ["AUT-10"]:
+            ran_delayed_retry = True
+            delayed_retry_results.append(
+                create_linear_split_children(
+                    proposal,
+                    decision,
+                    client=LinearIntakeClient(delayed_store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+
+    delayed_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_after_children_query=run_retry_before_returning_part1_only_lookup,
+    )
+    delayed_original = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(delayed_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(delayed_retry_results) == 1
+    delayed_retry = delayed_retry_results[0]
+    assert delayed_store.created_parts == ["part-1", "part-2"]
+    assert delayed_retry.ok is True
+    assert delayed_retry.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=False),
+    )
+    assert delayed_original.ok is True
+    assert delayed_original.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=False),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=True),
+    )
+    delayed_followup = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(delayed_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert delayed_store.created_parts == ["part-1", "part-2"]
+    assert delayed_followup.ok is True
+    assert delayed_followup.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=True),
+    )
+
+    inflight_retry_results: list[LinearSplitCreateResult] = []
+    ran_inflight_retry = False
+
+    def run_retry_while_part2_create_in_flight(part_id: str) -> None:
+        nonlocal ran_inflight_retry
+        if part_id == "part-2" and not ran_inflight_retry:
+            ran_inflight_retry = True
+            inflight_retry_results.append(
+                create_linear_split_children(
+                    proposal,
+                    decision,
+                    client=LinearIntakeClient(inflight_store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+
+    inflight_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_before_store=run_retry_while_part2_create_in_flight,
+    )
+    inflight_original = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(inflight_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(inflight_retry_results) == 1
+    assert inflight_store.created_parts == ["part-1", "part-2"]
+    assert inflight_retry_results[0].ok is False
+    assert inflight_retry_results[0].stopped is not None
+    assert (inflight_retry_results[0].stopped.code, inflight_retry_results[0].stopped.part_id) == (
+        "concurrent-child-create",
+        "part-2",
+    )
+    assert inflight_retry_results[0].children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
+    )
+    assert inflight_original.ok is True
+    assert inflight_original.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=False),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=False),
+    )
+
+    captured = threading.Event()
+    release = threading.Event()
+    threaded_paused = False
+    threaded_lock = threading.Lock()
+
+    def pause_first_part1_only_lookup(reply: dict[str, Any]) -> None:
+        nonlocal threaded_paused
+        nodes = reply["data"]["issues"]["nodes"]
+        if [node["identifier"] for node in nodes] != ["AUT-10"]:
+            return
+        with threaded_lock:
+            if threaded_paused:
+                return
+            threaded_paused = True
+        captured.set()
+        assert release.wait(timeout=5.0)
+
+    threaded_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_after_children_query=pause_first_part1_only_lookup,
+    )
+    threaded_original_holder: list[LinearSplitCreateResult] = []
+
+    def run_threaded_original() -> None:
+        threaded_original_holder.append(
+            create_linear_split_children(
+                proposal,
+                decision,
+                client=LinearIntakeClient(threaded_store, REPOS),
+                target=target,
+                approvals=approvals,
+                activate=True,
+            )
+        )
+
+    worker = threading.Thread(target=run_threaded_original)
+    worker.start()
+    try:
+        assert captured.wait(timeout=5.0)
+        threaded_retry = create_linear_split_children(
+            proposal,
+            decision,
+            client=LinearIntakeClient(threaded_store, REPOS),
+            target=target,
+            approvals=approvals,
+            activate=True,
+        )
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert len(threaded_original_holder) == 1
+    assert threaded_store.created_parts == ["part-1", "part-2"]
+    assert threaded_retry.ok is True
+    assert threaded_original_holder[0].ok is True
+    assert threaded_original_holder[0].children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=False),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=True),
+    )
+
+    barrier_store = _SharedLinearSplitStore(source_reply, scope_reply)
+    barrier_store.issues.append(
+        _child_node(proposal, 0, issue_id="child-10", identifier="AUT-10", branch="Max/AUT-10-part-1")
+    )
+    barrier_store.created_parts.append("part-1")
+    barrier_store._next_number = 11
+    part2_lookup_barrier = threading.Barrier(2, timeout=5.0)
+    queries_by_thread: dict[int, int] = {}
+    pre_create_lock = threading.Lock()
+
+    def sync_part2_pre_create_lookups(reply: dict[str, Any]) -> None:
+        if [node["identifier"] for node in reply["data"]["issues"]["nodes"]] != ["AUT-10"]:
+            return
+        tid = threading.get_ident()
+        with pre_create_lock:
+            count = queries_by_thread.get(tid, 0) + 1
+            queries_by_thread[tid] = count
+        if count == 2:
+            part2_lookup_barrier.wait()
+
+    barrier_store.on_after_children_query = sync_part2_pre_create_lookups
+    race_results: list[LinearSplitCreateResult] = []
+    race_results_lock = threading.Lock()
+
+    def run_racer() -> None:
+        res = create_linear_split_children(
+            proposal,
+            decision,
+            client=LinearIntakeClient(barrier_store, REPOS),
+            target=target,
+            approvals=approvals,
+            activate=True,
+        )
+        with race_results_lock:
+            race_results.append(res)
+
+    racers = [threading.Thread(target=run_racer), threading.Thread(target=run_racer)]
+    for t in racers:
+        t.start()
+    for t in racers:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert len(race_results) == 2
+    assert barrier_store.created_parts == ["part-1", "part-2"]
+    assert any(res.ok for res in race_results)
+    for res in race_results:
+        if not res.ok:
+            assert res.stopped is not None and res.stopped.code == "concurrent-child-create"
+    barrier_followup = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(barrier_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert barrier_followup.ok is True
+    assert barrier_store.created_parts == ["part-1", "part-2"]
+
+    refused_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        refuse_once_parts={"part-2"},
+    )
+    refused_first = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(refused_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert refused_first.ok is False
+    assert refused_first.stopped is not None and refused_first.stopped.code == "write-refused"
+    refused_retry = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(refused_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert refused_retry.ok is True
+    assert refused_store.created_parts == ["part-1", "part-2"]
+
+    stale_refused_retry_results: list[LinearSplitCreateResult] = []
+    ran_stale_refused_retry = False
+
+    def run_refused_retry_during_part2_lookup(reply: dict[str, Any]) -> None:
+        nonlocal ran_stale_refused_retry
+        nodes = reply["data"]["issues"]["nodes"]
+        if not ran_stale_refused_retry and [node["identifier"] for node in nodes] == ["AUT-10"]:
+            ran_stale_refused_retry = True
+            stale_refused_retry_results.append(
+                create_linear_split_children(
+                    proposal,
+                    decision,
+                    client=LinearIntakeClient(stale_refused_store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+
+    stale_refused_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_after_children_query=run_refused_retry_during_part2_lookup,
+        refuse_once_parts={"part-2"},
+    )
+    stale_refused_original = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(stale_refused_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(stale_refused_retry_results) == 1
+    assert stale_refused_retry_results[0].ok is False
+    assert stale_refused_retry_results[0].stopped is not None
+    assert stale_refused_retry_results[0].stopped.code == "write-refused"
+    assert stale_refused_original.ok is True
+    assert stale_refused_store.created_parts == ["part-1", "part-2"]
+    assert stale_refused_original.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=False),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=False),
+    )
+
+    other_source_reply = _changed(
+        _changed(source_reply, "issue.id", "issue-uuid-2"), "comment.issue.id", "issue-uuid-2"
+    )
+    other_snapshot, other_plan = LinearIntakeClient(FakeSource(other_source_reply), REPOS).linear_split_source(
+        "issue-uuid-2", COMMENT_ID
+    )
+    other_preview = preview_linear_split(other_snapshot, other_plan, target)
+    assert other_preview.ok and other_preview.proposal is not None
+    other_proposal = other_preview.proposal
+    other_decision = replace(
+        decision,
+        source_issue_id=other_proposal.binding.issue_id,
+        fingerprint=other_proposal.fingerprint,
+    )
+    other_store = _SharedLinearSplitStore(other_source_reply, scope_reply)
+    other_results: list[LinearSplitCreateResult] = []
+    ran_other = False
+
+    def run_other_source_during_part1_create(part_id: str) -> None:
+        nonlocal ran_other
+        if part_id == "part-1" and not ran_other:
+            ran_other = True
+            other_results.append(
+                create_linear_split_children(
+                    other_proposal,
+                    other_decision,
+                    client=LinearIntakeClient(other_store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+
+    independent_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_before_store=run_other_source_during_part1_create,
+    )
+    independent_result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(independent_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(other_results) == 1
+    assert other_results[0].ok is True
+    assert other_store.created_parts == ["part-1", "part-2"]
+    assert independent_result.ok is True
+    assert independent_store.created_parts == ["part-1", "part-2"]
+    assert _SOURCE_CREATE_STATES == {}

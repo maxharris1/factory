@@ -8,6 +8,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
+from threading import Lock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
@@ -2646,6 +2647,58 @@ def _reconcile_before_create(
     return None
 
 
+@dataclass
+class _SourceCreateState:
+    refs: int = 0
+    epoch: int = 0
+    in_flight_parts: set[str] = field(default_factory=set)
+
+
+_SOURCE_CREATE_LOCK = Lock()
+_SOURCE_CREATE_STATES: dict[str, _SourceCreateState] = {}
+
+
+def _acquire_source_state(source_issue_id: str) -> _SourceCreateState:
+    with _SOURCE_CREATE_LOCK:
+        state = _SOURCE_CREATE_STATES.get(source_issue_id)
+        if state is None:
+            state = _SourceCreateState()
+            _SOURCE_CREATE_STATES[source_issue_id] = state
+        state.refs += 1
+        return state
+
+
+def _release_source_state(
+    source_issue_id: str, state: _SourceCreateState, *, claimed_part_id: str | None = None
+) -> None:
+    with _SOURCE_CREATE_LOCK:
+        if claimed_part_id is not None:
+            state.in_flight_parts.discard(claimed_part_id)
+        state.refs -= 1
+        if state.refs == 0 and not state.in_flight_parts:
+            _SOURCE_CREATE_STATES.pop(source_issue_id, None)
+
+
+def _begin_part_lookup(state: _SourceCreateState, part_id: str) -> int | None:
+    with _SOURCE_CREATE_LOCK:
+        if part_id in state.in_flight_parts:
+            return None
+        return state.epoch
+
+
+def _claim_part_create(
+    state: _SourceCreateState, part_id: str, seen_epoch: int
+) -> Literal["claimed", "stale", "in-flight"]:
+    with _SOURCE_CREATE_LOCK:
+        if part_id in state.in_flight_parts:
+            return "in-flight"
+        if state.epoch != seen_epoch:
+            return "stale"
+        state.in_flight_parts.add(part_id)
+        state.epoch += 1
+        return "claimed"
+
+
 def _settle_unconfirmed_child(
     proposal: LinearSplitProposal,
     child: LinearChildSpec,
@@ -2661,7 +2714,7 @@ def _settle_unconfirmed_child(
     if (drift := _check_resolved_drift(resolved, reconciled)) is not None:
         return drift
     if child.part_id not in reconciled:
-        if unexpected := sorted(set(reconciled) - set(resolved) - {child.part_id}):
+        if unexpected := sorted(set(reconciled) - set(resolved)):
             msg = f"unexpected child {', '.join(unexpected)} appeared during reconciliation"
             return SplitDefect("reconcile-drift", msg, part_id=unexpected[0], field="children")
         return SplitDefect("write-unconfirmed", unconfirmed_message, part_id=child.part_id, field="create")
@@ -2764,50 +2817,76 @@ def create_linear_split_children(
             msg = f"rendered description for {child.part_id} does not carry one clean child marker"
             return stop(SplitDefect("invalid-child-marker", msg, part_id=child.part_id, field="description"))
 
-        if (
-            reconcile_defect := _reconcile_before_create(
-                proposal, resolved, client, target.project, specs_by_part
-            )
-        ) is not None:
-            return stop(reconcile_defect)
-        if child.part_id in resolved:
-            continue
-
-        unconfirmed_message: str | None = None
-        outcome: object = None
+        max_lookup_attempts = max(2, len(proposal.children) + 1)
+        state = _acquire_source_state(source_issue_id)
+        claimed_part_id: str | None = None
         try:
-            outcome = client.create_linear_issue(
-                team_id, project_id, child.assignee_id, state_id, label_ids, child.title, description
-            )
-        except Exception as exc:
-            if _is_named_type(exc, "ForeignTicketError"):
-                return stop(SplitDefect("write-refused", "Linear issue creation was refused (ForeignTicketError)", part_id=child.part_id, field="create"))
-            unconfirmed_message = f"Linear issue creation was not confirmed ({type(exc).__name__})"
+            for _ in range(max_lookup_attempts):
+                seen_epoch = _begin_part_lookup(state, child.part_id)
+                if seen_epoch is None:
+                    msg = f"another writer is already creating {child.part_id}"
+                    return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
 
-        if unconfirmed_message is None:
-            if _is_named_type(outcome, "LinearWriteRefused"):
-                msg = f"Linear issue creation was refused{_outcome_detail(outcome, ': ')}"
-                return stop(SplitDefect("write-refused", msg, part_id=child.part_id, field="create"))
-            if isinstance(outcome, Mapping):
-                verified = _verified_child(child, outcome, marker, target.project, adopted=False)
-                if isinstance(verified, SplitDefect):
-                    return stop(verified)
-                if any(prior.linear_id == verified.linear_id for prior in resolved.values()):
-                    msg = f"{verified.identifier} returned the same issue id as an earlier child"
-                    return stop(SplitDefect("duplicate-child-id", msg, part_id=child.part_id, field="issue_id"))
-                resolved[child.part_id] = verified
-                continue
-            if _is_named_type(outcome, "LinearWriteUnconfirmed"):
-                detail = _outcome_detail(outcome, " (")
-                unconfirmed_message = f"Linear issue creation was not confirmed{detail}{')' if detail else ''}"
+                if (
+                    reconcile_defect := _reconcile_before_create(
+                        proposal, resolved, client, target.project, specs_by_part
+                    )
+                ) is not None:
+                    return stop(reconcile_defect)
+                if child.part_id in resolved:
+                    break
+
+                claim = _claim_part_create(state, child.part_id, seen_epoch)
+                if claim == "claimed":
+                    claimed_part_id = child.part_id
+                    break
+                if claim == "in-flight":
+                    msg = f"another writer is already creating {child.part_id}"
+                    return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
             else:
-                unconfirmed_message = f"Linear issue creation returned unexpected {type(outcome).__name__}"
+                msg = f"concurrent writers changed children while reconciling {child.part_id}"
+                return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
 
-        if (
-            settle_defect := _settle_unconfirmed_child(
-                proposal, child, resolved, client, target.project, specs_by_part, unconfirmed_message
-            )
-        ) is not None:
-            return stop(settle_defect)
+            if child.part_id in resolved:
+                continue
+
+            unconfirmed_message: str | None = None
+            outcome: object = None
+            try:
+                outcome = client.create_linear_issue(
+                    team_id, project_id, child.assignee_id, state_id, label_ids, child.title, description
+                )
+            except Exception as exc:
+                if _is_named_type(exc, "ForeignTicketError"):
+                    return stop(SplitDefect("write-refused", "Linear issue creation was refused (ForeignTicketError)", part_id=child.part_id, field="create"))
+                unconfirmed_message = f"Linear issue creation was not confirmed ({type(exc).__name__})"
+
+            if unconfirmed_message is None:
+                if _is_named_type(outcome, "LinearWriteRefused"):
+                    msg = f"Linear issue creation was refused{_outcome_detail(outcome, ': ')}"
+                    return stop(SplitDefect("write-refused", msg, part_id=child.part_id, field="create"))
+                if isinstance(outcome, Mapping):
+                    verified = _verified_child(child, outcome, marker, target.project, adopted=False)
+                    if isinstance(verified, SplitDefect):
+                        return stop(verified)
+                    if any(prior.linear_id == verified.linear_id for prior in resolved.values()):
+                        msg = f"{verified.identifier} returned the same issue id as an earlier child"
+                        return stop(SplitDefect("duplicate-child-id", msg, part_id=child.part_id, field="issue_id"))
+                    resolved[child.part_id] = verified
+                    continue
+                if _is_named_type(outcome, "LinearWriteUnconfirmed"):
+                    detail = _outcome_detail(outcome, " (")
+                    unconfirmed_message = f"Linear issue creation was not confirmed{detail}{')' if detail else ''}"
+                else:
+                    unconfirmed_message = f"Linear issue creation returned unexpected {type(outcome).__name__}"
+
+            if (
+                settle_defect := _settle_unconfirmed_child(
+                    proposal, child, resolved, client, target.project, specs_by_part, unconfirmed_message
+                )
+            ) is not None:
+                return stop(settle_defect)
+        finally:
+            _release_source_state(source_issue_id, state, claimed_part_id=claimed_part_id)
 
     return LinearSplitCreateResult(children=_ordered_children(proposal, resolved))
