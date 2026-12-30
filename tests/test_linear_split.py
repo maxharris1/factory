@@ -3580,6 +3580,178 @@ def test_build_linear_child_specs_rejects_invalid_input(kwargs, match):
         build_linear_child_specs(**defaults)
 
 
+E2E_SOURCE_BODY = """\
+Risk: high
+Plan first: no
+Depends on: none
+Touches: lib/export.py, tests/test_export.py, docs/export.md
+Features: replay, new:upload-file
+
+## Goal
+
+Export replays.
+
+## Out of scope
+
+- Rollout
+
+## Acceptance criteria
+
+- ac-1: Write the export file (req: export) proof: unit
+- ac-2: Document the format (req: guide) proof: docs
+- ac-3: qa(upload-file): Upload an export (req: upload) proof: journey
+"""
+E2E_PLAN = """\
+## Plan
+
+Estimate: 500
+
+## Proposed split
+
+### Document exports
+
+- ac-1: Document the format (req: guide) proof: docs
+
+Touches: docs/export.md
+Depends on: part 2
+Estimate: 60
+
+### Build the exporter
+
+- ac-1: Write the export file (req: export) proof: unit
+
+Touches: lib/export.py, tests/test_export.py, lib/other.py
+Depends on: none
+Estimate: 240
+
+### Upload exports
+
+- ac-1: qa(upload-file): Upload an export (req: upload) proof: journey
+
+Requires: docker
+Depends on: part 2, LIN-7
+Estimate: 200
+"""
+
+
+def _e2e_inputs():
+    source = _make_issue_snapshot(
+        description=E2E_SOURCE_BODY,
+        project_id="proj-a",
+        team_id="team-1",
+        assignee_id="user-1",
+        labels=("backend", "api"),
+        target_branch="stack/parent",
+    )
+    plan = _make_plan_snapshot(plan_text=E2E_PLAN, plan_url="https://linear.app/team/issue/LIN-10#comment-1")
+    target = _policy_target(initiative=Initiative("init-1", 2, (), (), (), (Exclusion("ex-1", "New secrets", ISSUE),)))
+    return source, plan, target
+
+
+def test_build_linear_child_specs_end_to_end_on_an_oversized_plan():
+    source, plan, target = _e2e_inputs()
+
+    binding = source_revision_binding(source, plan, exclusions=("New secrets",))
+    assert (binding.identifier, binding.issue_id, binding.plan_comment_id) == ("LIN-10", "issue-uuid-1", "comment-1")
+    assert (binding.estimate, binding.deletions) == (500, None)
+    assert binding.description_sha256 == hashlib.sha256(E2E_SOURCE_BODY.encode()).hexdigest()
+    assert binding.plan_sha256 == hashlib.sha256(E2E_PLAN.encode()).hexdigest()
+    assert re.fullmatch(r"[0-9a-f]{16}", binding.intent_revision)
+
+    criteria_count = len(parse_intake(source.description, source.labels).criteria)
+    summary, size_defects = over_size_summary(binding, criteria_count, target.factory)
+    assert (summary, size_defects) == ("estimate=500 x1.6=800 (line 300), criteria=3 (line 6)", ())
+    depths, depth_defects = split_depths(source.identifier, target)
+    assert (depths, depth_defects) == ((1, 2, 2), ())
+
+    parts, parse_defects = parse_linear_split_parts(plan.plan_text)
+    ordered, edges, order_defects = order_linear_split_parts(parts)
+    children, build_defects = build_linear_child_specs(
+        source, plan, target, ordered, parent_constraints(source, target)
+    )
+    assert (parse_defects, order_defects, build_defects) == ((), (), ())
+    assert edges == (
+        NativeBlockerEdge("part-1", None, "part-2"),
+        NativeBlockerEdge("part-1", None, "part-3"),
+        NativeBlockerEdge(None, "LIN-7", "part-3"),
+    )
+
+    assert [(child.part_id, child.title, child.source_part_index, child.estimate) for child in children] == [
+        ("part-1", "Build the exporter", 2, 240),
+        ("part-2", "Document exports", 1, 60),
+        ("part-3", "Upload exports", 3, 200),
+    ]
+    for child in children:
+        assert (child.project_id, child.team_id, child.assignee_id) == ("proj-a", "team-1", "user-1")
+        assert child.target_branch == "stack/parent"
+        assert child.labels == ("api", "backend")
+        assert child.out_of_scope == ("Rollout", "New secrets")
+    assert [(child.touches, child.risk) for child in children] == [
+        (("lib/export.py", "tests/test_export.py"), "high"),
+        (("docs/export.md",), "low"),
+        (("docs/export.md", "lib/export.py", "tests/test_export.py"), "high"),
+    ]
+    assert [(child.requires, child.journeys) for child in children] == [
+        ((), ()),
+        ((), ()),
+        (("docker",), (Journey("upload-file", new=True),)),
+    ]
+    assert [(child.requirement_ids, child.proofs) for child in children] == [
+        (("export",), ("unit",)),
+        (("guide",), ("docs",)),
+        (("upload",), ("journey",)),
+    ]
+
+    _assert_clean_bodies(children)
+    for child in children:
+        assert claims_from_child(child.part_id, child.body) == child.claims
+    coverage = check_split_claims(
+        claims_from_child("parent", source.description), [claim for child in children for claim in child.claims]
+    )
+    assert coverage == CoverageReport()
+
+    source_depth, child_depth, max_depth = depths
+    proposal = LinearSplitProposal(
+        binding=binding,
+        children=children,
+        blocker_edges=edges,
+        coverage=coverage,
+        fingerprint=proposal_fingerprint(
+            binding=binding,
+            children=children,
+            blocker_edges=edges,
+            coverage=coverage,
+            target=target,
+            source_split_depth=source_depth,
+            child_split_depth=child_depth,
+            split_max_depth=max_depth,
+        ),
+        over_size_summary=summary,
+        source_split_depth=source_depth,
+        child_split_depth=child_depth,
+        split_max_depth=max_depth,
+    )
+    assert (proposal.decision_state, proposal.auto_create) == ("waiting-max-size", False)
+    assert json.loads(json.dumps(proposal.to_dict())) == proposal.to_dict()
+
+
+def test_build_linear_child_specs_is_deterministic_across_part_permutations():
+    source, plan, target = _e2e_inputs()
+    constraints = parent_constraints(source, target)
+    parts, _ = parse_linear_split_parts(plan.plan_text)
+
+    def build(raw_parts):
+        ordered, edges, order_defects = order_linear_split_parts(raw_parts)
+        children, build_defects = build_linear_child_specs(source, plan, target, ordered, constraints)
+        assert (order_defects, build_defects) == ((), ())
+        return edges, [replace(child, source_part_index=1) for child in children]
+
+    expected = build(parts)
+    assert len(expected[1]) == 3
+    for order in permutations(range(3)):
+        assert build(_permute_raw_parts(parts, order)) == expected
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
