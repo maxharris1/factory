@@ -1,12 +1,15 @@
 import os
 import shutil
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from lib.harness_env import (
     CPU_CAP,
+    MAC_UNSHARED_AWK,
     NEVER_INDEX,
     SHARED_CACHE_ENV,
     SHARED_CACHES,
@@ -168,6 +171,12 @@ def _read_only_npm(tmp_path: Path) -> dict[str, str]:
     return environ
 
 
+def _npm_owned_by_root(tmp_path: Path) -> dict[str, str]:
+    environ = _usable(tmp_path)
+    (Path(environ[SHARED_CACHE_ENV]) / "npm").symlink_to("/usr")
+    return environ
+
+
 def _npm_is_a_file(tmp_path: Path) -> dict[str, str]:
     environ = _usable(tmp_path)
     (Path(environ[SHARED_CACHE_ENV]) / "npm").write_text("", encoding="utf-8")
@@ -225,6 +234,8 @@ def _under(environ: dict[str, str], skip: tuple[str, ...] = ()) -> dict[str, str
 
 
 ROOTLESS = pytest.mark.skipif(os.geteuid() == 0, reason="root writes through any mode")
+MAC = pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS ACLs")
+UNREPAIRED = pytest.mark.skipif(sys.platform == "darwin", reason="a Mac repairs a cache its user owns")
 CACHE_CASES = [
     pytest.param(_usable, lambda e: _under(e), id="usable-root"),
     pytest.param(
@@ -237,7 +248,8 @@ CACHE_CASES = [
     pytest.param(_file_then_parent, lambda e: {}, id="file-then-parent-root"),
     pytest.param(_loop_then_parent, lambda e: {}, id="loop-then-parent-root"),
     pytest.param(_read_only_root, lambda e: {}, id="read-only-root", marks=ROOTLESS),
-    pytest.param(_read_only_npm, lambda e: _under(e, ("npm_config_cache",)), id="read-only-subdir", marks=ROOTLESS),
+    pytest.param(_read_only_npm, lambda e: _under(e, ("npm_config_cache",)), id="read-only-subdir", marks=[ROOTLESS, UNREPAIRED]),
+    pytest.param(_npm_owned_by_root, lambda e: _under(e, ("npm_config_cache",)), id="another-users-subdir", marks=ROOTLESS),
     pytest.param(_npm_is_a_file, lambda e: _under(e, ("npm_config_cache",)), id="subdir-is-a-file"),
     pytest.param(_npm_uppercase_override, lambda e: _under(e, ("npm_config_cache",)), id="npm-uppercase-override"),
     pytest.param(_npm_mixed_case_override, lambda e: _under(e, ("npm_config_cache",)), id="npm-mixed-case-override"),
@@ -248,19 +260,40 @@ CACHE_CASES = [
 ]
 
 
-def _python_caches(environ: dict[str, str]) -> dict[str, str]:
-    merged = {**environ, **shared_cache_env(environ)}
-    return {name: merged[name] for name in SHARED_CACHES if name in merged}
+def _python_run(environ: dict[str, str], platform: str = sys.platform) -> tuple[dict[str, str], str]:
+    lines: list[str] = []
+    merged = {**environ, **shared_cache_env(environ, log=lines.append, platform=platform)}
+    return {name: merged[name] for name in SHARED_CACHES if name in merged}, "\n".join(lines)
 
 
-def _shell_caches(environ: dict[str, str]) -> dict[str, str]:
+def _shell_run(environ: dict[str, str]) -> tuple[dict[str, str], str]:
     script = 'set -- kept; ' + shared_cache_sh() + '[ "$1" = kept ] || exit 9; env -0'
     out = subprocess.run(
         ["bash", "-c", script], env={"PATH": os.environ["PATH"], **environ},
         capture_output=True, check=True,
-    ).stdout.decode()
-    seen = dict(line.split("=", 1) for line in out.split("\0") if "=" in line)
-    return {name: seen[name] for name in SHARED_CACHES if name in seen}
+    )
+    seen = dict(line.split("=", 1) for line in out.stdout.decode().split("\0") if "=" in line)
+    return {name: seen[name] for name in SHARED_CACHES if name in seen}, out.stderr.decode()
+
+
+def _python_run_as_mac(environ: dict[str, str]) -> tuple[dict[str, str], str]:
+    return _python_run(environ, "darwin")
+
+
+def _shell_run_as_mac(environ: dict[str, str]) -> tuple[dict[str, str], str]:
+    fakes = Path(environ[SHARED_CACHE_ENV]).parent / "fakes"
+    fakes.mkdir()
+    (fakes / "uname").write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
+    (fakes / "uname").chmod(0o755)
+    return _shell_run({**environ, "PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}"})
+
+
+def _python_caches(environ: dict[str, str]) -> dict[str, str]:
+    return _python_run(environ)[0]
+
+
+def _shell_caches(environ: dict[str, str]) -> dict[str, str]:
+    return _shell_run(environ)[0]
 
 
 @pytest.mark.parametrize("caches", [_python_caches, _shell_caches], ids=["python", "shell"])
@@ -295,6 +328,282 @@ def test_shell_resolves_a_relative_root_from_an_inherited_logical_directory(tmp_
         capture_output=True, text=True, check=True,
     ).stdout
     assert os.path.samefile(tmp_path / "volume" / "cache", Path(uv).parent)
+
+
+BOTH = pytest.mark.parametrize("run", [_python_run, _shell_run], ids=["python", "shell"])
+
+
+@BOTH
+def test_usable_and_missing_caches_log_nothing(tmp_path: Path, run) -> None:
+    assert run(_usable(tmp_path))[1] == ""
+    assert run(_missing(tmp_path)) == ({}, "")
+
+
+@ROOTLESS
+@BOTH
+def test_another_users_cache_is_left_for_the_users_own_with_one_log_line(tmp_path: Path, run) -> None:
+    environ = _npm_owned_by_root(tmp_path)
+    env, log = run(environ)
+    assert env == _under(environ, ("npm_config_cache",))
+    npm = os.path.join(os.path.realpath(environ[SHARED_CACHE_ENV]), "npm")
+    [line] = log.splitlines()
+    problem = "is a link" if sys.platform == "darwin" else "is not writable"
+    assert f"{npm} {problem}" in line and "npm_config_cache" in line and "per-user cache" in line
+
+
+@ROOTLESS
+@BOTH
+def test_an_unwritable_cache_root_is_logged_once(tmp_path: Path, run) -> None:
+    environ = _read_only_root(tmp_path)
+    env, log = run(environ)
+    assert env == {}
+    [line] = log.splitlines()
+    assert f"{os.path.realpath(environ[SHARED_CACHE_ENV])} is not writable" in line
+
+
+AS_MAC = pytest.mark.parametrize("run", [_python_run_as_mac, _shell_run_as_mac], ids=["python", "shell"])
+
+
+@AS_MAC
+def test_a_mac_never_follows_a_linked_cache_out_of_the_root(tmp_path: Path, run) -> None:
+    environ = _usable(tmp_path)
+    sibling = tmp_path / "sibling"
+    sibling.mkdir(mode=0o700)
+    (sibling / "private").write_text("mine", encoding="utf-8")
+    (sibling / "private").chmod(0o600)
+    before = _permissions(sibling)
+    npm = Path(environ[SHARED_CACHE_ENV]) / "npm"
+    npm.symlink_to(sibling)
+    env, log = run(environ)
+    assert env == _under(environ, ("npm_config_cache",))
+    [line] = log.splitlines()
+    assert f"{npm.parent.resolve() / 'npm'} is a link" in line and "npm_config_cache" in line
+    assert _permissions(sibling) == before
+
+
+def _permissions(directory: Path) -> str:
+    flags = "-lden" if sys.platform == "darwin" else "-ldn"
+    return subprocess.run(
+        ["/bin/ls", flags, str(directory), *map(str, directory.iterdir())], capture_output=True, text=True, check=True
+    ).stdout
+
+
+@AS_MAC
+@pytest.mark.parametrize(
+    ("link", "target"),
+    [
+        pytest.param("npm/_cacache", "outside", id="npm-store"),
+        pytest.param("npm/_cacache/index-v5/c9", "outside", id="npm-index-folder"),
+        pytest.param("npm/_cacache/index-v5/c9/7a/entry", "outside/entry", id="npm-index-file"),
+        pytest.param("npm/_cacache/tmp", "removed", id="npm-dangling"),
+        pytest.param("npm/_logs", "outside", id="npm-logs"),
+        pytest.param("uv/wheels-v5/pypi", "outside", id="uv-folder"),
+        pytest.param("deno/dep_analysis_cache_v2", "outside/entry", id="deno-database"),
+    ],
+)
+def test_a_mac_refuses_a_link_that_takes_writes_out_of_a_cache(tmp_path: Path, run, link: str, target: str) -> None:
+    environ = _usable(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    (outside / "entry").write_text("mine", encoding="utf-8")
+    (outside / "entry").chmod(0o600)
+    before = _permissions(outside)
+    path = Path(environ[SHARED_CACHE_ENV]).resolve() / link
+    path.parent.mkdir(parents=True)
+    path.symlink_to(tmp_path / target)
+    env, log = run(environ)
+    [variable] = [name for name, sub in SHARED_CACHES.items() if sub == link.split("/")[0]]
+    assert env == _under(environ, (variable,))
+    [line] = log.splitlines()
+    assert f"{path} is a link; {variable} left unset" in line
+    assert _permissions(outside) == before
+
+
+@AS_MAC
+def test_a_mac_keeps_caches_with_the_links_their_tools_make(tmp_path: Path, run) -> None:
+    environ = _usable(tmp_path)
+    root = Path(environ[SHARED_CACHE_ENV])
+    (tmp_path / "package").mkdir()
+    (root / "uv" / "archive-v0" / "a1").mkdir(parents=True)
+    for link, target in {
+        "uv/wheels-v5/pypi/pluggy/1.7.0": "../../../archive-v0/a1",
+        "uv/wheels-v5/pypi/pluggy/1.6.0": "../../../archive-v0/pruned",
+        "uv/environments-v2/tool/bin/python": sys.executable,
+        "npm/_npx/0a1b/node_modules/local": tmp_path / "package",
+        "ms-playwright/chromium-1/mac/A.framework/Versions/Current": ".",
+    }.items():
+        (root / link).parent.mkdir(parents=True, exist_ok=True)
+        (root / link).symlink_to(target)
+    assert run(environ) == (_under(environ), "")
+
+
+@ROOTLESS
+@UNREPAIRED
+@AS_MAC
+@pytest.mark.parametrize("kind", ["bucket", "file"])
+def test_a_mac_checks_every_depth_of_a_cache(tmp_path: Path, run, kind: str) -> None:
+    environ = _usable(tmp_path)
+    bucket = Path(environ[SHARED_CACHE_ENV]) / "npm" / "_cacache" / "index-v5" / "c9" / "7a"
+    bucket.mkdir(parents=True)
+    (bucket / "entry").write_text("first", encoding="utf-8")
+    locked = bucket if kind == "bucket" else bucket / "entry"
+    locked.chmod(0o500 if kind == "bucket" else 0o400)
+    env, log = run(environ)
+    assert env == _under(environ, ("npm_config_cache",))
+    [line] = log.splitlines()
+    assert f"{locked} is not writable" in line and "npm_config_cache" in line
+
+
+COMMON = "delete,readattr,writeattr,readextattr,writeextattr,readsecurity"
+ON_DIR = f"list,add_file,search,add_subdirectory,delete_child,{COMMON}"
+ON_FILE_FROM_DIR = f"list,add_file,add_subdirectory,{COMMON}"
+ON_FILE = f"read,write,append,{COMMON}"
+NEW_DIR = [
+    f"group:staff allow {ON_DIR},directory_inherit",
+    f"group:staff allow {ON_FILE_FROM_DIR},file_inherit,directory_inherit,only_inherit",
+]
+CHILD_DIR = [
+    f"group:staff inherited allow {ON_DIR},directory_inherit",
+    f"group:staff inherited allow {ON_FILE_FROM_DIR},file_inherit,directory_inherit",
+]
+
+
+@pytest.mark.parametrize(
+    ("kind", "entries", "shared"),
+    [
+        pytest.param("d", NEW_DIR, True, id="dir"),
+        pytest.param("d", CHILD_DIR, True, id="inherited-dir"),
+        pytest.param("d", [*NEW_DIR, "user:max deny delete"], True, id="dir-with-an-unrelated-entry"),
+        pytest.param("d", [], False, id="dir-without-acl"),
+        pytest.param("d", ["group:staff allow readattr,file_inherit,directory_inherit"], False, id="dir-readattr-only"),
+        pytest.param("d", NEW_DIR[:1], False, id="dir-gives-files-nothing"),
+        pytest.param("d", NEW_DIR[1:], False, id="dir-itself-ungranted"),
+        pytest.param("d", [e.replace("staff", "admin") for e in NEW_DIR], False, id="dir-another-group"),
+        pytest.param("d", ["group:everyone deny delete", *NEW_DIR], False, id="dir-denied-first"),
+        pytest.param("d", [f"{e},limit_inherit" for e in NEW_DIR], False, id="dir-inherited-one-level"),
+        pytest.param("-", [f"group:staff inherited allow {ON_FILE}"], True, id="file"),
+        pytest.param("-", [], False, id="file-without-acl"),
+        pytest.param("-", ["group:staff inherited allow readattr"], False, id="file-readattr-only"),
+    ],
+)
+def test_a_mac_repairs_only_entries_without_the_staff_grants(kind: str, entries: list[str], shared: bool) -> None:
+    path = "/Users/Shared/factory cache/npm/a b"
+    listing = "\n".join(
+        [f"{kind}rwx------+ 3 codex-bot  staff  96 Dec 29 20:31 {path}", *(f" {i}: {e}" for i, e in enumerate(entries))]
+    )
+    found = subprocess.run(
+        ["awk", MAC_UNSHARED_AWK], input=listing + "\n", capture_output=True, text=True, check=True,
+        env={"PATH": os.environ["PATH"], "root": "/Users/Shared/factory cache/npm"},
+    ).stdout
+    assert found == ("" if shared else f"{kind}{path}\n")
+
+
+@pytest.fixture
+def private_umask():
+    old = os.umask(0o077)
+    yield
+    os.umask(old)
+
+
+def _write_by_inherited_acl_alone(directory: Path, file: Path) -> None:
+    file.chmod(0)
+    directory.chmod(0)
+    with file.open("a", encoding="utf-8") as handle:
+        handle.write("second")
+    (directory / "made").mkdir()
+    file.rename(directory / "moved")
+    (directory / "moved").unlink()
+
+
+@MAC
+@BOTH
+def test_a_mac_creates_caches_every_staff_user_can_write(tmp_path: Path, private_umask, run) -> None:
+    environ = _usable(tmp_path)
+    env, log = run(environ)
+    assert (env, log) == (_under(environ), "")
+    for path in env.values():
+        info = os.stat(path)
+        assert info.st_gid == 20
+        assert stat.S_IMODE(info.st_mode) & 0o2070 == 0o2070
+        nested = Path(path) / "_cacache" / "tmp"
+        nested.mkdir(parents=True)
+        (nested / "entry").write_text("first", encoding="utf-8")
+        _write_by_inherited_acl_alone(nested, nested / "entry")
+
+
+@MAC
+@BOTH
+def test_a_mac_repairs_a_cache_its_user_locked(tmp_path: Path, private_umask, run) -> None:
+    environ = _usable(tmp_path)
+    bucket = Path(environ[SHARED_CACHE_ENV]) / "npm" / "_cacache" / "index-v5" / "ab" / "cd"
+    bucket.mkdir(parents=True)
+    (bucket / "entry").write_text("first", encoding="utf-8")
+    assert run(environ) == (_under(environ), "")
+    _write_by_inherited_acl_alone(bucket, bucket / "entry")
+
+
+@MAC
+@BOTH
+def test_a_mac_adds_its_grants_beside_an_inherited_acl(tmp_path: Path, private_umask, run) -> None:
+    environ = _usable(tmp_path)
+    root = environ[SHARED_CACHE_ENV]
+    unrelated = "group:staff allow readattr,directory_inherit,file_inherit"
+    subprocess.run(["/bin/chmod", "+a", unrelated, root], check=True)
+    (Path(root) / "npm").mkdir()
+    (Path(root) / "npm" / "old").write_text("first", encoding="utf-8")
+    assert run(environ) == (_under(environ), "")
+    for sub in SHARED_CACHES.values():
+        child = Path(root) / sub / "child"
+        child.mkdir()
+        (child / "entry").write_text("first", encoding="utf-8")
+        _write_by_inherited_acl_alone(child, child / "entry")
+    for path in (Path(root) / "npm", Path(root) / "npm" / "old"):
+        listed = _listed_acl(path)
+        assert any("inherited allow readattr" in line for line in listed)
+    assert run(environ) == (_under(environ), "")
+    assert _listed_acl(Path(root) / "npm" / "old") == listed
+
+
+def _listed_acl(path: Path) -> list[str]:
+    out = subprocess.run(["/bin/ls", "-lde", str(path)], capture_output=True, text=True, check=True).stdout
+    return out.splitlines()[1:]
+
+
+@pytest.fixture
+def lock_as_another_account():
+    locked: list[Path] = []
+
+    def lock(path: Path) -> None:
+        path.mkdir(parents=True)
+        os.chflags(path, stat.UF_IMMUTABLE)
+        locked.append(path)
+
+    yield lock
+    for path in locked:
+        os.chflags(path, 0)
+
+
+@MAC
+@BOTH
+@pytest.mark.parametrize("locked", ["_cacache/tmp", "_cacache/index-v5/c9/7a"])
+def test_a_mac_leaves_a_cache_with_a_locked_subdirectory(
+    tmp_path: Path, lock_as_another_account, run, locked: str
+) -> None:
+    environ = _usable(tmp_path)
+    assert run(environ) == (_under(environ), "")
+    lock_as_another_account(Path(environ[SHARED_CACHE_ENV]) / "npm" / locked)
+    env, log = run(environ)
+    assert env == _under(environ, ("npm_config_cache",))
+    [line] = log.splitlines()
+    assert f"/npm/{locked} is not writable" in line and "npm_config_cache" in line
+
+
+@MAC
+@BOTH
+def test_a_mac_keeps_node_compile_with_another_users_private_folder(tmp_path: Path, lock_as_another_account, run) -> None:
+    environ = _usable(tmp_path)
+    lock_as_another_account(Path(environ[SHARED_CACHE_ENV]) / "node-compile" / "v24.0.0-arm64-00000000-999")
+    assert run(environ) == (_under(environ), "")
 
 
 NPM = shutil.which("npm")
