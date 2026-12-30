@@ -1,10 +1,12 @@
 import copy
 import hashlib
 import os
+import shutil
 import socket
 import stat
 import subprocess
 import sys
+import unicodedata
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -239,6 +241,63 @@ def _entry(path: str, content: bytes = b"hello\n", *, status: str = "added", mod
     return SourceEntry(path, status, mode, actual, content, complete)
 
 
+def _norm_key(path: str) -> str:
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _preflight_materialize(plan: CorrectionFilePlan, dest_resolved: Path) -> list[tuple[tuple[str, ...], Path, bytes]]:
+    validated: list[tuple[tuple[str, ...], Path, bytes]] = []
+    seen_keys: set[str] = set()
+    seen_dirs: dict[str, str] = {}
+    for item in plan.files:
+        parts = tuple(item.path.split("/"))
+        if not item.path or "\\" in item.path or any(part in ("", ".", "..") for part in parts):
+            raise ValueError(f"Unsafe target path: {item.path}")
+
+        key = _norm_key(item.path)
+        ancs = tuple((_norm_key(p), p) for p in ("/".join(parts[:idx]) for idx in range(1, len(parts))))
+        if key in seen_keys or key in seen_dirs:
+            raise FileExistsError(f"Colliding target in plan: {item.path}")
+        for anc_key, anc_raw in ancs:
+            if anc_key in seen_keys or (anc_key in seen_dirs and seen_dirs[anc_key] != anc_raw):
+                raise ValueError(f"Unsafe parent path: {dest_resolved / anc_raw}")
+        seen_keys.add(key)
+        for anc_key, anc_raw in ancs:
+            seen_dirs[anc_key] = anc_raw
+
+        current = dest_resolved
+        parent_exists = True
+        for part in parts[:-1]:
+            entries = os.listdir(current)
+            nxt = current / part
+            try:
+                st = os.lstat(nxt)
+            except FileNotFoundError:
+                if any(_norm_key(name) == _norm_key(part) for name in entries):
+                    raise ValueError(f"Unsafe parent path: {nxt}")
+                parent_exists = False
+                break
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or part not in entries:
+                raise ValueError(f"Unsafe parent path: {nxt}")
+            current = nxt
+
+        target = dest_resolved.joinpath(*parts)
+        if parent_exists:
+            entries = os.listdir(current)
+            try:
+                os.lstat(target)
+            except FileNotFoundError:
+                if any(_norm_key(name) == _norm_key(parts[-1]) for name in entries):
+                    raise FileExistsError(f"Target collides with existing path: {target}")
+            else:
+                raise FileExistsError(f"Target already exists: {target}")
+        resolved = target.resolve(strict=False)
+        if not resolved.is_relative_to(dest_resolved) or resolved == dest_resolved:
+            raise ValueError(f"Target escapes destination: {target}")
+        validated.append((parts, target, item.content))
+    return validated
+
+
 def _materialize(plan: CorrectionFilePlan, repo: Path, dest: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(dest), plan.base_sha], check=True, capture_output=True, text=True)
     head = _git(dest, "rev-parse", "HEAD")
@@ -246,10 +305,8 @@ def _materialize(plan: CorrectionFilePlan, repo: Path, dest: Path) -> None:
         raise ValueError(f"Worktree HEAD {head} does not match trusted base {plan.base_sha}")
 
     dest_resolved = dest.resolve()
-    for item in plan.files:
-        parts = item.path.split("/")
-        if not item.path or "\\" in item.path or any(part in ("", ".", "..") for part in parts):
-            raise ValueError(f"Unsafe target path: {item.path}")
+    validated = _preflight_materialize(plan, dest_resolved)
+    for parts, target, content in validated:
         current = dest_resolved
         for part in parts[:-1]:
             current = current / part
@@ -260,16 +317,12 @@ def _materialize(plan: CorrectionFilePlan, repo: Path, dest: Path) -> None:
                 st = os.lstat(current)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 raise ValueError(f"Unsafe parent path: {current}")
-        target = current / parts[-1]
-        resolved = target.resolve(strict=False)
-        if not resolved.is_relative_to(dest_resolved) or resolved == dest_resolved:
-            raise ValueError(f"Target escapes destination: {target}")
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
         try:
             os.fchmod(fd, 0o644)
             with os.fdopen(fd, "wb") as handle:
                 fd = -1
-                handle.write(item.content)
+                handle.write(content)
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -311,6 +364,10 @@ PLAN_CASES = [
     ("path-collision", "exact-collision", lambda e: _one(e, "README.md")),
     ("path-collision", "case-alias", lambda e: _one(e, "readme.MD")),
     ("path-collision", "nfc-nfd-alias", lambda e: _one(e, "cafe\u0301.txt")),
+    ("path-collision", "base-dir-case-alias", lambda e: _one(e, "SRC/new.py")),
+    ("path-collision", "new-dir-case-alias", lambda e: _two(e, "Mixed/a", "mixed/b")),
+    ("path-collision", "nested-dir-case-alias", lambda e: _two(e, "src/Sub/a.py", "src/sub/b.py")),
+    ("path-collision", "new-dir-nfc-nfd-alias", lambda e: _two(e, "caf\u00e9/a.py", "cafe\u0301/b.py")),
     ("path-collision", "new-file-alias", lambda e: _two(e, "new/File.txt", "new/file.txt")),
     ("path-collision", "new-file-ancestor", lambda e: _two(e, "new/dir", "new/dir/child.txt")),
     ("unsafe-path", "parent-traversal", lambda e: _one(e, "../x")),
@@ -461,3 +518,76 @@ def test_ac2_plan_is_offline(tmp_path, monkeypatch):
         monkeypatch.setattr(owner, name, forbidden)
     assert isinstance(plan_correction_files(binding, manifest, base_tree, enabled=True), CorrectionFilePlan)
     assert isinstance(plan_correction_files(binding, replace(manifest, complete=False), base_tree, enabled=True), CorrectionRejection)
+
+
+def test_ac2_allows_identical_shared_parents_and_rejects_dir_aliases(tmp_path):
+    env = _init_synthetic_repo(tmp_path)
+
+    for builder in (lambda e: _one(e, "SRC/new.py"), lambda e: _two(e, "Mixed/a", "mixed/b")):
+        binding, manifest, base_tree, enabled = builder(env)
+        result = plan_correction_files(binding, manifest, base_tree, enabled=enabled)
+        assert isinstance(result, CorrectionRejection) and result.reason_code == "path-collision"
+
+    for name, paths in (("base-parent", ("src/one.py", "src/two.py")), ("new-parent", ("Mixed/a", "Mixed/b"))):
+        binding, manifest, base_tree, enabled = _two(env, *paths)
+        plan = plan_correction_files(binding, manifest, base_tree, enabled=enabled)
+        assert isinstance(plan, CorrectionFilePlan)
+        dest = tmp_path / f"wt-{name}"
+        _materialize(plan, env.repo, dest)
+        _git(dest, "-c", "core.ignorecase=true", "add", "-A")
+        assert _git(dest, "diff", "--cached", "--name-only").splitlines() == sorted(paths)
+
+
+def test_ac2_materializer_rejects_later_collision_before_any_write(tmp_path, monkeypatch):
+    env = _init_synthetic_repo(tmp_path)
+    plan = plan_correction_files(*_good_inputs(env), enabled=True)
+    assert isinstance(plan, CorrectionFilePlan)
+    real_git = _git
+
+    def run_with_hook(dest: Path, hook):
+        def wrapped(repo: Path, *args: str) -> str:
+            if repo == dest and args == ("rev-parse", "HEAD"):
+                hook(dest)
+            return real_git(repo, *args)
+
+        monkeypatch.setattr(sys.modules[__name__], "_git", wrapped)
+        return _materialize(plan, env.repo, dest)
+
+    wt_file = tmp_path / "wt-collision-file"
+    with pytest.raises(FileExistsError):
+        run_with_hook(wt_file, lambda d: (d / "src" / "added.py").write_bytes(b"preexisting\n"))
+    assert not (wt_file / "nested").exists()
+    assert real_git(wt_file, "status", "--porcelain", "-uall").splitlines() == ["?? src/added.py"]
+    assert (wt_file / "src" / "added.py").read_bytes() == b"preexisting\n"
+
+    wt_symlink = tmp_path / "wt-collision-symlink"
+    def plant_parent_symlink(d: Path) -> None:
+        shutil.rmtree(d / "src")
+        os.symlink(str(env.outside), d / "src")
+
+    with pytest.raises(ValueError, match="Unsafe parent path"):
+        run_with_hook(wt_symlink, plant_parent_symlink)
+    assert not (wt_symlink / "nested").exists()
+    assert "?? nested/dir/notes.md" not in real_git(wt_symlink, "status", "--porcelain", "-uall").splitlines()
+    assert list(env.outside.iterdir()) == []
+
+    wt_dangling = tmp_path / "wt-collision-dangling"
+    with pytest.raises(FileExistsError):
+        run_with_hook(wt_dangling, lambda d: os.symlink(str(env.outside / "pwned"), d / "src" / "added.py"))
+    assert not (wt_dangling / "nested").exists()
+    assert "?? nested/dir/notes.md" not in real_git(wt_dangling, "status", "--porcelain", "-uall").splitlines()
+    assert list(env.outside.iterdir()) == []
+
+    monkeypatch.setattr(sys.modules[__name__], "_git", real_git)
+    real_open = os.open
+    seen_flags: list[int] = []
+
+    def tracking_open(path, flags, *args, **kwargs):
+        seen_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    wt_clean = tmp_path / "wt-clean"
+    _materialize(plan, env.repo, wt_clean)
+    assert real_git(wt_clean, "status", "--porcelain", "-uall").splitlines() == ["?? nested/dir/notes.md", "?? src/added.py"]
+    assert len(seen_flags) == 2 and all((f & os.O_EXCL) and (f & os.O_NOFOLLOW) for f in seen_flags)

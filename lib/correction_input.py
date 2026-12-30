@@ -206,9 +206,9 @@ def _path_key(path: str) -> str:
     return unicodedata.normalize("NFC", path).casefold()
 
 
-def _ancestors(key: str) -> tuple[str, ...]:
-    parts = key.split("/")
-    return tuple("/".join(parts[:idx]) for idx in range(1, len(parts)))
+def _dir_ancestors(path: str) -> tuple[tuple[str, str], ...]:
+    parts = path.split("/")
+    return tuple((_path_key(prefix), prefix) for prefix in ("/".join(parts[:idx]) for idx in range(1, len(parts))))
 
 
 def _path_issue(path: str) -> Literal["unsafe-path", "metadata-path"] | None:
@@ -307,19 +307,29 @@ def plan_correction_files(
         planned.append(PlannedFile(entry.path, content, digest))
 
     base_keys = {_path_key(path) for path in base_tree.entries}
-    base_ancestors = {anc for key in base_keys for anc in _ancestors(key)}
+    base_dirs: dict[str, set[str]] = {}
+    for path in base_tree.entries:
+        for anc_key, anc_raw in _dir_ancestors(path):
+            base_dirs.setdefault(anc_key, set()).add(anc_raw)
     seen_keys: set[str] = set()
-    seen_ancestors: set[str] = set()
+    seen_dirs: dict[str, str] = {}
     for item in planned:
         key = _path_key(item.path)
-        ancs = _ancestors(key)
+        ancs = _dir_ancestors(item.path)
         if (
-            key in base_keys or key in base_ancestors or any(anc in base_keys for anc in ancs)
-            or key in seen_keys or key in seen_ancestors or any(anc in seen_keys for anc in ancs)
+            key in base_keys or key in base_dirs
+            or key in seen_keys or key in seen_dirs
+            or any(
+                anc_key in base_keys or anc_key in seen_keys
+                or (anc_key in base_dirs and base_dirs[anc_key] != {anc_raw})
+                or (anc_key in seen_dirs and seen_dirs[anc_key] != anc_raw)
+                for anc_key, anc_raw in ancs
+            )
         ):
             return _reject("path-collision", f"Planned path collides: {item.path}")
         seen_keys.add(key)
-        seen_ancestors.update(ancs)
+        for anc_key, anc_raw in ancs:
+            seen_dirs[anc_key] = anc_raw
 
     return CorrectionFilePlan(
         binding.correction_branch, binding.base_sha, binding.source_head_sha,
