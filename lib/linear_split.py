@@ -28,7 +28,14 @@ from lib.followups import (
 from lib.handoff import plan_deletions, plan_estimate
 from lib.intent_snapshot import freeze
 from lib.journeys import qa_tag
-from lib.split_coverage import Claim, CoverageReport, Deferral, claims_from_criteria
+from lib.split_coverage import (
+    Claim,
+    CoverageReport,
+    Deferral,
+    check_coverage,
+    check_split_claims,
+    claims_from_criteria,
+)
 
 if TYPE_CHECKING:
     from lib.factory_md import FactoryConfig
@@ -1837,3 +1844,108 @@ def build_linear_child_specs(
         specs.append(replace(spec, body=rendered))
 
     return ((), tuple(defects)) if defects else (tuple(specs), ())
+
+
+def _merge_coverage(first: CoverageReport, second: CoverageReport) -> CoverageReport:
+    dropped: dict[str, set[str]] = {}
+    for outcome_id, proof_ids in (*first.downgraded, *second.downgraded):
+        dropped.setdefault(outcome_id, set()).update(proof_ids)
+    invalid_deferrals = {*first.invalid_deferrals, *second.invalid_deferrals}
+    return CoverageReport(
+        missing=tuple(sorted({*first.missing, *second.missing})),
+        downgraded=tuple((outcome_id, tuple(sorted(dropped[outcome_id]))) for outcome_id in sorted(dropped)),
+        unassigned=tuple(sorted({*first.unassigned, *second.unassigned})),
+        unknown=tuple(sorted({*first.unknown, *second.unknown})),
+        invalid_deferrals=tuple(sorted(invalid_deferrals)),
+        deferred=tuple(sorted({*first.deferred, *second.deferred} - invalid_deferrals)),
+    )
+
+
+def _split_coverage(
+    criteria: Iterable[str], children: Sequence[LinearChildSpec], target: LinearSplitTarget
+) -> CoverageReport:
+    claims = tuple(claim for child in children for claim in child.claims)
+    coverage = check_split_claims(claims_from_criteria("parent", criteria), claims, target.deferrals)
+    initiative = target.initiative
+    if initiative is None or not {child.part_id for child in children} <= {item.id for item in initiative.slices}:
+        return coverage
+    return _merge_coverage(coverage, check_coverage(initiative, claims, target.deferrals))
+
+
+def _coverage_gap_message(coverage: CoverageReport) -> str:
+    downgraded = tuple(f"{outcome_id} (dropped {', '.join(proofs)})" for outcome_id, proofs in coverage.downgraded)
+    gaps = (
+        ("missing", coverage.missing),
+        ("downgraded", downgraded),
+        ("unassigned", coverage.unassigned),
+        ("unknown", coverage.unknown),
+        ("invalid deferrals", coverage.invalid_deferrals),
+    )
+    named = "; ".join(f"{name} {', '.join(items)}" for name, items in gaps if items)
+    return f"the split does not cover its requirements: {named}"
+
+
+def preview_linear_split(
+    source: LinearIssueSnapshot, plan: LinearPlanSnapshot, target: LinearSplitTarget
+) -> LinearSplitPreviewResult:
+    """Return a read-only split proposal for an oversized plan, or no proposal and every defect found.
+
+    Either way the split stays `waiting-max-size` until the operator decides.
+    """
+    if not isinstance(plan, LinearPlanSnapshot):
+        raise TypeError(f"plan must be a LinearPlanSnapshot, got {type(plan).__name__}")
+    constraints = parent_constraints(source, target)
+    exclusions = () if target.initiative is None else tuple(item.text for item in target.initiative.exclusions)
+    binding = source_revision_binding(source, plan, exclusions=exclusions)
+    criteria = parse_intake(source.description, source.labels).criteria
+
+    summary, size_defects = over_size_summary(binding, len(criteria), target.factory)
+    defects = list(size_defects)
+
+    depths, depth_defects = split_depths(source.identifier, target)
+    defects += depth_defects
+    if depths is not None and depths[0] >= depths[2]:
+        message = f"{source.identifier} is at split depth {depths[0]} and the limit is {depths[2]}"
+        defects.append(SplitDefect("split-depth-exceeded", message, field="ancestry"))
+
+    children: tuple[LinearChildSpec, ...] = ()
+    edges: tuple[NativeBlockerEdge, ...] = ()
+    coverage: CoverageReport | None = None
+    raw_parts, parse_defects = parse_linear_split_parts(plan.plan_text)
+    defects += parse_defects
+    if raw_parts:
+        ordered, edges, order_defects = order_linear_split_parts(raw_parts, source.blocked_by)
+        defects += order_defects
+        children, build_defects = build_linear_child_specs(source, plan, target, ordered, constraints)
+        defects += build_defects
+    if children:
+        coverage = _split_coverage(criteria, children, target)
+        if not coverage.ok:
+            defects.append(SplitDefect("coverage-gap", _coverage_gap_message(coverage), field="coverage"))
+
+    if defects or summary is None or depths is None or coverage is None:
+        return LinearSplitPreviewResult(
+            ok=False, proposal=None, defects=tuple(defects), coverage=coverage, binding=binding
+        )
+    source_depth, child_depth, max_depth = depths
+    proposal = LinearSplitProposal(
+        binding=binding,
+        children=children,
+        blocker_edges=edges,
+        coverage=coverage,
+        fingerprint=proposal_fingerprint(
+            binding=binding,
+            children=children,
+            blocker_edges=edges,
+            coverage=coverage,
+            source_split_depth=source_depth,
+            child_split_depth=child_depth,
+            split_max_depth=max_depth,
+            target=target,
+        ),
+        over_size_summary=summary,
+        source_split_depth=source_depth,
+        child_split_depth=child_depth,
+        split_max_depth=max_depth,
+    )
+    return LinearSplitPreviewResult(ok=True, proposal=proposal, defects=(), coverage=coverage, binding=binding)
