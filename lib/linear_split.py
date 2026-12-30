@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 
 SCHEMA_VERSION = 1
 DECISION_STATE = "waiting-max-size"
+LINEAR_ISSUE_ID_QUERY = "query($issue: String!) { issue(id: $issue) { id identifier } }"
 
 AncestryKind = Literal["split", "followup"]
 _ANCESTRY_KINDS = frozenset(("split", "followup"))
@@ -2470,6 +2471,8 @@ class LinearSplitClient(Protocol):
     ) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot]: ...
     def linear_team_scope(self, team_id: str) -> LinearTeamScopeLike: ...
     def linear_split_children(self, source_issue_id: str) -> Sequence[Mapping[str, Any]]: ...
+    def linear_blocks(self, issue_id: str) -> Sequence[str]: ...
+    def create_linear_blocks(self, blocker_id: str, blocked_id: str) -> str | object: ...
     def create_linear_issue(
         self,
         team_id: str,
@@ -2480,6 +2483,50 @@ class LinearSplitClient(Protocol):
         title: str,
         description: str,
     ) -> Mapping[str, Any] | object: ...
+
+
+def _resolve_external_blocker_id(client: LinearSplitClient, key: str) -> str | SplitDefect:
+    def unresolved(message: str) -> SplitDefect:
+        return SplitDefect("unresolved-external-blocker", message, field="external_blockers")
+
+    if not isinstance(key, str) or not _LINEAR_KEY.fullmatch(key):
+        return unresolved("invalid external blocker key")
+
+    message = f"could not resolve external blocker {key}"
+    try:
+        lookup = getattr(client, "linear_issue_id", None)
+        if callable(lookup):
+            issue = lookup(key)
+        else:
+            source = getattr(client, "source")
+            document = source._linear_request({"query": LINEAR_ISSUE_ID_QUERY, "variables": {"issue": key}})
+            if not isinstance(document, Mapping) or "errors" in document:
+                return unresolved(message)
+            data = document.get("data")
+            issue = data.get("issue") if isinstance(data, Mapping) else None
+        if isinstance(issue, Mapping) and issue.get("identifier") == key:
+            issue_id = issue.get("id")
+            if isinstance(issue_id, str) and issue_id and issue_id == issue_id.strip():
+                return issue_id
+    except Exception as exc:
+        return unresolved(f"{message} ({type(exc).__name__})")
+    return unresolved(message)
+
+
+def _blocker_edge_defect(
+    proposal: LinearSplitProposal, specs_by_part: Mapping[str, LinearChildSpec]
+) -> SplitDefect | None:
+    for edge in proposal.blocker_edges:
+        blocked = edge.blocked_part_id
+        if blocked not in specs_by_part:
+            return SplitDefect("invalid-blocker-edge", "unknown blocked part", field="blocked_part_id")
+        if edge.blocker_part_id is not None and edge.blocker_part_id not in specs_by_part:
+            return SplitDefect("invalid-blocker-edge", "unknown blocker part", blocked, "blocker_part_id")
+        if edge.blocker_issue_key is not None and not _LINEAR_KEY.fullmatch(edge.blocker_issue_key):
+            return SplitDefect("invalid-blocker-edge", "invalid external blocker key", blocked, "blocker_issue_key")
+        if edge.blocker_part_id == blocked:
+            return SplitDefect("self-blocker-edge", "a part cannot block itself", blocked, "blocker_edges")
+    return None
 
 
 def _is_named_type(value: object, name: str) -> bool:
@@ -2846,6 +2893,8 @@ def create_linear_split_children(
             return LinearSplitCreateResult(stopped=SplitDefect("duplicate-child-part", msg, part_id=child.part_id, field="children"))
         specs_by_part[child.part_id] = child
 
+    if defect := _blocker_edge_defect(proposal, specs_by_part):
+        return LinearSplitCreateResult(stopped=defect)
     if initial_defects := decision_defects(decision, proposal, approvals):
         return LinearSplitCreateResult(stopped=initial_defects[0])
 
