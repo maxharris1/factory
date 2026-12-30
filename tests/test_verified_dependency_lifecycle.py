@@ -131,7 +131,8 @@ def test_handled_factory_approval_satisfies_evaluator_without_native_approval(fa
     factory.job("review", "codex", "c-approve")
     factory.shipped()
     assert factory.evaluate(APPROVAL) == VerifiedDependencyResult(
-        True, "verified-review-head", source_sha=HEAD, base_sha=BASE, pr_number=42, artifact_digest=DIGEST
+        True, "verified-review-head", source_sha=HEAD, base_sha=BASE, pr_number=42, artifact_digest=DIGEST,
+        verified_policy=POLICY,
     )
 
 

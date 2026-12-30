@@ -201,7 +201,7 @@ def with_artifact(**changes):
 def test_ac2_accepts_independent_trusted_approval_at_current_revision(reviews):
     result = evaluate_verified_dependency(POLICY, evidence(*reviews), now=NOW)
     target = verify_review_target(POLICY, TRACKER, REVIEW_PR, now=NOW)
-    assert result.satisfied and result == replace(target, artifact_digest=DIGEST)
+    assert result.satisfied and result == replace(target, artifact_digest=DIGEST, verified_policy=POLICY)
 
 
 @pytest.mark.parametrize("snapshot", [
@@ -223,6 +223,7 @@ def test_ac2_accepts_independent_approval_success_checks_and_approved_digest(sna
         base_sha="b" * 40,
         pr_number=42,
         artifact_digest=DIGEST,
+        verified_policy=POLICY,
     )
 
 
@@ -523,5 +524,10 @@ def test_ac3_not_wired_live():
 
     evaluators = ("evaluate_blocker_waits", "evaluate_verified_dependency", "verify_review_target")
     assert mentions("verified_review_heads", *evaluators) == {"lib/feeder_gates.py", "lib/verified_dependency.py"}
-    assert mentions("verified_dependency") == {"lib/feeder_gates.py", "lib/queue.py", "lib/verified_dependency.py"}
+    assert mentions("verified_dependency") == {
+        "lib/correction_input.py",
+        "lib/feeder_gates.py",
+        "lib/queue.py",
+        "lib/verified_dependency.py",
+    }
     assert mentions("factory_review_evidence") == {"lib/queue.py"}

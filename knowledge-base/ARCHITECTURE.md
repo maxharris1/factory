@@ -203,6 +203,14 @@ evidence check never blocks. Review jobs do not record `base_sha` yet and nothin
 production calls the adapter
 ([adapter tests](../tests/test_verified_dependency_lifecycle.py)).
 
+The offline [correction helper](../lib/correction_input.py) is disabled by default.
+It requires private operator authorization and a successful decision for the same
+source policy. It binds the source head, trusted base, artifact digest and allowed
+paths with blob digests to one correction branch in the same repository. This
+in-memory binding grants no consumer eligibility, review credit or integration
+rights. A human must reconcile any replacement with the original PR
+([binding tests](../tests/test_correction_input.py)).
+
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
 the PR's own number if there is no such row. With `follow_up.max_depth` set, the
