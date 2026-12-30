@@ -4253,8 +4253,8 @@ ANCESTRY_CYCLE = {
 }
 
 
-def _qa_surface(path):
-    qa = QaConfig((), QaLane("qa", "claude"), "default", paths=("lib/dashboard_static/**",))
+def _qa_surface(path, qa_path="lib/dashboard_static/**"):
+    qa = QaConfig((), QaLane("qa", "claude"), "default", paths=(qa_path,))
     return {
         "source": {"description": E2E_SOURCE_BODY.replace("docs/export.md", path)},
         "plan": _edited_plan(("docs/export.md", path)),
@@ -4374,6 +4374,18 @@ def _qa_surface(path):
         ),
         (_qa_surface("lib/dashboard_static/"), ["qa-paths-without-qa"], CoverageReport()),
         (_qa_surface("lib/**"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("lib/*.py", "lib/dashboard*.py"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("lib/**/*.md"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("**/*.css"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("docs/../lib/dashboard_static/a.css"), ["qa-paths-without-qa"], CoverageReport()),
+        (
+            {
+                "source": {"description": re.sub("Touches: .*\n", "", E2E_SOURCE_BODY)},
+                "plan": _edited_plan(("Document the format", "Document w*/a.tsx"), ("Touches: docs/export.md\n", "")),
+            },
+            ["qa-paths-without-qa"],
+            CoverageReport(),
+        ),
         (
             {
                 "source": {"description": re.sub("Touches: .*\n", "", E2E_SOURCE_BODY)},
@@ -4441,6 +4453,11 @@ def _qa_surface(path):
         "risk-downgrade-bold-label",
         "qa-directory-without-qa",
         "qa-glob-without-qa",
+        "qa-overlapping-globs-without-qa",
+        "qa-suffix-glob-without-qa",
+        "qa-leading-glob-without-qa",
+        "qa-parent-segment-without-qa",
+        "qa-prose-glob-without-qa",
         "qa-prose-path-without-qa",
         "tickets-not-linear",
         "repo-mismatch",
@@ -4503,6 +4520,9 @@ BOLD_CRITERIA = (
         {"plan": _edited_plan(("Touches: docs/export.md", "**Risk**: low\n**Touches**: docs/export.md"))},
         _qa_surface("lib/dashboard_api.py"),
         _qa_surface("lib/*.py"),
+        _qa_surface("lib/**/*.md", "lib/dashboard*.py"),
+        _qa_surface("lib/*/a.py", "lib/dashboard*.py"),
+        _qa_surface("**/*.md", "lib/dashboard*.py"),
     ],
     ids=[
         "renumbered-untagged-criterion",
@@ -4512,6 +4532,9 @@ BOLD_CRITERIA = (
         "bold-labels-inside-the-parent",
         "file-beside-qa-paths",
         "glob-beside-qa-paths",
+        "suffix-glob-beside-qa-glob",
+        "nested-glob-beside-qa-glob",
+        "leading-glob-beside-qa-glob",
     ],
 )
 def test_preview_linear_split_accepts_compatible_variants(changed):
@@ -4632,12 +4655,12 @@ def test_module_is_pure():
             "HEADING",
             "SplitPart",
             "approved_design_refs",
-            "missing_qa_parts",
             "split_bounds",
             "split_criteria",
             "split_design_ref_field",
             "split_goal",
             "split_scope",
+            "split_write_paths",
         },
         "lib.handoff": {"plan_deletions", "plan_estimate"},
         "lib.intent_snapshot": {"freeze"},

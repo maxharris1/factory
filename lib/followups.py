@@ -793,7 +793,7 @@ def _ungated(paragraphs: Iterable[str]) -> tuple[str, ...]:
     return tuple(text for text in paragraphs if not parse_gate_lines(text, ""))
 
 
-def _split_write_paths(part: SplitPart, *, include_goal: bool = False) -> tuple[str, ...]:
+def split_write_paths(part: SplitPart, *, include_goal: bool = False) -> tuple[str, ...]:
     """The paths the part writes: its `Touches:` field, else every path its prose names
     except the read-only ones (see `_read_only_words`)."""
     if part.touches is not None:
@@ -898,7 +898,7 @@ def _split_write_set(
     *,
     include_goal: bool = False,
 ) -> tuple[str, ...]:
-    return tuple(path for path in _split_write_paths(part, include_goal=include_goal) if path_matches(parent, path))
+    return tuple(path for path in split_write_paths(part, include_goal=include_goal) if path_matches(parent, path))
 
 
 def missing_qa_parts(
@@ -913,7 +913,7 @@ def missing_qa_parts(
         write_paths = (
             _split_write_set(part, parent_touches, include_goal=True)
             if parent_touches
-            else _split_write_paths(part, include_goal=True)
+            else split_write_paths(part, include_goal=True)
         )
         if any(matches_at_or_under(qa_paths, path) for path in write_paths) and not any(
             qa_tag(criterion) is not None for criterion in part.criteria

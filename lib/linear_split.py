@@ -25,12 +25,12 @@ from lib.followups import (
     HEADING,
     SplitPart,
     approved_design_refs,
-    missing_qa_parts,
     split_bounds,
     split_criteria,
     split_design_ref_field,
     split_goal,
     split_scope,
+    split_write_paths,
 )
 from lib.handoff import plan_deletions, plan_estimate
 from lib.intent_snapshot import freeze
@@ -1707,6 +1707,39 @@ def _globs_contained(
     return matched_valid_path
 
 
+def _globs_overlap(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
+    """Whether some repo-relative path matches both globs."""
+    pending = [
+        (left, right, True)
+        for left in _skip_glob_repeats(first, {(0, False)})
+        for right in _skip_glob_repeats(second, {(0, False)})
+    ]
+    visited = set(pending)
+    while pending:
+        left, right, segment_start = pending.pop()
+        if not segment_start and left == (len(first), False) and right == (len(second), False):
+            return True
+        next_tokens = {*first[left[0] : left[0] + 1], *second[right[0] : right[0] + 1]}
+        for char in {"/", _OTHER_CHAR, *next_tokens}.difference(_GLOB_WILDCARDS):
+            if char == "/" and segment_start:
+                continue
+            for next_left in _skip_glob_repeats(first, set(_step_glob_state(first, left, char))):
+                for next_right in _skip_glob_repeats(second, set(_step_glob_state(second, right, char))):
+                    state = (next_left, next_right, char == "/")
+                    if state not in visited:
+                        visited.add(state)
+                        pending.append(state)
+    return False
+
+
+def _touches_overlap(touch: str, pattern: str) -> bool:
+    path = posixpath.normpath(touch) + ("/" if touch.endswith("/") else "")
+    if path.startswith("/"):
+        # `path_tokens` strips a leading `*`, so `**/*.py` arrives as `/*.py`.
+        path = f"**/{path.lstrip('/')}"
+    return any(_globs_overlap(first, second) for first in _pattern_globs(path) for second in _pattern_globs(pattern))
+
+
 def _touch_within_parent(child: str, parent_touches: tuple[str, ...]) -> bool:
     if child in parent_touches:
         return True
@@ -1995,12 +2028,21 @@ def _restriction_defects(
         if part.risk == "low" and child.risk == "high":
             message = f"{child.part_id} says `Risk: low`, but the parent is high risk and its paths are not low risk"
             defects.append(SplitDefect("risk-downgrade", message, part_id=child.part_id, field="risk"))
-        # `matches_at_or_under` reads `dir/` as everything below it, but not `dir/**`.
-        touches = tuple(re.sub(r"(?<=/)\*\*.*", "", path) for path in child.touches)
         writes = SplitPart(
-            part.title, part.criteria, part.estimate, None, scope=part.scope, goal=part.goal, touches=touches or None
+            part.title,
+            part.criteria,
+            part.estimate,
+            None,
+            scope=part.scope,
+            goal=part.goal,
+            touches=child.touches or None,
         )
-        if missing_qa_parts((writes,), qa_paths):
+        writes_qa_path = any(
+            _touches_overlap(path, qa_path)
+            for path in split_write_paths(writes, include_goal=True)
+            for qa_path in qa_paths
+        )
+        if writes_qa_path and all(qa_tag(criterion) is None for criterion in part.criteria):
             message = f"{child.part_id} covers `qa.paths` ({', '.join(qa_paths)}) but has no `qa:` criterion"
             defects.append(SplitDefect("qa-paths-without-qa", message, part_id=child.part_id, field="criteria"))
     return tuple(defects)
