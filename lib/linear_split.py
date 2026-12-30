@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from lib.evidence.criteria import CriteriaEvidence, Criterion, criteria_evidence
 from lib.factory_md import RECOMMENDED_MAX_DEPTH, effective_estimate, padded_estimate, padding_text
+from lib.feeder.runner import validate_linear_branch
 from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import (
     GateLines,
@@ -37,6 +38,7 @@ from lib.followups import (
 from lib.handoff import plan_deletions, plan_estimate
 from lib.intent_snapshot import freeze
 from lib.journeys import qa_tag
+from lib.orch_yml import Approvals, Project
 from lib.split_coverage import (
     Claim,
     CoverageReport,
@@ -51,7 +53,6 @@ if TYPE_CHECKING:
     from lib.factory_md import FactoryConfig
     from lib.initiative_requirements import Initiative
     from lib.journeys import Journey
-    from lib.orch_yml import Project
 
 SCHEMA_VERSION = 1
 DECISION_STATE = "waiting-max-size"
@@ -62,6 +63,21 @@ Risk = Literal["low", "high"]
 _RISKS = frozenset(("low", "high"))
 _LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 _PART_ID = re.compile(r"part-[1-9][0-9]*")
+_MARKER_SOURCE = re.compile(r"(?!.*--)[A-Za-z0-9][A-Za-z0-9._:-]*")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_CHILD_MARKER = re.compile(r"<!-- orch-linear-split source=(\S+) proposal=(\S+) part=(\S+) -->")
+_CHILD_MARKER_LINE = re.compile(r"\s*<!--\s*orch-linear-split(?![\w-])", re.IGNORECASE)
+_RETURNED_KEYS = {
+    "issue_id": ("id", "issue_id"),
+    "identifier": ("identifier",),
+    "title": ("title",),
+    "description": ("description",),
+    "project_id": ("project", "project_id"),
+    "team_id": ("team", "team_id"),
+    "assignee_id": ("assignee", "assignee_id"),
+    "git_branch_name": ("gitBranchName", "git_branch_name"),
+}
+_RETURNED_OBJECTS = frozenset(("project", "team", "assignee"))
 _PART_REF = re.compile(r"(?:parts?\s*)?(0|[1-9][0-9]*)", re.IGNORECASE)
 _DEPENDS_SEPARATOR = re.compile(r"\s*,\s*(?:(?:and|&)\s+)?|\s+and\s+|\s*&\s*", re.IGNORECASE)
 _SPLIT_DEPENDS = re.compile(
@@ -2209,3 +2225,191 @@ def verify_proposal_freshness(
     if proposal.fingerprint != rerun.proposal.fingerprint or proposal.fingerprint != content_fingerprint:
         return (SplitDefect("stale-proposal", "the proposal no longer matches its inputs", field="fingerprint"),)
     return ()
+
+
+@dataclass(frozen=True)
+class LinearSplitDecision:
+    source_issue_id: str
+    plan_comment_id: str
+    fingerprint: str
+    decided_by: str
+    decision_comment_id: str
+    decided_at: str
+
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            _require_line(value, name)
+
+
+@dataclass(frozen=True)
+class LinearChildMarker:
+    source_issue_id: str
+    fingerprint: str
+    part_id: str
+
+    def __post_init__(self) -> None:
+        _require_match(self.source_issue_id, "source_issue_id", _MARKER_SOURCE)
+        _require_match(self.fingerprint, "fingerprint", _SHA256)
+        _require_match(self.part_id, "part_id", _PART_ID)
+
+
+@dataclass(frozen=True)
+class ReturnedLinearChild:
+    """A child issue as Linear returned it, unchecked: `verify_linear_child` turns a bad value into a defect."""
+
+    issue_id: str | None
+    identifier: str | None
+    title: str | None
+    description: str | None
+    project_id: str | None
+    team_id: str | None
+    assignee_id: str | None
+    git_branch_name: str | None
+
+
+def decision_defects(
+    decision: LinearSplitDecision, proposal: LinearSplitProposal, approvals: Approvals
+) -> tuple[SplitDefect, ...]:
+    """Return every reason the decision does not approve this exact proposal."""
+    if not isinstance(decision, LinearSplitDecision):
+        raise TypeError(f"decision must be a LinearSplitDecision, got {type(decision).__name__}")
+    if not isinstance(proposal, LinearSplitProposal):
+        raise TypeError(f"proposal must be a LinearSplitProposal, got {type(proposal).__name__}")
+    if not isinstance(approvals, Approvals):
+        raise TypeError(f"approvals must be an Approvals, got {type(approvals).__name__}")
+    defects: list[SplitDefect] = []
+    if not approvals.may_approve_linear(decision.decided_by):
+        message = f"{decision.decided_by!r} is not a trusted Linear approver"
+        defects.append(SplitDefect("untrusted-decision-author", message, field="decided_by"))
+    for code, name, expected in (
+        ("decision-source-mismatch", "source_issue_id", proposal.binding.issue_id),
+        ("decision-plan-comment-mismatch", "plan_comment_id", proposal.binding.plan_comment_id),
+        ("decision-fingerprint-mismatch", "fingerprint", proposal.fingerprint),
+    ):
+        decided = getattr(decision, name)
+        if decided != expected:
+            message = f"the decision names {name} {decided!r} and the proposal has {expected!r}"
+            defects.append(SplitDefect(code, message, field=name))
+    return tuple(defects)
+
+
+def child_marker_prefix(source_issue_id: str) -> str:
+    """Return the text that starts the marker of every child split from this source issue."""
+    return f"<!-- orch-linear-split source={_require_match(source_issue_id, 'source_issue_id', _MARKER_SOURCE)} "
+
+
+def child_marker(source_issue_id: str, fingerprint: str, part_id: str) -> str:
+    marker = LinearChildMarker(source_issue_id, fingerprint, part_id)
+    return f"{child_marker_prefix(marker.source_issue_id)}proposal={marker.fingerprint} part={marker.part_id} -->"
+
+
+def parse_child_marker(text: str) -> LinearChildMarker | None:
+    """Return the marker that `text` is exactly, or None."""
+    match = _CHILD_MARKER.fullmatch(_require_str(text, "text"))
+    if match is None:
+        return None
+    try:
+        return LinearChildMarker(*match.groups())
+    except ValueError:
+        return None
+
+
+def find_child_markers(description: str) -> tuple[tuple[LinearChildMarker, ...], tuple[str, ...]]:
+    """Return the markers on lines of their own outside code, then the marker lines that do not parse."""
+    markers: list[LinearChildMarker] = []
+    malformed: list[str] = []
+    for line in unfenced_lines(_require_str(description, "description")):
+        if _CHILD_MARKER_LINE.match(line):
+            marker = parse_child_marker(line)
+            if marker is None:
+                malformed.append(line)
+            else:
+                markers.append(marker)
+    return tuple(markers), tuple(malformed)
+
+
+def _returned_child(raw: Mapping[str, Any], part_id: str) -> ReturnedLinearChild | SplitDefect:
+    fields: dict[str, Any] = {}
+    for name, keys in _RETURNED_KEYS.items():
+        values = []
+        for key in (key for key in keys if key in raw):
+            value = raw[key]
+            if key in _RETURNED_OBJECTS and value is not None:
+                if not isinstance(value, Mapping) or not _nonempty(value.get("id")):
+                    message = f"the returned {key} is neither null nor an object with an id"
+                    return SplitDefect("malformed-child-response", message, part_id=part_id, field=name)
+                value = value["id"]
+            values.append(value)
+        if not values or any(value != values[0] for value in values):
+            message = f"the returned issue has {'conflicting' if values else 'no'} {' and '.join(keys)}"
+            return SplitDefect("malformed-child-response", message, part_id=part_id, field=name)
+        fields[name] = values[0]
+    return ReturnedLinearChild(**fields)
+
+
+def verify_linear_child(
+    spec: LinearChildSpec, returned: ReturnedLinearChild | Mapping[str, Any], marker: str, project: Project
+) -> str | SplitDefect:
+    """Return the created child's branch name exactly as Linear gave it, or the first defect found.
+
+    `returned` may be a GraphQL issue node whose query aliases `branchName` to `gitBranchName`.
+    `marker` is the marker the child was created with.
+    """
+    if not isinstance(spec, LinearChildSpec):
+        raise TypeError(f"spec must be a LinearChildSpec, got {type(spec).__name__}")
+    if not isinstance(returned, (ReturnedLinearChild, Mapping)):
+        raise TypeError(f"returned must be a ReturnedLinearChild or a Mapping, got {type(returned).__name__}")
+    if not isinstance(project, Project):
+        raise TypeError(f"project must be a Project, got {type(project).__name__}")
+
+    def reject(code: str, message: str, field: str) -> SplitDefect:
+        return SplitDefect(code, message, part_id=spec.part_id, field=field)
+
+    expected = parse_child_marker(marker)
+    if expected is None or expected.part_id != spec.part_id:
+        return reject("invalid-child-marker", f"{marker!r} is not a marker for {spec.part_id}", "marker")
+    child = _returned_child(returned, spec.part_id) if isinstance(returned, Mapping) else returned
+    if isinstance(child, SplitDefect):
+        return child
+
+    if not _nonempty(child.issue_id) or child.issue_id != child.issue_id.strip():
+        return reject("invalid-child-id", f"{child.issue_id!r} is not a Linear issue id", "issue_id")
+    if not isinstance(child.identifier, str) or not _LINEAR_KEY.fullmatch(child.identifier):
+        return reject("invalid-child-key", f"{child.identifier!r} is not a Linear issue key", "identifier")
+
+    def mismatch(code: str, name: str) -> SplitDefect:
+        message = f"{child.identifier} has {name} {getattr(child, name)!r}, not {getattr(spec, name)!r}"
+        return reject(code, message, name)
+
+    if not isinstance(child.project_id, str) or child.project_id not in project.linear_project_ids:
+        message = f"Linear project {child.project_id!r} is not configured for {project.repo}"
+        return reject("child-project-out-of-scope", message, "project_id")
+    if child.project_id != spec.project_id:
+        return mismatch("child-project-mismatch", "project_id")
+    if not _nonempty(child.team_id) or child.team_id != spec.team_id:
+        return mismatch("child-team-mismatch", "team_id")
+    takers = project.linear_takers(child.project_id)
+    assigned = child.assignee_id is None or _nonempty(child.assignee_id)
+    if not assigned or (takers is not None and child.assignee_id not in takers):
+        message = f"assignee {child.assignee_id!r} is not one this factory takes tickets from in the project"
+        return reject("child-assignee-out-of-scope", message, "assignee_id")
+    if child.assignee_id != spec.assignee_id:
+        return mismatch("child-assignee-mismatch", "assignee_id")
+    if child.title != spec.title:
+        return mismatch("child-title-mismatch", "title")
+
+    markers, malformed = find_child_markers(child.description if isinstance(child.description, str) else "")
+    if malformed:
+        return reject("child-marker-malformed", f"{child.identifier} has the marker {malformed[0]!r}", "description")
+    if not markers:
+        return reject("child-marker-missing", f"{child.identifier} has no child marker", "description")
+    if len(markers) > 1:
+        message = f"{child.identifier} has {len(markers)} child markers"
+        return reject("child-marker-ambiguous", message, "description")
+    if markers[0] != expected:
+        return reject("child-marker-mismatch", f"{child.identifier} has the marker of another child", "description")
+
+    problem = validate_linear_branch(child.git_branch_name, issue_key=child.identifier)
+    if problem is not None:
+        return reject("invalid-child-branch", problem, "git_branch_name")
+    return child.git_branch_name
