@@ -5,6 +5,7 @@ maint-weekly, wait-brief, security-scan and classify handlers.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import errno
 import getpass
@@ -18,10 +19,12 @@ import sqlite3
 import stat
 import sys
 import time
-from dataclasses import asdict, replace
+from dataclasses import MISSING, asdict, fields, is_dataclass, replace
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
-from typing import get_args
+from types import NoneType, UnionType
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from lib import (
     account_doctor,
@@ -53,7 +56,13 @@ from lib.eval_report import (
     render_qa,
 )
 from lib.config_overlay import overlay_path
-from lib.orch_yml import Approvals, approvals as config_approvals, load_orch_yml, parse_bind
+from lib.factory_md import FactoryConfig, min_version_fault, parse_factory_md
+from lib.feeder.gates import gate_lines
+from lib.feeder.template import IntakeIssue
+from lib.feeder_gates import Ref, RefStatus
+from lib.orch_yml import Approvals, OrchConfig, Project, approvals as config_approvals, load_orch_yml, parse_bind
+from lib.project_identity import normalize_repo
+from lib.release_coordination import ReleasePair, ReleaseSide, preview_release, render_preview
 from lib.remote import SshTransport
 from lib.state_backup import BackupError
 from lib.wait import WaitError
@@ -819,7 +828,7 @@ def _operator_receipt(argv: list[str]) -> int:
             )
         except ValueError as exc:
             invalid = str(exc)
-    approver, approvals = _receipt_authority(config_home.orch_yml(args.orch, root=ROOT))
+    _, approver, approvals = _operator_config(config_home.orch_yml(args.orch, root=ROOT))
     if not max_actions.is_authorized_actor(args.actor, approver=approver, approvals=approvals):
         _print_receipt(
             binding, max_actions.ReceiptReport("", "unauthorized", "refuse_unauthorized"), as_json=args.json,
@@ -858,23 +867,23 @@ def _file_version(path: Path) -> tuple[bytes, int, int, int] | None:
     return path.read_bytes(), info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def _receipt_authority(path: Path) -> tuple[str | None, Approvals | None]:
+def _operator_config(path: Path) -> tuple[OrchConfig | None, str | None, Approvals | None]:
     files = (path, overlay_path(path))
     try:
         before = [_file_version(file) for file in files]
         config, findings = load_orch_yml(path, allow_placeholders=True, overlay=before[1] is not None)
         # The loader reads the two files in turn, so a change between reads could mix two versions' authority.
         if [_file_version(file) for file in files] != before:
-            return None, None
+            return None, None, None
     except (OSError, ValueError):
-        return None, None
+        return None, None, None
     if config is None or config.dashboard.settings is None:
-        return None, None
+        return None, None, None
     # Loading drops placeholder logins, which could turn a restricted approver list into an unrestricted one.
     placeholders = {f"accepted placeholder in {key}" for key in ("approver_logins", "trusted_logins")}
     if any(finding.message in placeholders for finding in findings):
-        return None, None
-    return config.dashboard.settings.approver, config_approvals(config)
+        return None, None, None
+    return config, config.dashboard.settings.approver, config_approvals(config)
 
 
 def _offered_binding(
@@ -939,11 +948,156 @@ def _print_receipt(
     line("retry", report.decision)
 
 
+_CANONICAL_KEY = {"linear": re.compile(r"[A-Z][A-Z0-9]*-[1-9][0-9]*"), "github": re.compile(r"[1-9][0-9]*")}
+
+
+def _release_preview(argv: list[str]) -> int:
+    """Preview both sides of one coordinated release from private fixtures; offline and read-only.
+
+    Exit codes: 0 preview, 1 unauthorized, 2 usage or refused input, 3 preview of a pair not enabled.
+    """
+    parser = _Parser(prog="python3 -m lib.commands.ops release-preview", allow_abbrev=False)
+    parser.add_argument("--actor", required=True)
+    parser.add_argument("--pair", type=Path, required=True)
+    parser.add_argument("--receipts", type=Path, required=True)
+    parser.add_argument(
+        "--factory", action="append", required=True, metavar="OWNER/NAME=PATH",
+        help="a side's factory.md as read at its orch.yml factory_ref; give one for each side's repo",
+    )
+    parser.add_argument("--orch", type=Path)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return 0
+    except ValueError:
+        return 2
+    config, approver, approvals = _operator_config(config_home.orch_yml(args.orch, root=ROOT))
+    if config is None or not max_actions.is_authorized_actor(args.actor, approver=approver, approvals=approvals):
+        print("release preview: unauthorized", file=sys.stderr)
+        return 1
+    try:
+        pair, statuses = _release_fixtures(args.pair, args.receipts, config, _factory_paths(args.factory))
+        text = render_preview(preview_release(pair, statuses=statuses, now=time.time()))
+    except (OSError, ValueError, OverflowError, RecursionError):
+        print("release preview: a pair, receipt or factory.md input is missing, unreadable or refused", file=sys.stderr)
+        return 2
+    print(text, end="")
+    return 0 if pair.authorized else 3
+
+
+def _release_fixtures(
+    pair_path: Path, receipts: Path, config: OrchConfig, factory_paths: dict[str, Path],
+) -> tuple[ReleasePair, dict[Ref, RefStatus]]:
+    pair = _read_object(pair_path)
+    if pair.pop("schema", None) != "factory-release-pair/v1":
+        raise ValueError("unknown pair schema")
+    listed = _decode(tuple[tuple[Ref, RefStatus], ...], pair.pop("statuses", None))
+    statuses = dict(listed)
+    # A Linear identifier names one ticket whichever repo its row is filed under.
+    linear_rows = {(ref.key, status) for ref, status in listed if ref.tracker == "linear"}
+    linear = dict(linear_rows)
+    if len(statuses) != len(listed) or len(linear) != len(linear_rows):
+        raise ValueError("a ticket has two statuses")
+    projects = {project.repo.lower(): project for project in config.projects}
+    sides = {}
+    for tracker in ("linear", "github"):
+        side = pair.pop(tracker, None)
+        consumer = _decode(Ref, side.get("consumer") if isinstance(side, dict) else None)
+        project = projects.get(consumer.repo)
+        if project is None or consumer.repo not in factory_paths:
+            raise ValueError("a side has no configured project or no factory.md")
+        factory = _trusted_factory(factory_paths[consumer.repo], project)
+        receipt = _decode(IntakeIssue, _read_object(receipts / f"{tracker}.json"))
+        for key, _ in receipt.blocked_by:
+            _canonical_ref(Ref("linear", consumer.repo, key))
+        sides[tracker] = _decode(ReleaseSide, side, project=project, config=config, factory=factory, receipt=receipt)
+    release = _decode(ReleasePair, pair, **sides)
+    # Every ref either side looks up, so no side's status depends on what the other side's receipt names.
+    looked_up = {release.blocker}.union(*(gate_lines(side.receipt).blocked_by for side in sides.values()))
+    statuses.update({ref: linear[ref.key] for ref in looked_up if ref.key in linear})
+    return release, statuses
+
+
+def _factory_paths(entries: list[str]) -> dict[str, Path]:
+    named = [entry.partition("=") for entry in entries]
+    paths = {normalize_repo(repo): Path(path) for repo, _, path in named}
+    if len(paths) != len(named):
+        raise ValueError("a repo has two factory.md files")
+    return paths
+
+
+def _trusted_factory(path: Path, project: Project) -> FactoryConfig:
+    """The project's factory.md, refused wherever the feeder would refuse the file."""
+    text = path.read_text(encoding="utf-8")
+    factory, _ = parse_factory_md(text, strict=False)
+    if factory is None or min_version_fault(text) is not None or factory.base_branch != project.factory_ref:
+        raise ValueError("factory.md is not usable for its project")
+    return factory
+
+
+def _canonical_ref(ref: Ref) -> Ref:
+    """The spelling gate lines use, so one ticket is always one key. Raises ValueError for any other ticket key."""
+    if not _CANONICAL_KEY[ref.tracker].fullmatch(ref.key):
+        raise ValueError("ticket key is not canonical")
+    return replace(ref, repo=normalize_repo(ref.repo))
+
+
+def _read_object(path: Path) -> dict[str, Any]:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        found = dict(pairs)
+        if len(found) != len(pairs):
+            raise ValueError("duplicate key")
+        return found
+
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    if not isinstance(data, dict):
+        raise ValueError("fixture must be an object")
+    return data
+
+
+def _decode(kind: Any, value: Any, **trusted: object) -> Any:
+    origin, args = get_origin(kind), get_args(kind)
+    if is_dataclass(kind) and isinstance(value, dict):
+        hints = get_type_hints(kind)
+        wanted = {item.name: item for item in fields(kind) if item.name not in trusted}
+        required = {
+            name for name, item in wanted.items() if item.default is MISSING and item.default_factory is MISSING
+        }
+        if required <= value.keys() <= wanted.keys():
+            decoded = kind(**trusted, **{name: _decode(hints[name], item) for name, item in value.items()})
+            return _canonical_ref(decoded) if kind is Ref else decoded
+    elif origin in (Union, UnionType):
+        if value is None and NoneType in args:
+            return None
+        (arm,) = (arm for arm in args if arm is not NoneType)
+        return _decode(arm, value)
+    elif origin is Literal:
+        if value in args:
+            return value
+    elif origin is tuple and isinstance(value, list):
+        kinds = args[:1] * len(value) if args[1:] == (...,) else args
+        return tuple(_decode(item_kind, item) for item_kind, item in zip(kinds, value, strict=True))
+    elif origin is frozenset and isinstance(value, list):
+        return frozenset(_decode(args[0], item) for item in value)
+    elif kind is bytes and isinstance(value, str):
+        return base64.b64decode(value, validate=True)
+    elif kind is float and type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    elif kind in (str, int, bool) and type(value) is kind:
+        return value
+    elif isinstance(kind, type) and issubclass(kind, Enum):
+        return kind(value)
+    raise ValueError("fixture value does not match its type")
+
+
 operator_receipt_command = _operator_receipt
+release_preview_command = _release_preview
+_MODULE_COMMANDS = {"operator-receipt": operator_receipt_command, "release-preview": release_preview_command}
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] != ["operator-receipt"]:
-        print("usage: python3 -m lib.commands.ops operator-receipt [options]", file=sys.stderr)
+    command = _MODULE_COMMANDS.get(sys.argv[1]) if len(sys.argv) > 1 else None
+    if command is None:
+        print(f"usage: python3 -m lib.commands.ops {{{','.join(_MODULE_COMMANDS)}}} [options]", file=sys.stderr)
         raise SystemExit(2)
-    raise SystemExit(operator_receipt_command(sys.argv[2:]))
+    raise SystemExit(command(sys.argv[2:]))
