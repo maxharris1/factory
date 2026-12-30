@@ -45,7 +45,9 @@ Reads:
 
 Writes (each one exactly once per call; the feeder makes them idempotent):
 the empty start commit (git data API: the base commit's tree, one parent),
-the branch ref, the draft PR, the PR labels, PR comments, Linear comments.
+the branch ref, the draft PR, the PR labels, PR comments, Linear comments,
+and `create_linear_issue` (returns the issue node, LinearWriteUnconfirmed,
+or LinearWriteRefused instead of raising).
 """
 
 from __future__ import annotations
@@ -64,6 +66,7 @@ from urllib.parse import quote
 from lib.branch_stack import OpenPull
 from lib.dispatch.constants import GITHUB_STATE_LABEL_PREFIX
 from lib.dispatch.types import (
+    ForeignTicketError,
     ParentClosed,
     ParentFacts,
     ParentMerged,
@@ -199,6 +202,11 @@ LINEAR_COMMENTS_QUERY = (
 LINEAR_COMMENT_MUTATION = (
     "mutation($issue: String!, $body: String!) { commentCreate(input: "
     "{ issueId: $issue, body: $body }) { success comment { id } } }"
+)
+LINEAR_ISSUE_CREATE_MUTATION = (
+    "mutation($input: IssueCreateInput!) { issueCreate(input: $input) { "
+    "success issue { id identifier title description gitBranchName: branchName "
+    "project { id } team { id } assignee { id } } } }"
 )
 
 
@@ -936,6 +944,22 @@ class LinearTeamScope:
         return tuple(ids)
 
 
+@dataclass(frozen=True)
+class LinearWriteUnconfirmed:
+    """A Linear mutation whose effect on Linear is unknown; callers must not retry blindly."""
+
+    operation: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class LinearWriteRefused:
+    """A Linear mutation refused by the shared-repo write gate before anything was sent."""
+
+    operation: str
+    reason: str
+
+
 _Held = TypeVar("_Held", bound=tuple)
 
 
@@ -1068,7 +1092,7 @@ _HISTORY_TTL = 10 * 60
 
 
 class LinearIntakeClient:
-    """The feeder's Linear reads and comments, on the poller's Linear path."""
+    """The feeder's Linear reads and writes, on the poller's Linear path."""
 
     def __init__(self, source: Any, repo_for_project: dict[str, str]):
         self.source = source
@@ -1081,6 +1105,23 @@ class LinearIntakeClient:
         if not isinstance(data, dict):
             raise GitHubAdapterError("Linear returned no data")
         return data
+
+    def _mutate(
+        self, name: str, query: str, variables: dict[str, object],
+    ) -> dict[str, Any] | LinearWriteUnconfirmed | LinearWriteRefused:
+        try:
+            document = self.source._linear_request({"query": query, "variables": variables})
+        except ForeignTicketError as exc:
+            return LinearWriteRefused(name, str(exc))
+        except Exception as exc:
+            return LinearWriteUnconfirmed(name, type(exc).__name__)
+        if not isinstance(document, dict) or document.get("errors"):
+            return LinearWriteUnconfirmed(name, f"Linear returned no {name} object")
+        data = document.get("data")
+        result = data.get(name) if isinstance(data, dict) else None
+        if not isinstance(result, dict):
+            return LinearWriteUnconfirmed(name, f"Linear returned no {name} object")
+        return result
 
     def linear_intake(
         self,
@@ -1370,3 +1411,41 @@ class LinearIntakeClient:
         if made.get("success") is not True or not isinstance(comment.get("id"), str):
             raise GitHubAdapterError("Linear comment was not confirmed")
         return str(comment["id"])
+
+    def create_linear_issue(
+        self,
+        team_id: str,
+        project_id: str,
+        assignee_id: str | None,
+        state_id: str,
+        label_ids: Sequence[str],
+        title: str,
+        description: str,
+    ) -> dict[str, Any] | LinearWriteUnconfirmed | LinearWriteRefused:
+        """Create one Linear issue and return its verbatim node or an explicit write outcome."""
+        result = self._mutate(
+            "issueCreate",
+            LINEAR_ISSUE_CREATE_MUTATION,
+            {
+                "input": {
+                    "teamId": team_id,
+                    "projectId": project_id,
+                    "assigneeId": assignee_id,
+                    "stateId": state_id,
+                    "labelIds": list(label_ids),
+                    "title": mask(title),
+                    "description": mask(description),
+                }
+            },
+        )
+        if isinstance(result, (LinearWriteUnconfirmed, LinearWriteRefused)):
+            return result
+        issue = result.get("issue")
+        if (
+            result.get("success") is not True
+            or not isinstance(issue, dict)
+            or not isinstance(issue.get("id"), str)
+            or not issue["id"].strip()
+        ):
+            return LinearWriteUnconfirmed("issueCreate", "Linear issue creation was not confirmed")
+        return issue

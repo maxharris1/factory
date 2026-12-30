@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import FrozenInstanceError, asdict, replace
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 
+from lib.dispatch.types import ForeignTicketError
 from lib.factory_md import FactoryConfig
 from lib.github_actions import GitHubAdapterError
-from lib.intake_live import LINEAR_RELATIONS_QUERY, LinearIntakeClient
+from lib.intake_live import (
+    LINEAR_ISSUE_CREATE_MUTATION,
+    LINEAR_RELATIONS_QUERY,
+    LinearIntakeClient,
+    LinearWriteRefused,
+    LinearWriteUnconfirmed,
+)
+from lib.outbound import mask
+from lib.poll.errors import PollSourceError, RetryablePollSourceError
 from lib.linear_split import (
     LinearChildMarker,
     LinearChildSpec,
@@ -390,14 +400,24 @@ SCOPE_REPLY = {
 }
 
 
+class _RawReply:
+    def __init__(self, document: object):
+        self.document = document
+
+
 class FakeSource:
-    def __init__(self, *replies: dict):
+    def __init__(self, *replies: object):
         self.replies = list(replies)
         self.documents: list[dict] = []
 
-    def _linear_request(self, document: dict) -> dict:
+    def _linear_request(self, document: dict) -> Any:
         self.documents.append(document)
-        return {"data": self.replies.pop(0)}
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        if isinstance(reply, _RawReply):
+            return reply.document
+        return {"data": reply}
 
 
 def _changed(reply: dict, path: str, value: object) -> dict:
@@ -667,3 +687,174 @@ def test_split_reads_send_only_queries() -> None:
     queries = [document["query"] for document in source.documents]
     assert len(queries) == 3
     assert all(query.startswith("query") and "mutation" not in query for query in queries)
+
+
+def test_linear_write_outcomes_are_frozen() -> None:
+    unconfirmed = LinearWriteUnconfirmed("issueCreate", "TimeoutError")
+    refused = LinearWriteRefused("issueCreate", "not written to LIN-1: foreign")
+    for outcome in (unconfirmed, refused):
+        with pytest.raises(FrozenInstanceError):
+            outcome.operation = "other"
+        with pytest.raises(FrozenInstanceError):
+            outcome.reason = "other"
+
+
+def test_create_linear_issue_sends_one_masked_issue_create_and_returns_the_node_verbatim() -> None:
+    secret = "ghp_" + "a1B2c3D4" * 5
+    title = f"Add the models ({secret})"
+    description = f"## Goal\n\nToken {secret}\n\n{MARKER}\n"
+    issue_node = copy.deepcopy(GRAPHQL)
+    source = FakeSource({"issueCreate": {"success": True, "issue": issue_node}})
+    client = LinearIntakeClient(source, REPOS)
+
+    returned = client.create_linear_issue(
+        team_id="team-1",
+        project_id="project-1",
+        assignee_id="user-1",
+        state_id="state-1",
+        label_ids=("label-1", "label-2"),
+        title=title,
+        description=description,
+    )
+
+    assert returned is issue_node
+    assert verify_linear_child(SPEC, returned, MARKER, _project()) == BRANCH
+    assert len(source.documents) == 1
+    document = source.documents[0]
+    assert document["query"] == LINEAR_ISSUE_CREATE_MUTATION
+    assert document["query"].startswith("mutation")
+    assert "issueCreate(" in document["query"]
+    assert "gitBranchName: branchName" in document["query"]
+    sent_input = document["variables"]["input"]
+    assert sent_input == {
+        "teamId": "team-1",
+        "projectId": "project-1",
+        "assigneeId": "user-1",
+        "stateId": "state-1",
+        "labelIds": ["label-1", "label-2"],
+        "title": mask(title),
+        "description": mask(description),
+    }
+    assert secret not in sent_input["title"]
+    assert secret not in sent_input["description"]
+
+
+def test_create_linear_issue_sends_a_null_assignee_for_an_unassigned_child() -> None:
+    issue_node = {**copy.deepcopy(GRAPHQL), "assignee": None}
+    source = FakeSource({"issueCreate": {"success": True, "issue": issue_node}})
+    client = LinearIntakeClient(source, REPOS)
+
+    returned = client.create_linear_issue(
+        team_id="team-1",
+        project_id="project-1",
+        assignee_id=None,
+        state_id="state-1",
+        label_ids=(),
+        title="Add the models",
+        description=RETURNED.description,
+    )
+
+    assert returned is issue_node
+    assert verify_linear_child(replace(SPEC, assignee_id=None), returned, MARKER, _project(takers=None)) == BRANCH
+    assert source.documents[0]["variables"]["input"]["assigneeId"] is None
+    assert source.documents[0]["variables"]["input"]["labelIds"] == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"issueCreate": {"success": False, "issue": GRAPHQL}},
+        {"issueCreate": {"issue": GRAPHQL}},
+        {"issueCreate": {"success": "true", "issue": GRAPHQL}},
+        {"issueCreate": {"success": True, "issue": None}},
+        {"issueCreate": {"success": True}},
+        {"issueCreate": {"success": True, "issue": {**GRAPHQL, "id": None}}},
+        {"issueCreate": {"success": True, "issue": {k: v for k, v in GRAPHQL.items() if k != "id"}}},
+        {"issueCreate": {"success": True, "issue": {**GRAPHQL, "id": ""}}},
+        {"issueCreate": {"success": True, "issue": {**GRAPHQL, "id": "   "}}},
+        {"issueCreate": {"success": True, "issue": {**GRAPHQL, "id": 123}}},
+        _RawReply({}),
+        _RawReply({"data": None}),
+        _RawReply({"data": {"issueCreate": None}}),
+        _RawReply({"data": {"issueCreate": []}}),
+        _RawReply(None),
+        _RawReply({"data": {"issueCreate": {"success": True, "issue": GRAPHQL}}, "errors": [{"message": "reply-echo"}]}),
+    ],
+    ids=[
+        "success-false",
+        "success-missing",
+        "success-string",
+        "issue-none",
+        "issue-missing",
+        "issue-id-none",
+        "issue-id-missing",
+        "issue-id-empty",
+        "issue-id-blank",
+        "issue-id-non-string",
+        "raw-empty",
+        "raw-data-none",
+        "raw-issue-create-none",
+        "raw-issue-create-list",
+        "raw-non-dict",
+        "raw-graphql-errors",
+    ],
+)
+def test_create_linear_issue_is_unconfirmed_without_success_and_an_issue_id(reply: object) -> None:
+    source = FakeSource(reply)
+    client = LinearIntakeClient(source, REPOS)
+
+    result = client.create_linear_issue("team-1", "project-1", "user-1", "state-1", ("label-1",), "Title", "Body")
+
+    assert type(result) is LinearWriteUnconfirmed
+    assert result.operation == "issueCreate"
+    assert not isinstance(result, Mapping)
+    assert "reply-echo" not in result.reason
+    assert len(source.documents) == 1
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_type"),
+    [
+        (ForeignTicketError("not written to LIN-1: foreign"), LinearWriteRefused),
+        (PollSourceError("secret-echo-poll"), LinearWriteUnconfirmed),
+        (RetryablePollSourceError("secret-echo-retry"), LinearWriteUnconfirmed),
+        (GitHubAdapterError("secret-echo-gh"), LinearWriteUnconfirmed),
+        (TimeoutError("secret-echo-timeout"), LinearWriteUnconfirmed),
+        (RuntimeError("secret-echo-runtime"), LinearWriteUnconfirmed),
+        (ValueError("secret-echo-value"), LinearWriteUnconfirmed),
+    ],
+    ids=[
+        "foreign-ticket",
+        "poll-source",
+        "retryable-poll-source",
+        "github-adapter",
+        "timeout",
+        "runtime",
+        "value",
+    ],
+)
+def test_create_linear_issue_classifies_a_raised_request(
+    exc: Exception, expected_type: type[LinearWriteRefused | LinearWriteUnconfirmed],
+) -> None:
+    source = FakeSource(exc)
+    client = LinearIntakeClient(source, REPOS)
+
+    result = client.create_linear_issue("team-1", "project-1", "user-1", "state-1", ("label-1",), "Title", "Body")
+
+    assert type(result) is expected_type
+    assert result.operation == "issueCreate"
+    assert not isinstance(result, Mapping)
+    assert len(source.documents) == 1
+    if expected_type is LinearWriteRefused:
+        assert result.reason == "not written to LIN-1: foreign"
+    else:
+        assert result.reason == type(exc).__name__
+        assert "secret-echo" not in result.reason
+
+
+def test_create_linear_issue_does_not_swallow_base_exceptions() -> None:
+    source = FakeSource(KeyboardInterrupt())
+    client = LinearIntakeClient(source, REPOS)
+
+    with pytest.raises(KeyboardInterrupt):
+        client.create_linear_issue("team-1", "project-1", "user-1", "state-1", (), "Title", "Body")
