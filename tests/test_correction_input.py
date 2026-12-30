@@ -591,3 +591,94 @@ def test_ac2_materializer_rejects_later_collision_before_any_write(tmp_path, mon
     _materialize(plan, env.repo, wt_clean)
     assert real_git(wt_clean, "status", "--porcelain", "-uall").splitlines() == ["?? nested/dir/notes.md", "?? src/added.py"]
     assert len(seen_flags) == 2 and all((f & os.O_EXCL) and (f & os.O_NOFOLLOW) for f in seen_flags)
+
+
+AC3_SOURCE = {
+    "checks/check_report.py": (
+        b"import sys\nfrom pathlib import Path\n\n"
+        b"sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))\n"
+        b"from report import render\n\n"
+        b"actual = render([2, 3])\nassert actual == 'total: 5', actual\n"
+    ),
+    "docs/report.md": b"# Report\n\n`render` prints the total of its items.\n",
+    "src/report.py": b"from totals import total\n\n\ndef render(items):\n    return f'total: {total(items)}'\n",
+    "src/totals.py": b"def total(items):\n    return sum(items[1:])\n",
+}
+AC3_FIXED = b"def total(items):\n    return sum(items)\n"
+
+
+def _commit_ac3_source(env, branch: str) -> list[str]:
+    _git(env.repo, "checkout", "-b", branch, env.base_sha)
+    commits = []
+    for paths in (("src/totals.py", "src/report.py"), ("checks/check_report.py", "docs/report.md")):
+        for path in paths:
+            (env.repo / path).parent.mkdir(exist_ok=True)
+            (env.repo / path).write_bytes(AC3_SOURCE[path])
+        commits.append(_commit(env.repo, f"source: {paths[0]}"))
+    _git(env.repo, "checkout", "main")
+    return commits
+
+
+def _manifest_from_git(repo: Path, base_sha: str, source_sha: str) -> SourceManifest:
+    entries = []
+    for line in _git(repo, "diff-tree", "-r", "--no-renames", base_sha, source_sha).splitlines():
+        meta, path = line.split("\t")
+        _, mode, _, blob, status = meta.split()
+        content = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", blob], check=True, capture_output=True).stdout
+        size = int(_git(repo, "cat-file", "-s", blob))
+        entries.append(_entry(path, content, status={"A": "added"}.get(status, status), mode=mode, size=size))
+    return SourceManifest(source_sha, base_sha, tuple(entries), True)
+
+
+def _check_in_fresh_clone(repo: Path, branch: str, dest: Path) -> subprocess.CompletedProcess[str]:
+    _git(repo, "clone", "--no-local", "--single-branch", "--branch", branch, str(repo), str(dest))
+    return subprocess.run([sys.executable, "-I", "-B", "checks/check_report.py"], cwd=dest, capture_output=True, text=True)
+
+
+def test_ac3_corrects_one_of_four_added_files_without_stacking_the_source(tmp_path):
+    env = _init_synthetic_repo(tmp_path)
+    source_branch = "source/four-files"
+    source_commits = _commit_ac3_source(env, source_branch)
+    source_sha = source_commits[-1]
+    refs_before = _git(env.repo, "for-each-ref").splitlines()
+
+    manifest = _manifest_from_git(env.repo, env.base_sha, source_sha)
+    assert {entry.path: entry.content for entry in manifest.entries} == AC3_SOURCE
+    binding = _bind_for(env.base_sha, source_sha, tuple(AllowedFile(p, _sha256(c)) for p, c in AC3_SOURCE.items()))
+    plan = plan_correction_files(binding, manifest, env.base_tree, enabled=True)
+    assert isinstance(plan, CorrectionFilePlan)
+
+    correction = tmp_path / "correction"
+    _materialize(plan, env.repo, correction)
+    assert {path: (correction / path).read_bytes() for path in AC3_SOURCE} == AC3_SOURCE
+    _git(correction, "checkout", "-b", plan.branch)
+    (correction / "src/totals.py").write_bytes(AC3_FIXED)
+    correction_sha = _commit(correction, "correction")
+
+    original_check = _check_in_fresh_clone(env.repo, source_branch, tmp_path / "original-clone")
+    assert original_check.returncode == 1 and "AssertionError: total: 3" in original_check.stderr
+    corrected_clone = tmp_path / "corrected-clone"
+    corrected_check = _check_in_fresh_clone(env.repo, plan.branch, corrected_clone)
+    assert corrected_check.returncode == 0, corrected_check.stderr
+    assert _git(corrected_clone, "rev-parse", "HEAD") == correction_sha
+
+    assert _git(env.repo, "diff", "--name-status", env.base_sha, correction_sha).splitlines() == [f"A\t{p}" for p in AC3_SOURCE]
+    corrected = {**AC3_SOURCE, "src/totals.py": AC3_FIXED}
+    assert _git(env.repo, "diff", "--numstat", env.base_sha, correction_sha).splitlines() == [
+        f"{len(content.splitlines())}\t0\t{path}" for path, content in corrected.items()
+    ]
+    assert _git(env.repo, "diff", "--name-status", source_sha, correction_sha) == "M\tsrc/totals.py"
+    diagnosis = _git(env.repo, "diff", source_sha, correction_sha)
+    assert [line for line in diagnosis.splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---")] == [
+        "-    return sum(items[1:])", "+    return sum(items)",
+    ]
+    print("Review diff against base:", _git(env.repo, "diff", "--stat", "--patch", env.base_sha, correction_sha), sep="\n")
+    print("Diagnosis diff against source:", diagnosis, sep="\n")
+
+    assert _git(env.repo, "rev-list", correction_sha).splitlines() == [correction_sha, env.base_sha]
+    for commit in source_commits:
+        assert subprocess.run(["git", "-C", str(corrected_clone), "cat-file", "-e", commit], capture_output=True).returncode != 0
+    refs_after = _git(env.repo, "for-each-ref").splitlines()
+    assert [ref for ref in refs_after if not ref.endswith(f"refs/heads/{plan.branch}")] == refs_before
+    assert _git(env.repo, "rev-parse", "main", source_branch).splitlines() == [env.base_sha, source_sha]
+    assert _git(env.repo, "status", "--porcelain", "--untracked-files=all") == ""
