@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -10,6 +11,7 @@ from lib.dashboard import collect_snapshot
 from lib.feeder import feeder_counts, feeder_items
 from lib.feeder_gates import github_ref
 from lib.poll.errors import RetryablePollSourceError
+from lib.poll_source import FedPulls, LivePollSource
 from lib.status import SQLiteStatusReader
 from tests.test_feeder import (
     GITHUB_ORCH,
@@ -25,6 +27,10 @@ from tests.test_feeder import (
     make_feeder,
     rows,
 )
+from tests.test_feeder_target import LINEAR_REPO, TARGET, linear_ticket, targeted
+from tests.test_linear_multi_project import transport_for
+from tests.test_live_poll import FakeGh, config
+from tests.test_live_poll import linear_issue as polled_issue
 
 START = 10_000.0
 TWO_REPO_ORCH = GITHUB_ORCH.replace("owner/app", "Owner/App") + """  - repo: Owner/Lib
@@ -233,3 +239,83 @@ def test_retained_rows_stay_out_of_current_poll_summaries_and_signals(tmp_path: 
     assert feeder.feed_once().errors == 2
     assert summaries() == (NO_COUNTS, [])
     assert rows(db)["3"] == before["3"]
+
+
+def targeted_waiter(tmp_path: Path, github: FakeGitHub):
+    now = [START]
+    linear = FlakyLinear()
+    linear.issues = [linear_ticket(targeted())]
+    feeder, queue, _, _ = make_feeder(
+        tmp_path, orch=LINEAR_ORCH, github=github, linear=linear, factory_text=LINEAR_FACTORY_MD, now=now
+    )
+    return feeder, queue, linear, now
+
+
+def polled_source(tmp_path: Path) -> LivePollSource:
+    base = config(linear=True)
+    (project,) = base.projects
+    project = replace(
+        project, repo=LINEAR_REPO, factory_ref="dev", linear_project_ids=frozenset({"proj-1"})
+    )
+    gh = FakeGh(LINEAR_FACTORY_MD)
+    gh.branch_pulls = []
+    return LivePollSource(
+        replace(base, projects=(project,)),
+        environ={"LINEAR_KEY": "key"},
+        gh_runner=gh,
+        linear_transport=transport_for({"AUT-7": polled_issue(project="proj-1", identifier="AUT-7")}),
+        fed_pulls=FedPulls(tmp_path / "orch.db"),
+    )
+
+
+def test_a_build_queued_during_a_failed_scan_ignores_the_retained_target(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    feeder, queue, linear, now = targeted_waiter(tmp_path, FakeGitHub())
+    dispatcher = dispatcher_for(tmp_path, queue, feeder)
+    dispatcher.trusted_logins["linear"] = {"linear:user-1": {"grok-bot"}}
+    assert feeder.feed_once().blocked == 1
+    before = rows(db)
+    assert (before["AUT-7"]["branch"], before["AUT-7"]["base_branch"]) == (None, TARGET)
+
+    fail_scan(feeder, linear, "poll budget")
+    now[0] += 60
+    dispatcher.poll_once(polled_source(tmp_path))
+
+    assert rows(db) == before
+    with sqlite3.connect(db) as connection:
+        ((detail,),) = connection.execute("SELECT detail FROM jobs WHERE action = 'build'").fetchall()
+    assert json.loads(detail)["base_branch"] == "dev"
+
+
+def test_a_waiting_target_is_a_base_only_while_the_last_poll_listed_it(tmp_path: Path) -> None:
+    feeder, _, linear, now = targeted_waiter(tmp_path, FakeGitHub())
+    pulls = FedPulls(tmp_path / "orch.db")
+    feeder.feed_once()
+    assert pulls.base(LINEAR_REPO, "AUT-7") == TARGET
+
+    fail_scan(feeder, linear, "project context")
+    now[0] += 60
+    feeder.feed_once()
+    assert pulls.base(LINEAR_REPO, "AUT-7") is None
+
+    restore_scan(feeder, linear)
+    now[0] += 60
+    feeder.feed_once()
+    assert pulls.base(LINEAR_REPO, "AUT-7") == TARGET
+
+
+@pytest.mark.parametrize("state", ["error", "fed"])
+def test_a_begun_feed_keeps_its_frozen_base_through_a_failed_scan(tmp_path: Path, state: str) -> None:
+    github = FakeGitHub()
+    github.branches[(LINEAR_REPO, TARGET)] = "b" * 40
+    feeder, _, linear, now = targeted_waiter(tmp_path, github)
+    if state == "error":
+        github.fail["pull"] = 1
+    feeder.feed_once()
+    assert rows(tmp_path / "orch.db")["AUT-7"]["state"] == state
+
+    fail_scan(feeder, linear, "poll budget")
+    now[0] += 60
+    feeder.feed_once()
+
+    assert FedPulls(tmp_path / "orch.db").base(LINEAR_REPO, "AUT-7") == TARGET

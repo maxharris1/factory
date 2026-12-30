@@ -67,6 +67,7 @@ from lib.feeder.store import (
     HOLDING,
     IDLE_TABLE,
     IN_FLIGHT,
+    NEVER_BEGUN,
     POLL_TABLE,
     SPLIT_CURSOR_TABLE,
     SPLIT_UNSETTLED_TABLE,
@@ -3188,8 +3189,6 @@ class Feeder:
     def _record_seen(
         self, candidates: Sequence[_Candidate], read_repos: Collection[str], now: float
     ) -> bool:
-        unstarted = ", ".join(f"'{state}'" for state in UNSTARTED)
-
         def work(connection: sqlite3.Connection) -> None:
             for candidate in candidates:
                 issue = candidate.issue
@@ -3217,7 +3216,7 @@ class Feeder:
                         bug = excluded.bug,
                         tier = excluded.tier,
                         own_tier = excluded.own_tier,
-                        risk = CASE WHEN {FEED_NOT_BEGUN} AND state IN ({unstarted}) THEN excluded.risk
+                        risk = CASE WHEN {NEVER_BEGUN} THEN excluded.risk
                                     ELSE risk END,
                         base_branch = CASE WHEN {FEED_NOT_BEGUN} THEN excluded.base_branch
                                            ELSE base_branch END,
@@ -3264,8 +3263,7 @@ class Feeder:
             # A ticket that lost its signal before its feed began is forgotten;
             # a begun one is kept forever, so it is never opened twice.
             connection.executemany(
-                f"DELETE FROM {FEEDER_TABLE} WHERE repo = ? AND seen_at < ? "
-                f"AND state IN ({unstarted}) AND {FEED_NOT_BEGUN}",
+                f"DELETE FROM {FEEDER_TABLE} WHERE repo = ? AND seen_at < ? AND {NEVER_BEGUN}",
                 [(repo, now) for repo in sorted(read_repos)],
             )
 

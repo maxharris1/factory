@@ -141,8 +141,9 @@ admissions ([lineage tests](../tests/test_feeder_gates.py)).
 When a poll cannot read a repository's `factory.md` or list its intake, the
 [feeder](../lib/feeder/runner.py) keeps that repository's `feeder_items` rows as they
 were. A ticket whose feed never began is kept as a record, not a signal: it cannot
-feed, holds no paths, and stays out of `orch status` and the dashboard's feeder counts,
-which show only tickets seen by the last poll. The dashboard's Tree view draws every
+feed, holds no paths, sets no job's base branch, and stays out of `orch status` and the
+dashboard's feeder counts, which show only tickets seen by the last poll. A begun feed
+keeps its recorded base. The dashboard's Tree view draws every
 row, so it still shows the ticket as waiting. Recovery is the next complete listing
 and needs no operator step. A ticket still listed keeps its `first_seen_at` and has its
 blockers checked again. One no longer listed loses its row if its feed never began.
