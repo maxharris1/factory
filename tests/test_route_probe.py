@@ -14,7 +14,7 @@ import threading
 import traceback
 import warnings
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import get_args
 
@@ -22,7 +22,8 @@ import pytest
 
 from lib.commands import route_probe
 from lib.commands.route_probe import (
-    CONFIG_CAP, Origin, Probe, ProbeRefusal, approved_origin, fetch, load_config, load_http_env, load_orch,
+    CONFIG_CAP, Origin, Probe, ProbeRefusal, ProbeResult, approved_origin, fetch, load_config, load_http_env, load_orch,
+    remote_availability,
 )
 from tests.loopback import port_of, reserved_port
 
@@ -507,6 +508,36 @@ def test_classify_refuses_unbounded_metadata(field: str) -> None:
         route_probe.classify(dataclasses.replace(probe, **{field: "canary"}))
 
 
+def _verdict(outcome: str, freshness: str) -> str:
+    if outcome == "valid_read":
+        return {"fresh": "available", "stale": "stale", "unknown": "unverified"}[freshness]
+    return "auth_gated" if outcome == "auth_challenge" else "unavailable"
+
+
+def test_remote_availability_matrix() -> None:
+    def result(vantage: str, outcome: str, freshness: str = "unknown") -> ProbeResult:
+        return ProbeResult(vantage, outcome, "none", "none", GENERATED, freshness=freshness)
+
+    locals_ = [
+        result("local", "auth_challenge"),
+        result("local", "valid_read", "fresh"),
+        result("local", "service_unavailable"),
+    ]
+    for outcome in get_args(route_probe.Classification):
+        for freshness in get_args(route_probe.Freshness):
+            remote = result("remote", outcome, freshness)
+            for rows in ([remote], *([remote, local] for local in locals_), *([local, remote] for local in locals_)):
+                assert remote_availability(rows) == _verdict(outcome, freshness), rows
+
+    for rows in ([], *([local] for local in locals_)):
+        assert remote_availability(rows) == "unverified", rows
+
+    fresh = result("remote", "valid_read", "fresh")
+    for rows in ([fresh, fresh], [fresh, result("remote", "service_unavailable")]):
+        with pytest.raises(ProbeRefusal, match="^internal$"):
+            remote_availability(rows)
+
+
 REMOTE = approved_origin("remote", "https://canary.example")
 LOCAL = approved_origin("local", "http://100.64.0.9:8787")
 LOOPBACK = approved_origin("local", "http://127.0.0.1:8787")
@@ -774,15 +805,42 @@ def test_sources_conflict(tmp_path: Path) -> None:
     _refused("ambiguous_origin", origins, config=remote, orch=orch)
 
 
-STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
-CANARY_REPLY = (
-    b"HTTP/1.0 200 canary\r\nServer: canary\r\nSet-Cookie: canary=canary\r\n"
-    b"Location: https://canary.example/x\r\n\r\n" b'{"canary": "canary"}'
-)
+CLOCK = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+FRESH = {"snapshot_at": "2026-01-02T03:04:02Z", "freshness": "fresh", "freshness_age_seconds": 3, "poller_health": "ok"}
 
 
-def _line(vantage: str, outcome: str, http_class: str) -> re.Pattern[str]:
-    return re.compile(f"vantage={vantage} outcome={outcome} http_class={http_class} observed_at={STAMP}\n", re.ASCII)
+def _snapshot_reply(age: int = 3, state: str = "ok", server: str = "factory-dashboard") -> bytes:
+    generated = CLOCK - timedelta(seconds=age)
+    body = json.dumps({
+        "schema": "factory-dashboard/v1", "generated_at": generated.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at_epoch": generated.timestamp(), "poller": {"health": {"state": state}}, "extra": "canary",
+    })
+    head = f"HTTP/1.0 200 canary\r\nServer: {server}\r\nSet-Cookie: canary=canary\r\n"
+    return f"{head}Location: https://canary.example/x\r\n\r\n{body}".encode()
+
+
+def _status_reply(status: int, server: str = "factory-dashboard") -> bytes:
+    return f"HTTP/1.0 {status} canary\r\nServer: {server}\r\n\r\ncanary".encode()
+
+
+def _row(vantage: str, outcome: str, http_class: str, signal: str = "none", **read: object) -> dict[str, object]:
+    return {
+        "vantage": vantage, "outcome": outcome, "http_class": http_class, "server_signal": signal,
+        "observed_at": "2026-01-02T03:04:05Z", "snapshot_at": None, "freshness": "unknown",
+        "freshness_age_seconds": None, "poller_health": "none", **read,
+    }
+
+
+def _assert_report(out: str, as_json: bool, rows: list[dict[str, object]], verdict: str) -> None:
+    summary = {"remote_availability": verdict, "stale_after_seconds": 180}
+    if as_json:
+        assert json.loads(out) == {"schema": "factory-route-probe/v2", "probes": rows, **summary}
+        assert out.count("\n") == 1 and out.endswith("\n")
+    else:
+        assert out == "".join(
+            " ".join(f"{name}={'none' if value is None else value}" for name, value in line.items()) + "\n"
+            for line in (*rows, summary)
+        )
 
 
 def _config(tmp_path: Path, **urls: str) -> Path:
@@ -846,52 +904,128 @@ def test_source_refusals_are_bounded(
     assert capsys.readouterr() == ("", f"route_probe: error={label}\n")
 
 
-@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+as_text_and_json = pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+
+
+@as_text_and_json
 def test_output_grammar_text_and_json(
     as_json: bool, certs: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("SSL_CERT_FILE", str(certs["loopback"]))
-    with _server(CANARY_REPLY) as (local, _), _server(CANARY_REPLY, _tls(certs["loopback"])) as (remote, _):
+    monkeypatch.setattr(route_probe, "_now", lambda: CLOCK)
+    reply = _snapshot_reply(server="canary")
+    with _server(reply) as (local, _), _server(reply, _tls(certs["loopback"])) as (remote, _):
         config = _config(tmp_path, local=f"http://127.0.0.1:{local}", remote=f"https://127.0.0.1:{remote}")
         assert route_probe.main(["--config", str(config), *["--json"] * as_json]) == 0
     out, err = capsys.readouterr()
     assert err == ""
     if as_json:
-        shape = json.loads(out)
-        stamps = [probe.pop("observed_at") for probe in shape["probes"]]
-        assert all(re.fullmatch(STAMP, stamp, re.ASCII) for stamp in stamps)
-        assert shape == {"schema": "factory-route-probe/v1", "probes": [
-            {"vantage": vantage, "outcome": "http_response", "http_class": "http_200"}
-            for vantage in ("remote", "local")
-        ]}
-        assert out.count("\n") == 1 and out.endswith("\n")
+        rows = [_row(vantage, "valid_read", "http_200", "proxy_or_other", **FRESH) for vantage in ("remote", "local")]
+        _assert_report(out, True, rows, "available")
     else:
-        first, second = out.splitlines(keepends=True)
-        assert _line("remote", "http_response", "http_200").fullmatch(first)
-        assert _line("local", "http_response", "http_200").fullmatch(second)
+        read = (
+            "outcome=valid_read http_class=http_200 server_signal=proxy_or_other observed_at=2026-01-02T03:04:05Z "
+            "snapshot_at=2026-01-02T03:04:02Z freshness=fresh freshness_age_seconds=3 poller_health=ok\n"
+        )
+        summary = "remote_availability=available stale_after_seconds=180\n"
+        assert out == f"vantage=remote {read}vantage=local {read}{summary}"
     for leak in ("canary", "127.0.0.1", str(tmp_path)):
         assert leak not in out
 
 
-@pytest.mark.parametrize(("reply", "outcome", "http_class", "code"), [
-    (OK, "http_response", "http_200", 0),
-    (b"HTTP/1.0 204 No Content\r\n\r\n", "http_response", "http_2xx", 0),
-    (b"HTTP/1.0 503 canary\r\n\r\ncanary", "http_response", "http_503", 1),
-    (b"HTTP/1.0 401 canary\r\n\r\ncanary", "http_response", "http_401", 1),
-    (b"HTTP/1.0 302 canary\r\nLocation: https://canary.example/x\r\n\r\n", "redirect_refused", "http_3xx", 1),
-    (b"HTTP/1.0 200 OK\r\n\r\n" + b"x" * (route_probe.BODY_CAP + 1), "oversize_body", "http_200", 1),
-    (b"canary\r\n", "transport_error", "none", 1),
-])
-def test_exit_codes(
-    reply: bytes, outcome: str, http_class: str, code: int, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+@as_text_and_json
+def test_local_401_alone_cli_exits_nonzero_and_unverified(
+    as_json: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    with _server(reply) as (port, _):
+    monkeypatch.setattr(route_probe, "_now", lambda: CLOCK)
+    with _server(_status_reply(401)) as (port, _):
         config = _config(tmp_path, local=f"http://127.0.0.1:{port}")
-        assert route_probe.main(["--config", str(config)]) == code
+        assert route_probe.main(["--config", str(config), *["--json"] * as_json]) == 1
     out, err = capsys.readouterr()
-    assert _line("local", outcome, http_class).fullmatch(out)
     assert err == ""
+    _assert_report(out, as_json, [_row("local", "auth_challenge", "http_401", "dashboard_server")], "unverified")
+
+
+def test_local_fresh_read_alone_is_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(route_probe, "_now", lambda: CLOCK)
+    with _server(_snapshot_reply()) as (port, _):
+        assert route_probe.main(["--config", str(_config(tmp_path, local=f"http://127.0.0.1:{port}"))]) == 1
+    rows = [_row("local", "valid_read", "http_200", "dashboard_server", **FRESH)]
+    _assert_report(capsys.readouterr().out, False, rows, "unverified")
+
+
+DASHBOARD_READ = ("valid_read", "http_200", "dashboard_server")
+LOCAL_READ = _row("local", *DASHBOARD_READ, **FRESH)
+SILENT = b""
+
+
+@as_text_and_json
+@pytest.mark.parametrize(("reply", "remote", "verdict"), [
+    (_snapshot_reply(), _row("remote", *DASHBOARD_READ, **FRESH), "available"),
+    (_status_reply(401), _row("remote", "auth_challenge", "http_401", "dashboard_server"), "auth_gated"),
+    (_status_reply(403), _row("remote", "auth_challenge", "http_403", "dashboard_server"), "auth_gated"),
+    (_status_reply(503), _row("remote", "service_unavailable", "http_503", "dashboard_server"), "unavailable"),
+    (_status_reply(503, "canary"), _row("remote", "service_unavailable", "http_503", "proxy_or_other"), "unavailable"),
+    (_snapshot_reply(181), _row(
+        "remote", *DASHBOARD_READ, snapshot_at="2026-01-02T03:01:04Z", freshness="stale", freshness_age_seconds=181,
+        poller_health="ok",
+    ), "stale"),
+    (_snapshot_reply(state="stale"), _row(
+        "remote", *DASHBOARD_READ, **{**FRESH, "freshness": "stale", "poller_health": "stale"},
+    ), "stale"),
+    (_snapshot_reply(-31), _row(
+        "remote", *DASHBOARD_READ, snapshot_at="2026-01-02T03:04:36Z", freshness_age_seconds=-31, poller_health="ok",
+    ), "unverified"),
+    (_snapshot_reply(), _row("remote", "tls_error", "none"), "unavailable"),
+    (SILENT, _row("remote", "timeout", "none"), "unavailable"),
+    (b"canary\r\n", _row("remote", "transport_error", "none"), "unavailable"),
+    (b"HTTP/1.0 204 X\r\n\r\n", _row("remote", "unexpected_http", "http_2xx"), "unavailable"),
+    (OK, _row("remote", "invalid_payload", "http_200"), "unavailable"),
+    (_status_reply(302), _row("remote", "redirect_refused", "http_3xx", "dashboard_server"), "unavailable"),
+    (OK + b"x" * route_probe.BODY_CAP, _row("remote", "oversize_body", "http_200"), "unavailable"),
+], ids=[
+    "fresh", "401", "403", "dashboard-503", "proxy-503", "old-snapshot", "stale-poller", "future-snapshot",
+    "untrusted-cert", "silent", "non-http", "204", "invalid-payload", "redirect", "oversize",
+])
+def test_cli_end_to_end_classifications_and_freshness(
+    reply: bytes, remote: dict[str, object], verdict: str, as_json: bool, certs: dict[str, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    if remote["outcome"] == "tls_error":
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    else:
+        monkeypatch.setenv("SSL_CERT_FILE", str(certs["loopback"]))
+    if reply == SILENT:
+        monkeypatch.setattr(route_probe, "_TIMEOUT", 1.0)
+    monkeypatch.setattr(route_probe, "_now", lambda: CLOCK)
+    with contextlib.ExitStack() as stack:
+        local_port, _ = stack.enter_context(_server(_snapshot_reply()))
+        if reply == SILENT:
+            remote_port = port_of(stack.enter_context(_canary()))
+        else:
+            remote_port, _ = stack.enter_context(_server(reply, _tls(certs["loopback"])))
+        config = _config(tmp_path, local=f"http://127.0.0.1:{local_port}", remote=f"https://127.0.0.1:{remote_port}")
+        code = route_probe.main(["--config", str(config), *["--json"] * as_json])
+    out, err = capsys.readouterr()
+    assert (code, err) == (0 if verdict == "available" else 1, "")
+    _assert_report(out, as_json, [remote, LOCAL_READ], verdict)
+
+
+def test_available_remote_with_local_401_still_fails_the_run(
+    certs: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", str(certs["loopback"]))
+    monkeypatch.setattr(route_probe, "_now", lambda: CLOCK)
+    with _server(_status_reply(401)) as (local, _), _server(_snapshot_reply(), _tls(certs["loopback"])) as (remote, _):
+        config = _config(tmp_path, local=f"http://127.0.0.1:{local}", remote=f"https://127.0.0.1:{remote}")
+        assert route_probe.main(["--config", str(config)]) == 1
+    rows = [
+        _row("remote", *DASHBOARD_READ, **FRESH), _row("local", "auth_challenge", "http_401", "dashboard_server"),
+    ]
+    _assert_report(capsys.readouterr().out, False, rows, "available")
 
 
 GOOD = Probe("remote", "http_response", "http_200", "2026-01-02T03:04:05Z", b"canary")
@@ -911,7 +1045,7 @@ def test_one_failed_vantage_fails_the_run(
     config = _config(tmp_path, remote="https://canary.example", local="http://127.0.0.1:8787")
     assert route_probe.main(["--config", str(config)]) == 1
     out, err = capsys.readouterr()
-    assert (len(out.splitlines()), err) == (2, "")
+    assert (len(out.splitlines()), err) == (3, "")
 
 
 @pytest.mark.parametrize(("second", "label"), [
@@ -941,6 +1075,27 @@ def test_failures_are_bounded(
     assert route_probe.main(["--config", str(config)]) == 2
     assert next(results, None) is None
     assert capsys.readouterr() == ("", f"route_probe: error={label}\n")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    *[(field.name, "canary") for field in dataclasses.fields(ProbeResult)],
+    ("observed_at", None),
+    ("freshness_age_seconds", "1"),
+    ("freshness_age_seconds", True),
+    ("remote_availability", "canary"),
+])
+def test_unbounded_results_are_not_printed(
+    field: str, value: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    result = ProbeResult(**_row("local", *DASHBOARD_READ, **FRESH))
+    if field == "remote_availability":
+        monkeypatch.setattr(route_probe, "remote_availability", lambda _results: value)
+    else:
+        result = dataclasses.replace(result, **{field: value})
+    monkeypatch.setattr(route_probe, "fetch", lambda *_args, **_kwargs: GOOD)
+    monkeypatch.setattr(route_probe, "classify", lambda _probe: result)
+    assert route_probe.main(["--config", str(_config(tmp_path, local="http://127.0.0.1:8787"))]) == 2
+    assert capsys.readouterr() == ("", "route_probe: error=internal\n")
 
 
 def _run_module(*argv: str, **kwargs: object) -> subprocess.CompletedProcess[str]:

@@ -15,7 +15,7 @@ import stat
 import sys
 import tempfile
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +37,7 @@ Classification = Literal[
 ]
 Freshness = Literal["fresh", "stale", "unknown"]
 PollerHealth = Literal["ok", "late", "stale", "unknown", "none"]
+RemoteAvailability = Literal["available", "auth_gated", "stale", "unavailable", "unverified"]
 
 STALE_AFTER_SECONDS = 180
 FUTURE_SKEW_SECONDS = 30
@@ -70,12 +71,6 @@ _LABELS = (
     "usage", "no_origin", "ambiguous_origin", "config_unreadable", "config_invalid", "origin_refused",
     "interrupted", "internal",
 )
-_FIELDS = {
-    "vantage": re.compile("|".join(get_args(Vantage))),
-    "outcome": re.compile("|".join(get_args(Outcome))),
-    "http_class": re.compile("|".join(get_args(HttpClass))),
-    "observed_at": _UTC_STAMP,
-}
 
 
 class ProbeRefusal(Exception):
@@ -434,6 +429,22 @@ def classify(probe: Probe, *, stale_after: int = STALE_AFTER_SECONDS) -> ProbeRe
     )
 
 
+def remote_availability(results: Sequence[ProbeResult]) -> RemoteAvailability:
+    remote = [result for result in results if result.vantage == "remote"]
+    if not remote:
+        return "unverified"
+    if len(remote) > 1:
+        raise ProbeRefusal("internal")
+    outcome, freshness = remote[0].outcome, remote[0].freshness
+    if outcome == "auth_challenge":
+        return "auth_gated"
+    if outcome != "valid_read":
+        return "unavailable"
+    if freshness == "fresh":
+        return "available"
+    return "stale" if freshness == "stale" else "unverified"
+
+
 class _SafeParser(argparse.ArgumentParser):
     """argparse's own message would echo the argument it refuses."""
 
@@ -461,13 +472,31 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _render(probes: Sequence[Probe], as_json: bool) -> str:
-    rows = [{name: getattr(probe, name) for name in _FIELDS} for probe in probes]
-    if not all(_FIELDS[name].fullmatch(value) for row in rows for name, value in row.items()):
+_FIELDS: dict[str, Callable[[object], bool]] = {
+    "vantage": lambda value: value in get_args(Vantage),
+    "outcome": lambda value: value in get_args(Classification),
+    "http_class": lambda value: value in get_args(HttpClass),
+    "server_signal": lambda value: value in get_args(ServerSignal),
+    "observed_at": lambda value: _utc(value) is not None,
+    "snapshot_at": lambda value: value is None or _utc(value) is not None,
+    "freshness": lambda value: value in get_args(Freshness),
+    "freshness_age_seconds": lambda value: value is None or type(value) is int,
+    "poller_health": lambda value: value in get_args(PollerHealth),
+}
+
+
+def _render(results: Sequence[ProbeResult], availability: RemoteAvailability, as_json: bool) -> str:
+    rows = [{name: getattr(result, name) for name in _FIELDS} for result in results]
+    bounded = all(_FIELDS[name](value) for row in rows for name, value in row.items())
+    if not bounded or availability not in get_args(RemoteAvailability):
         raise ProbeRefusal("internal")
+    summary = {"remote_availability": availability, "stale_after_seconds": STALE_AFTER_SECONDS}
     if as_json:
-        return json.dumps({"schema": "factory-route-probe/v1", "probes": rows}, sort_keys=True) + "\n"
-    return "".join(" ".join(f"{name}={value}" for name, value in row.items()) + "\n" for row in rows)
+        return json.dumps({"schema": "factory-route-probe/v2", "probes": rows, **summary}, sort_keys=True) + "\n"
+    return "".join(
+        " ".join(f"{name}={'none' if value is None else value}" for name, value in line.items()) + "\n"
+        for line in (*rows, summary)
+    )
 
 
 def _write(text: str) -> None:
@@ -481,17 +510,18 @@ def _write(text: str) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Return 0 if every probe read a whole 2xx response, 1 if any did not, 2 if there is no result."""
+    """Return 0 if remote is available and every vantage gave a fresh valid read, 1 if not, 2 if there is no result."""
     try:
         # A warning prints a source path.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             args = _parser().parse_args(argv)
             origins = _origins(config=args.config, orch=args.orch, http_env=args.http_env)
-            probes = [fetch(origin, timeout=_TIMEOUT) for origin in origins]
-            _write(_render(probes, args.json))
-        complete = all(p.outcome == "http_response" and p.http_class in ("http_200", "http_2xx") for p in probes)
-        return 0 if complete else 1
+            results = [classify(fetch(origin, timeout=_TIMEOUT)) for origin in origins]
+            availability = remote_availability(results)
+            _write(_render(results, availability, args.json))
+        all_fresh = all((result.outcome, result.freshness) == ("valid_read", "fresh") for result in results)
+        return 0 if availability == "available" and all_fresh else 1
     except ProbeRefusal as refusal:
         label = str(refusal) if str(refusal) in _LABELS else "internal"
     except KeyboardInterrupt:
