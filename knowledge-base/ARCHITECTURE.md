@@ -211,6 +211,14 @@ in-memory binding grants no consumer eligibility, review credit or integration
 rights. A human must reconcile any replacement with the original PR
 ([binding tests](../tests/test_correction_input.py)).
 
+Its default-off `plan_correction_files` helper validates a complete manifest and
+base tree before returning an immutable in-memory file plan for a test-only
+materializer, rejecting incomplete reads, manifest mismatches, unsafe or git
+metadata paths, non-added or non-`100644` entries, non-text blobs, digest
+mismatches, and exact, ancestor, or case/Unicode collisions. The plan grants no
+consumer eligibility, review credit or integration rights
+([correction tests](../tests/test_correction_input.py)).
+
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
 the PR's own number if there is no such row. With `follow_up.max_depth` set, the
