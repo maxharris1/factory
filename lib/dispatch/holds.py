@@ -40,6 +40,7 @@ from lib.dispatch.types import (
     ReviewActions,
     ShipError,
     TrackedTicket,
+    UnclaimedShipError,
     VerifiedPinStaleError,
 )
 from lib.dispatch.verdict.repeat import Stop
@@ -293,14 +294,16 @@ class HoldCoordinator:
         here, else factory.md's own."""
         return replace(hold, approver=next(iter(self.hold_approvers(hold)), hold.approver))
 
-    def refuse_stale_pins(self, ticket: TrackedTicket) -> bool:
+    def refuse_stale_pins(
+        self, ticket: TrackedTicket, claim: Callable[[sqlite3.Connection], None] | None = None
+    ) -> bool:
         """Whether a verified pin refuses this ship, recording each refusal once. Proof
         that passes here never extends the pin. The proof is read outside any transaction,
         so the pins are read again after it: one that went stale, expired or was stamped
-        meanwhile refuses too."""
+        meanwhile refuses too. claim runs in that last transaction when no pin refuses."""
         with self.connect() as connection:
             pins = self._pins(connection, ticket)
-        if not pins:
+        if not pins and claim is None:
             return False
         checks = {
             (pin["blocker"], pin["decided_at"]): self._check_pin(pin)
@@ -332,13 +335,27 @@ class HoldCoordinator:
                     self.log(
                         f"ship refused: {ticket.repo}#{ticket.ticket_id} verified pin on {pin['blocker']}: {reason}"
                     )
+            if claim is not None and not refused:
+                claim(connection)
             connection.commit()
         return refused
 
-    def require_fresh_pins(self, ticket: TrackedTicket) -> None:
-        """Raise, before a ship writes anything, when a verified pin refuses it."""
-        if self.refuse_stale_pins(ticket):
+    def require_fresh_pins(
+        self, ticket: TrackedTicket, claim: Callable[[sqlite3.Connection], None] | None = None
+    ) -> None:
+        """Raise, before a ship writes anything, when a verified pin refuses it or the
+        database does. claim records the send, so its record exists only once nothing refused."""
+        try:
+            refused = self.refuse_stale_pins(ticket, claim)
+        except sqlite3.Error as exc:
+            raise UnclaimedShipError(f"verified pins unchecked: {type(exc).__name__}") from exc
+        if refused:
             raise VerifiedPinStaleError("verified-pin-stale")
+
+    def pins_lapsed(self, connection: sqlite3.Connection, ticket: TrackedTicket) -> bool:
+        """Whether a pin is stale or expired now, by its row alone."""
+        now = self.queue.now()
+        return any(pin["state"] == "stale" or pin["fresh_until"] <= now for pin in self._pins(connection, ticket))
 
     @staticmethod
     def _pins(connection: sqlite3.Connection, ticket: TrackedTicket) -> list[sqlite3.Row]:
@@ -937,11 +954,13 @@ class HoldCoordinator:
             return self.approvals.may_approve_linear(author)
         return self.may_approve_go(author)
 
-    def ship_head(self, ticket: TrackedTicket, head: str) -> None:
+    def ship_head(
+        self, ticket: TrackedTicket, head: str, claim: Callable[[sqlite3.Connection], None] | None = None
+    ) -> None:
         """Ship exactly head in the repo's ship_mode, or raise. No fallback."""
         if not _is_full_sha(head):
             raise ShipError(f"ship head {head!r} is not a 40-character SHA")
-        self.require_fresh_pins(ticket)
+        self.require_fresh_pins(ticket, claim)
         mode = ship_mode(ticket.factory.ship)
         if mode == "fast-forward":
             self.port._review_actions(ticket).fast_forward(

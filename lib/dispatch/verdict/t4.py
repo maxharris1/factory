@@ -431,15 +431,8 @@ class T4Mixin:
             connection.commit()
         watch = ticket.factory.finish_line == "merge"
         owner_drafted = watch and ship == "handoff" and self._owner_drafted(ticket)
-        intent_status, replay = self.ship.prepare_intent(
-            ticket,
-            comment.id,
-            current_head,
-            ship,
-        )
-        if replay:
-            intent = self.ship.intent(ticket, comment.id)
-            assert intent is not None
+        intent = self.ship.intent(ticket, comment.id)
+        if intent is not None:
             return self.ship.replay_intent(
                 ticket,
                 comment,
@@ -447,17 +440,27 @@ class T4Mixin:
                 ship,
                 intent,
             )
-        assert intent_status == "pending"
+
+        def claim(connection: sqlite3.Connection) -> None:
+            self.ship.claim_intent(connection, ticket, comment.id, current_head, ship)
+
         if ship == "merge":
-            actions = self._review_actions(ticket)
-            if actions.is_merged(ticket, current_head):
+            try:
+                merged = self._review_actions(ticket).is_merged(ticket, current_head)
+            except RetryableStateError:
+                raise
+            except Exception:
+                # _ship_raised marks this intent failed, which is what allows its one re-drive.
+                self.ship.prepare_intent(ticket, comment.id, current_head, ship)
+                raise
+            if merged:
                 self.ship.complete_intent(ticket, comment.id, "merged")
                 self._write_state_label(ticket, "merged")
                 self._wake_done(ticket, comment, "merged")
                 return True, "merge-confirmed"
             if watch:
                 return self._enter_merge_queue(ticket, comment, current_head)
-            self.holds.ship_head(ticket, current_head)
+            self.holds.ship_head(ticket, current_head, claim)
             self.ship.complete_intent(ticket, comment.id, "merged")
             self._write_state_label(ticket, "merged")
             self._wake_done(ticket, comment, "merged")
@@ -465,7 +468,7 @@ class T4Mixin:
         if ship == "handoff":
             if owner_drafted:
                 return self._enter_merge_queue(ticket, comment, current_head)
-            self.holds.require_fresh_pins(ticket)
+            self.holds.require_fresh_pins(ticket, claim)
             try:
                 note = self._review_actions(ticket).handoff(ticket, current_head)
             except AlreadyMergedShip:
@@ -484,6 +487,7 @@ class T4Mixin:
             self._write_state_label(ticket, "handed-off")
             self._wake_done(ticket, comment, "handed-off", note=note)
             return True, "handed-off"
+        self.ship.prepare_intent(ticket, comment.id, current_head, ship)
         approver = ship.removeprefix("after:")
         self._review_actions(ticket).await_approver(ticket, current_head, approver)
         self.ship.complete_intent(

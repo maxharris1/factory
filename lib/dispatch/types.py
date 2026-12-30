@@ -925,7 +925,12 @@ class ForeignTicketError(RetryableShipError, AlreadyDeferred):
     the ticket again and stops working on it."""
 
 
-class VerifiedPinStaleError(RetryableShipError, ShipError):
+class UnclaimedShipError(RetryableStateError):
+    """The ship stopped before the transaction that claims its one send: it sent nothing
+    and recorded nothing, so a later poll may ship."""
+
+
+class VerifiedPinStaleError(UnclaimedShipError, ShipError):
     """A verified pin refused the ship before any write was sent."""
 
     retryable = True

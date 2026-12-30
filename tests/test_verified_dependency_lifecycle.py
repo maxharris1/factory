@@ -6,8 +6,16 @@ from pathlib import Path
 import pytest
 
 from lib import queue
-from lib.dispatch.types import CIResult, Comment, LabelEvent, ShipError, VerifiedPinStaleError
-from lib.dispatcher import Dispatcher
+from lib.dispatch.types import (
+    CIResult,
+    Comment,
+    LabelEvent,
+    RetryableStateError,
+    ShipError,
+    ShipRequest,
+    VerifiedPinStaleError,
+)
+from lib.dispatcher import Dispatcher, ReviewShipper
 from lib.factory_md import HoldConfig
 from lib.feeder import Feeder, runner
 from lib.feeder.runner import VerifiedPins
@@ -1634,6 +1642,210 @@ def test_pin_that_expires_during_a_handoff_retry_keeps_the_retry(tmp_path, monke
     with run.intake.queue.connect() as db:
         rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()
     assert [tuple(row) for row in rows] == [("failed", "eligible")]
+
+
+class HeldLock:
+    """Another connection that marks TEAM-10's pin stale and keeps the write lock past the timeout."""
+
+    def __init__(self, tmp_path, monkeypatch, *, ship, finish_line="ready-for-review"):
+        monkeypatch.setattr(queue, "BUSY_TIMEOUT_SECONDS", 0.05)
+        self.run = PinnedConsumer(tmp_path, ship=ship)
+        self.run.factory = replace(self.run.factory, finish_line=finish_line)
+        self.db = None
+
+    def take(self, *, stale=True, committed=False):
+        self.db = self.run.intake.queue.connect()
+        self.db.execute("BEGIN IMMEDIATE")
+        if stale:
+            queue.mark_pin_stale(
+                self.db, *EDGE_10, at=self.run.intake.now[0], stage="recheck", reason_code="unsuccessful-required-check"
+            )
+        if committed:
+            self.db.commit()
+            self.db.execute("BEGIN IMMEDIATE")
+
+    def take_on_read(self, nth, **kwargs):
+        first = len(self.run.intake.reads)
+
+        def change(evidence):
+            if self.db is None and len(self.run.intake.reads) == first + nth:
+                self.take(**kwargs)
+            return failed_ci(evidence) if self.db is not None and kwargs.get("stale", True) else evidence
+
+        self.run.intake.change = change
+
+    def release(self):
+        assert self.db is not None
+        self.db.commit()
+        self.db.close()
+
+    def stamp(self):
+        self.run.intake.change = lambda evidence: evidence
+        with self.run.intake.queue.connect() as db:
+            stamp_10(db, at=self.run.intake.now[0])
+
+    def sent(self):
+        actions = self.run.actions
+        return [*actions.handoffs, *(head for _, head in actions.merges), *(head for _, head in actions.fast_forwards)]
+
+
+SHIPS = pytest.mark.parametrize("ship, finish_line, outcome", [
+    ("handoff", "merge", "merge-queue"),
+    ("handoff", "ready-for-review", "handed-off"),
+    ("merge", "ready-for-review", "merged"),
+], ids=["handoff-to-queue", "handoff", "merge"])
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["stale-in-the-lock", "stale-before-the-lock"])
+@SHIPS
+def test_lock_timeout_in_the_last_pin_check_leaves_the_approve_unhandled(
+    tmp_path, monkeypatch, ship, finish_line, outcome, committed,
+):
+    lock = HeldLock(tmp_path, monkeypatch, ship=ship, finish_line=finish_line)
+    run = lock.run
+    lock.take_on_read(2, committed=committed)
+    with pytest.raises(RetryableStateError):
+        run.process(run.approve)
+    assert ship_records(run) == [[], [], [("review",)]]
+    lock.release()
+
+    for _ in range(2):
+        run.process(run.approve)
+    assert run.handled() is None and lock.sent() == []
+    assert ship_records(run) == [[], [], [("review",)]]
+
+    lock.stamp()
+    run.process(run.approve)
+    run.process(run.approve)
+    assert (run.handled(), lock.sent()) == (outcome, [CONSUMER_HEAD])
+
+
+@SHIPS
+def test_lock_timeout_with_a_pin_that_stays_fresh_ships_once_on_the_next_poll(
+    tmp_path, monkeypatch, ship, finish_line, outcome,
+):
+    lock = HeldLock(tmp_path, monkeypatch, ship=ship, finish_line=finish_line)
+    run = lock.run
+    lock.take_on_read(2, stale=False)
+    with pytest.raises(RetryableStateError):
+        run.process(run.approve)
+    lock.release()
+    run.process(run.approve)
+    run.process(run.approve)
+    assert (run.handled(), lock.sent()) == (outcome, [CONSUMER_HEAD])
+
+
+def test_lock_timeout_entering_the_merge_queue_leaves_the_approve_unhandled(tmp_path, monkeypatch):
+    lock = HeldLock(tmp_path, monkeypatch, ship="merge", finish_line="merge")
+    run = lock.run
+    is_merged = run.actions.is_merged
+
+    def read(*args):
+        if lock.db is None:
+            lock.take()
+        return is_merged(*args)
+
+    monkeypatch.setattr(run.actions, "is_merged", read)
+    with pytest.raises(RetryableStateError):
+        run.process(run.approve)
+    lock.release()
+    run.process(run.approve)
+    assert run.handled() is None and ship_records(run)[0] == []
+    lock.stamp()
+    run.process(run.approve)
+    assert run.handled() == "merge-queue"
+
+
+@pytest.mark.parametrize("ship, finish_line", [("handoff", "merge"), ("handoff", "ready-for-review"),
+                                              ("merge", "ready-for-review")])
+def test_crash_during_the_send_is_never_sent_again(tmp_path, ship, finish_line):
+    run = PinnedConsumer(tmp_path, ship=ship)
+    run.factory = replace(run.factory, finish_line=finish_line)
+    sends = []
+
+    def crash(*args, **kwargs):
+        sends.append(ship_records(run)[0])
+        raise SystemExit("crash")
+
+    run.actions.handoff = run.actions.merge = crash
+    with pytest.raises(SystemExit):
+        run.process(run.approve)
+    run.process(run.approve)
+    assert sends == [[("pending",)]]
+    assert run.handled() == "ship-unconfirmed"
+
+
+@pytest.mark.parametrize("ship", ["handoff", "merge"])
+def test_lock_timeout_during_a_retry_keeps_the_retry(tmp_path, monkeypatch, ship):
+    lock = HeldLock(tmp_path, monkeypatch, ship=ship)
+    run = lock.run
+    error = ShipError("not sent")
+    error.write_confirmed, error.retryable = False, True
+    with monkeypatch.context() as patch:
+        patch.setattr(run.actions, ship, raises(error))
+        run.process(run.approve)
+    lock.take_on_read(2)
+    with pytest.raises(RetryableStateError):
+        run.process(run.approve)
+    lock.release()
+    run.process(run.approve)
+    with run.intake.queue.connect() as db:
+        rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()
+    assert [tuple(row) for row in rows] == [("failed", "eligible")]
+    assert lock.sent() == []
+    lock.stamp()
+    run.process(run.approve)
+    run.process(run.approve)
+    assert lock.sent() == [CONSUMER_HEAD]
+
+
+def test_lock_timeout_in_the_approvers_ship_can_be_retried(tmp_path, monkeypatch):
+    lock = HeldLock(tmp_path, monkeypatch, ship="after:grok-bot")
+    run = lock.run
+    run.process(run.approve)
+    with run.intake.queue.connect() as db:
+        db.execute("INSERT INTO tracked_tickets VALUES ('org/repo', 'TEAM-10', 'linear', 0)")
+    ok = comment("ok-1", "ok", author="max-login", created_at=NOW + 30)
+
+    class Source:
+        def tracked_tickets(self, wanted):
+            return (run.ticket(run.approve, ok),)
+
+    monkeypatch.setattr(
+        run.actions, "branch_tip",
+        lambda ticket, branch: run.actions.fast_forwards[-1][1] if run.actions.fast_forwards else BASE, raising=False,
+    )
+    shipper = ReviewShipper(run.dispatcher, Source())
+    monkeypatch.setattr(shipper, "_check_stops", lambda *args: None)
+    request = ShipRequest("org/repo", "TEAM-10", CONSUMER_HEAD, "grok-bot", "ok-1", "approve-1")
+    lock.take_on_read(1)
+    with pytest.raises(RetryableStateError):
+        shipper.ship(request)
+    lock.release()
+    with pytest.raises(VerifiedPinStaleError):
+        shipper.ship(request)
+    assert lock.sent() == []
+    lock.stamp()
+    shipper.ship(request)
+    shipper.ship(request)
+    assert lock.sent() == [CONSUMER_HEAD]
+
+
+def test_pin_that_goes_stale_while_a_handoff_is_recorded_refuses_the_reconciliation(tmp_path, monkeypatch):
+    run, snapshot = drifted_to_building(tmp_path)
+    set_state = run.actions.set_state
+
+    def label(ticket, state):
+        if state == "handed-off":
+            with run.intake.queue.connect() as db:
+                queue.mark_pin_stale(db, *EDGE_10, at=run.intake.now[0], stage="recheck", reason_code="moved-head")
+        set_state(ticket, state)
+
+    monkeypatch.setattr(run.actions, "set_state", label)
+    run.dispatcher.process(snapshot)
+    assert run.handled() is None
+    assert run.actions.states == ["handed-off", "building"]
+    assert ship_records(run) == [[], [], [("building",)]]
 
 
 def test_stale_pin_in_the_merge_queue_neither_merges_nor_blocks_the_next_pr(tmp_path):
