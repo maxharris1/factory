@@ -125,11 +125,15 @@ the accounts can already write needs no change.
 
 Each job start makes any missing cache, with group `staff`, mode 2775 and an ACL that new
 files and folders inherit, so a tool's own umask cannot lock the other accounts out. It
-also repairs what its own account owns in an older cache. It cannot repair another
-account's folders. Until that account's next job does, the start logs
-`shared cache: <folder> is not writable` and the tool uses its per-user cache. To repair
-sooner, start any job as the account `ls -ld <folder>` names. On Linux a start changes no
-permissions; it logs the same line and falls back when a cache's top folder is not
+also adds those grants to whatever its own account owns in an older cache and keeps the
+ACL entries already there. It then checks every file and folder in the cache. It cannot
+repair another account's. Until that account's next job does, the start logs
+`shared cache: <path> is not writable` and the tool uses its per-user cache. To repair
+sooner, start any job as the account `ls -ld <path>` names.
+
+A cache that is a link is never followed or repaired. The start logs `<path> is a link`
+and falls back; replace the link with a real folder. On Linux a start changes no
+permissions; it logs a line and falls back when a cache's top folder is not
 writable ([code](../lib/harness_env.py), [cases](../tests/test_harness_env.py)).
 
 ## Compare a draft with a QA brief
