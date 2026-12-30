@@ -16,14 +16,16 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from lib import lane_limit
-from lib.dashboard import _blocked_by, render_pages, tickets_json, write_snapshot_pages
+from lib.dashboard import _blocked_by, collect_snapshot, render_pages, tickets_json, write_snapshot_pages
 from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, inbox, mc_shell
+from lib.feeder.runner import validate_linear_branch
 from lib.schema import EFFORTS
 from scripts import verify_dashboard
 from tests import test_dashboard_machine as machine_test
@@ -45,6 +47,7 @@ from tests.test_dashboard_story import (
     _stop_fixture,
     _with_ci,
 )
+from tests.test_feeder_ownership import Board
 from tests.test_qa_dashboard_lane import _load_lane, boot, ready_url
 from tests.dashboard_test_support import CHROME, FLOOR_PAGE, QuietHandler, _Chrome, publish_assets
 
@@ -1173,6 +1176,32 @@ def _driver_polled(chrome: _Chrome, site: _Site) -> None:
         "!document.getElementById('in-driver').hidden",
         "the driver tab re-rendered by a poll",
     )
+
+
+def test_the_driver_tab_shows_a_linear_branch_hold_until_the_branch_is_fixed(tmp_path: Path) -> None:
+    board, log = Board(tmp_path, "linear"), tmp_path / "poller.log"
+    log.write_text("", encoding="utf-8")
+    board.now[0] = time.time()
+    board.intake(replace(board.ticket, branch="max/aut-7..x"))
+    assert board.feed() == []
+    site = _Site(tmp_path / "site", collect_snapshot(board.queue.path, log, now=time.time()))
+    chrome = _Chrome(tmp_path / "profile")
+    flag = "document.querySelector('#in-driver [data-cause=\"linear-branch-invalid\"] .in-what')"
+    try:
+        _open(chrome, site, "inbox.html")
+        _open_driver(chrome, 1)
+        shown = chrome.run(f"{flag}.textContent")
+        assert board.key in shown and str(validate_linear_branch("max/aut-7..x", issue_key=board.key)) in shown
+
+        board.intake(board.ticket)
+        assert board.feed() == [board.key]
+        site.snapshot = collect_snapshot(board.queue.path, log, now=time.time())
+        site.publish()
+        chrome.wait_for(f"!document.getElementById('in-driver').hidden && !{flag}", "the tab without the flag")
+    finally:
+        chrome.close()
+        site.server.shutdown()
+        site.server.server_close()
 
 
 @pytest.mark.parametrize("tab", ["yours", "driver"])
