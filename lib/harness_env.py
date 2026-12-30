@@ -21,8 +21,9 @@ import os
 import posixpath
 import shlex
 import stat
+import subprocess
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -52,6 +53,8 @@ SHARED_CACHES = MappingProxyType(
         "NODE_COMPILE_CACHE": "node-compile",
     }
 )
+# Node names each folder in its compile cache for one uid, so only the top is shared.
+_PER_USER_INSIDE = frozenset({"NODE_COMPILE_CACHE"})
 _CASE_INSENSITIVE = frozenset({"npm_config_cache"})
 NEVER_INDEX = ".metadata_never_index"
 
@@ -126,6 +129,54 @@ def shared_cache_root(environ: Mapping[str, str], platform: str = sys.platform) 
     return SHARED_CACHE_DARWIN if platform == "darwin" else SHARED_CACHE_DEFAULT
 
 
+# Every local macOS account is in staff. An inherited ACL entry, unlike the
+# setgid bit, grants the group writes whatever umask or mode a tool uses.
+_MAC_GROUP = "staff"
+_MAC_WRITE = "delete,readattr,writeattr,readextattr,writeextattr,readsecurity"
+_MAC_FILE_ACL = f"group:{_MAC_GROUP} allow read,write,append,{_MAC_WRITE}"
+_MAC_DIR_ACL = (
+    f"group:{_MAC_GROUP} allow list,search,add_file,add_subdirectory,delete_child,{_MAC_WRITE},directory_inherit",
+    f"{_MAC_FILE_ACL},file_inherit,directory_inherit,only_inherit",
+)
+_MAC_SHARE_DIRS = (
+    f'/usr/bin/chgrp {_MAC_GROUP} "$@"; /bin/chmod g+rwxs "$@"; '
+    f"printf '%s\\n' {shlex.join(_MAC_DIR_ACL)} | /bin/chmod -E \"$@\""
+)
+_MAC_PROBE_DEPTH = 2
+
+_MAC_CREATE_SH = (
+    '[ -e "$1" ] || [ -L "$1" ] || mkdir "$1" 2>/dev/null; '
+    '[ -d "$1" ] || { printf %s "$1"; return 0; }; '
+)
+# The top gets its ACL last, so the next start finishes an interrupted repair.
+_MAC_REPAIR_SH = (
+    'local all=; [ "$2" != 0 ] || all="-maxdepth 0"; '
+    'if [ -n "$(/usr/bin/find -H "$1" -maxdepth "$2" ! -type l -user "$EUID" ! -acl -print -quit 2>/dev/null)" ]; then '
+    f'/usr/bin/find -H "$1" $all -type f -user "$EUID" ! -acl -exec /bin/chmod +a {shlex.quote(_MAC_FILE_ACL)} {{}} +; '
+    f'/usr/bin/find -H -d "$1" $all -type d -user "$EUID" ! -acl -exec /bin/sh -c {shlex.quote(_MAC_SHARE_DIRS)} sh {{}} +; '
+    "fi >/dev/null 2>&1; "
+)
+_MAC_FIRST_UNWRITABLE_SH = (
+    '/usr/bin/find -H "$1" -maxdepth "$2" -type d -print0 2>/dev/null | while IFS= read -r -d "" p; do '
+    '[ -w "$p" ] && [ -x "$p" ] || { printf %s "$p"; break; }; done; '
+)
+_MAC_SHARE_SH = f"_orch_share_cache() {{ {_MAC_CREATE_SH}{_MAC_REPAIR_SH}{_MAC_FIRST_UNWRITABLE_SH}}}; "
+
+
+def _probe_depth(name: str) -> int:
+    return 0 if name in _PER_USER_INSIDE else _MAC_PROBE_DEPTH
+
+
+def _repair_and_find_unwritable(name: str, path: str, platform: str) -> str:
+    if platform == "darwin":
+        script = _MAC_SHARE_SH + '_orch_share_cache "$1" "$2"'
+        return subprocess.run(
+            ["/bin/bash", "-c", script, "bash", path, str(_probe_depth(name))],
+            stdout=subprocess.PIPE, text=True, errors="surrogateescape", check=False,
+        ).stdout
+    return "" if not os.path.lexists(path) or _usable_dir(path) else path
+
+
 def _usable_dir(path: str) -> bool:
     return os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
 
@@ -144,17 +195,24 @@ def _unset_sh(name: str) -> str:
     return test
 
 
-def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
+def shared_cache_env(
+    environ: Mapping[str, str], log: Callable[[str], None], platform: str = sys.platform
+) -> dict[str, str]:
     configured = shared_cache_root(environ, platform)
     if not os.path.isdir(configured):
         return {}
     root = os.path.realpath(configured)
     if not _usable_dir(root):
+        log(f"shared cache: {root} is not writable; using per-user caches")
         return {}
     env = {}
     for name, sub in SHARED_CACHES.items():
+        if _overridden(name, environ):
+            continue
         path = os.path.join(root, sub)
-        if not _overridden(name, environ) and (not os.path.lexists(path) or _usable_dir(path)):
+        if locked := _repair_and_find_unwritable(name, path, platform):
+            log(f"shared cache: {locked} is not writable; {name} left unset, using the per-user cache")
+        else:
             env[name] = path
     return env
 
@@ -162,21 +220,27 @@ def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -
 def shared_cache_sh() -> str:
     usable = '[ -d "{0}" ] && [ -w "{0}" ] && [ -x "{0}" ]'
     exports = "".join(
-        f'p="$r"/{shlex.quote(sub)}; '
-        + _unset_sh(name)
-        + f'{{ {{ [ ! -e "$p" ] && [ ! -L "$p" ]; }} || {{ {usable.format("$p")}; }}; }} && export {name}="$p"; '
+        _unset_sh(name)
+        + f'{{ p="$r"/{shlex.quote(sub)}; '
+        f'if [ -n "$mac" ]; then l=$(_orch_share_cache "$p" {_probe_depth(name)}); '
+        f'elif {{ [ ! -e "$p" ] && [ ! -L "$p" ]; }} || {{ {usable.format("$p")}; }}; then l=; else l=$p; fi; '
+        f'if [ -z "$l" ]; then export {name}="$p"; else '
+        f'echo "orch: shared cache: $l is not writable; {name} left unset, using the per-user cache" >&2; fi; }}; '
         for name, sub in SHARED_CACHES.items()
     )
     return (
-        "_orch_shared_cache() { "
-        f'local p r="${{{SHARED_CACHE_ENV}:-}}"; '
-        f'[ -n "$r" ] || {{ [ "$(uname -s 2>/dev/null)" = Darwin ] '
+        _MAC_SHARE_SH
+        + "_orch_shared_cache() { "
+        f'local l mac= p r="${{{SHARED_CACHE_ENV}:-}}"; '
+        '[ "$(uname -s 2>/dev/null)" != Darwin ] || mac=1; '
+        f'[ -n "$r" ] || {{ [ -n "$mac" ] '
         f"&& r={shlex.quote(SHARED_CACHE_DARWIN)} || r={shlex.quote(SHARED_CACHE_DEFAULT)}; }}; "
         'case "$r" in /*) ;; *) r="$(env pwd -P)/$r" ;; esac; '
         'r=$(CDPATH= cd -P -- "$r" 2>/dev/null && pwd -P) || return 0; '
-        f"{usable.format('$r')} || return 0; "
+        f"{usable.format('$r')} || "
+        '{ echo "orch: shared cache: $r is not writable; using per-user caches" >&2; return 0; }; '
         f"{exports}return 0; }}; "
-        "_orch_shared_cache; unset -f _orch_shared_cache; "
+        "_orch_shared_cache; unset -f _orch_shared_cache _orch_share_cache; "
     )
 
 

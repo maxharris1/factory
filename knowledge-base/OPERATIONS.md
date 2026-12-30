@@ -111,6 +111,27 @@ Without `shared_repo`, both settings are optional filters on the feeder alone. T
 [discovery](../tests/test_assignee_discovery.py) tests cover each case and count
 the requests.
 
+## Share caches between a Mac's bot accounts
+
+Mac jobs share the caches under `/Users/Shared/factory-cache`. The bot accounts need no
+new group: macOS puts every local account in `staff`. An operator makes the root once:
+
+```sh
+sudo install -d -m 2775 -g staff /Users/Shared/factory-cache
+```
+
+Check a bot account with `dseditgroup -o checkmember -m codex-bot staff`. A root that all
+the accounts can already write needs no change.
+
+Each job start makes any missing cache, with group `staff`, mode 2775 and an ACL that new
+files and folders inherit, so a tool's own umask cannot lock the other accounts out. It
+also repairs what its own account owns in an older cache. It cannot repair another
+account's folders. Until that account's next job does, the start logs
+`shared cache: <folder> is not writable` and the tool uses its per-user cache. To repair
+sooner, start any job as the account `ls -ld <folder>` names. On Linux a start changes no
+permissions; it logs the same line and falls back when a cache's top folder is not
+writable ([code](../lib/harness_env.py), [cases](../tests/test_harness_env.py)).
+
 ## Compare a draft with a QA brief
 
 Run `orch check-ticket --repo owner/name --draft draft.md --existing-brief brief.md`
