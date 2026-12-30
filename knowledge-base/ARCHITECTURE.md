@@ -193,6 +193,13 @@ non-draft PR against the expected repository, number and base branch. It returns
 the full head and base commit IDs for further checks. A generic `started` state
 alone is insufficient ([target tests](../tests/test_verified_dependency.py)).
 
+The [queue](../lib/queue.py) stores each verified dependency pin by repository,
+ticket and blocker. If any pin is stale or has reached its stored expiry,
+`claim_order` skips that ticket, even after a restart without a recheck. Claims
+leave the history alone. A recheck can extend a fresh pin. Replacing a stale
+pin requires a new decision and preserves the earlier events
+([lifecycle tests](../tests/test_verified_dependency_lifecycle.py)).
+
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
 the PR's own number if there is no such row. With `follow_up.max_depth` set, the
