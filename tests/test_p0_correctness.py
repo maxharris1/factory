@@ -462,6 +462,7 @@ def test_feeder_room_is_zero_when_harness_paused_by_lane_limit(tmp_path: Path) -
 
 def test_linear_intake_paginates_history_beyond_25_events() -> None:
     node = linear_node(99)
+    node["updatedAt"] = "2026-11-12T22:00:00Z"
     node["creator"] = {"id": "creator-id"}
     node["history"] = {
         "nodes": [
@@ -488,6 +489,7 @@ def test_linear_intake_paginates_history_beyond_25_events() -> None:
             return {
                 "data": {
                     "issue": {
+                        "id": node["id"], "updatedAt": node["updatedAt"],
                         "history": {
                             "nodes": [
                                 {

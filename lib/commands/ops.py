@@ -11,13 +11,14 @@ import getpass
 import json
 import math
 import os
+import re
 import signal
 import socket
 import sqlite3
 import stat
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import get_args
@@ -31,6 +32,7 @@ from lib import (
     health,
     linear_webhook,
     maint_weekly,
+    max_actions,
     security_scan,
     self_deploy,
     usage_readings,
@@ -51,7 +53,7 @@ from lib.eval_report import (
     render_qa,
 )
 from lib.config_overlay import overlay_path
-from lib.orch_yml import load_orch_yml, parse_bind
+from lib.orch_yml import Approvals, approvals as config_approvals, load_orch_yml, parse_bind
 from lib.remote import SshTransport
 from lib.state_backup import BackupError
 from lib.wait import WaitError
@@ -768,3 +770,180 @@ def _classify_compare(db: Path, out: Path | None, as_json: bool) -> None:
         print(json.dumps(counts, sort_keys=True))
     else:
         print(" ".join(f"{name}={value}" for name, value in counts.items()))
+
+
+def _operator_receipt(argv: list[str]) -> int:
+    """Report whether one authorized action was posted, handled and picked up; read-only.
+
+    Exit codes: 0 report, 1 unauthorized, 2 usage, 3 action not offered and no wait given.
+    """
+    prog = "python3 -m lib.commands.ops operator-receipt"
+    parser = _Parser(prog=prog, allow_abbrev=False)
+    parser.add_argument("--actor", required=True)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--ticket", required=True)
+    parser.add_argument("--action", required=True, choices=tuple(max_actions.ACTIONS))
+    parser.add_argument("--receipt-dir", type=Path, required=True)
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--orch", type=Path)
+    parser.add_argument("--audit-log", type=Path)
+    parser.add_argument("--json", action="store_true")
+    acted_on = parser.add_argument_group("the wait acted on (default: the ticket's current wait)")
+    acted_on.add_argument("--channel", choices=get_args(max_actions.ActionChannel))
+    acted_on.add_argument("--wait-state")
+    acted_on.add_argument("--wait-why", choices=max_actions.WHYS)
+    acted_on.add_argument("--wait-comment")
+    acted_on.add_argument("--head")
+
+    def fail(message: str, code: int) -> int:
+        print(f"{prog}: {message}", file=sys.stderr)
+        return code
+
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return 0
+    except ValueError:
+        return 2
+    required = [value is not None for value in (args.channel, args.wait_state, args.wait_why)]
+    explicit = all(required)
+    if not explicit and any((*required, args.wait_comment is not None, args.head is not None)):
+        return fail("a wait needs --channel, --wait-state and --wait-why together", 2)
+
+    binding = invalid = None
+    if explicit:
+        try:
+            binding = max_actions.ActionBinding(
+                args.repo, args.ticket, args.channel, args.head,
+                args.wait_state, args.wait_why, args.wait_comment, args.action,
+            )
+        except ValueError as exc:
+            invalid = str(exc)
+    approver, approvals = _receipt_authority(config_home.orch_yml(args.orch, root=ROOT))
+    if not max_actions.is_authorized_actor(args.actor, approver=approver, approvals=approvals):
+        _print_receipt(
+            binding, max_actions.ReceiptReport("", "unauthorized", "refuse_unauthorized"), as_json=args.json,
+        )
+        return 1
+    if invalid is not None:
+        return fail(invalid, 2)
+
+    try:
+        db = _db_path(args.db)
+    except WaitError as exc:
+        return fail(str(exc), 2)
+    if binding is None:
+        binding = _offered_binding(db, args.repo, args.ticket, args.action)
+    if binding is None:
+        return fail(
+            "action not offered now, or the database is unreadable; "
+            "pass --channel, --wait-state and --wait-why for the wait you acted on", 3,
+        )
+    report = max_actions.reconcile_receipt(
+        binding, actor=args.actor, approver=approver, approvals=approvals, db=db,
+        store=max_actions.PrivateReceiptStore(args.receipt_dir), audit_path=args.audit_log,
+    )
+    if report.submitted == "not_submitted":
+        # The dashboard and settings worker post without receipts, so a refusal may precede a post nobody recorded.
+        retry = "suppress_ambiguous" if report.decision == "allow_submit" else report.decision
+        report = replace(report, submitted="unknown", decision=retry)
+    _print_receipt(binding, report, as_json=args.json)
+    return 0
+
+
+def _file_version(path: Path) -> tuple[bytes, int, int, int] | None:
+    if not path.is_file():
+        return None
+    info = path.stat()
+    return path.read_bytes(), info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def _receipt_authority(path: Path) -> tuple[str | None, Approvals | None]:
+    files = (path, overlay_path(path))
+    try:
+        before = [_file_version(file) for file in files]
+        config, findings = load_orch_yml(path, allow_placeholders=True, overlay=before[1] is not None)
+        # The loader reads the two files in turn, so a change between reads could mix two versions' authority.
+        if [_file_version(file) for file in files] != before:
+            return None, None
+    except (OSError, ValueError):
+        return None, None
+    if config is None or config.dashboard.settings is None:
+        return None, None
+    # Loading drops placeholder logins, which could turn a restricted approver list into an unrestricted one.
+    placeholders = {f"accepted placeholder in {key}" for key in ("approver_logins", "trusted_logins")}
+    if any(finding.message in placeholders for finding in findings):
+        return None, None
+    return config.dashboard.settings.approver, config_approvals(config)
+
+
+def _offered_binding(
+    db: Path, repo: str, ticket: str, action: max_actions.ActionName,
+) -> max_actions.ActionBinding | None:
+    try:
+        with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            context = max_actions.ticket_action_context(connection, repo, ticket)
+        return max_actions.binding_for(context, action) if context is not None else None
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+
+
+def _print_receipt(
+    binding: max_actions.ActionBinding | None, report: max_actions.ReceiptReport, *, as_json: bool,
+) -> None:
+    from lib.redact import redact
+
+    def clip(value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = redact("".join(char for char in " ".join(str(value).split()) if char.isprintable()))
+        return text if len(text) <= 80 else text[:77] + "..."
+
+    job_id = report.job_id
+    if job_id is None or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        job_id = clip(job_id)
+    bound = None if binding is None else {"key": binding.binding_key, **asdict(binding)}
+    submitted = {"state": report.submitted, "comment_id": report.comment_id, "evidence": report.evidence}
+    handled = {"state": report.handled, "outcome": clip(report.outcome), "handled_at": report.handled_at}
+    pickup = {
+        "state": report.job_pickup, "job_id": job_id, "job_state": clip(report.job_state),
+        "device": clip(report.device), "job_event": clip(report.job_event),
+    }
+    if as_json:
+        print(json.dumps({
+            "schema": "factory-operator-receipt-report/v1", "binding": bound, "submitted": submitted,
+            "handled": handled, "job_pickup": pickup, "wait": report.wait, "retry": report.decision,
+        }, sort_keys=True))
+        return
+
+    def line(name: str, state: str, /, **details: object) -> None:
+        shown = [f"{key}={value}" for key, value in details.items() if value is not None]
+        print(" ".join([f"{name}: {state}", *shown]))
+
+    if binding is None:
+        line("receipt", "unauthorized")
+    else:
+        line(
+            "receipt", f"{binding.project}#{binding.ticket_id} {binding.action} {binding.channel}",
+            wait=f"{binding.wait_state}/{binding.wait_why}", comment=binding.wait_comment_id,
+            head=binding.head, key=binding.binding_key,
+        )
+    line("submitted", report.submitted, evidence=report.evidence, comment=report.comment_id)
+    line("handled", report.handled, outcome=handled["outcome"], at=report.handled_at)
+    line(
+        "job pickup", report.job_pickup, job=pickup["job_id"], state=pickup["job_state"],
+        device=pickup["device"], event=pickup["job_event"],
+    )
+    line("wait", report.wait)
+    line("retry", report.decision)
+
+
+operator_receipt_command = _operator_receipt
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] != ["operator-receipt"]:
+        print("usage: python3 -m lib.commands.ops operator-receipt [options]", file=sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(operator_receipt_command(sys.argv[2:]))
