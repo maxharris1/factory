@@ -506,10 +506,18 @@ def touches_globs(body: str) -> dict[str, set[str]]:
         label, colon, value = match["rest"].partition(":")
         if not colon or label.strip("*_ \t"):
             continue
-        tokens = re.split(r"[,\s]+", unbolded(_PARENS.sub(" ", _LABEL_CLOSE.sub("", value))).strip())
-        parsed = re.split(r"[,\s]+", _PARENS.sub(" ", _LEAD.sub("", value)).strip())
-        tokens = tokens[len(tokens) - len(parsed):]
-        for token, path in zip(tokens, map(_token_path, parsed), strict=True):
+        parsed = _PARENS.sub(" ", _LEAD.sub("", value)).lstrip()
+        text = _PARENS.sub(" ", _LABEL_CLOSE.sub("", value))
+        start = len(text) - len(parsed)
+        if parsed[:1] in ("", ","):  # `_LEAD` also strips a whole first item, such as `*`.
+            start = len(text[:start].rstrip())
+        # NUL cannot occur in a parsed line, so it marks bold without moving any offset.
+        masked = _BOLD.sub("\0\0\\1\0\0", text)
+        for match in re.finditer(r"[^,\s]+", text):
+            if match.end() < start:
+                continue
+            path = _token_path(text[max(start, match.start()):match.end()])
+            token = masked[match.start():match.end()].replace("\0", "")
             if path:
                 found.setdefault(path, set()).update(_token_globs(token, path))
             elif "*" in token:
