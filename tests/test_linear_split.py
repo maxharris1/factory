@@ -4378,6 +4378,33 @@ def _qa_surface(path, qa_path="lib/dashboard_static/**"):
         (_qa_surface("lib/**/*.md"), ["qa-paths-without-qa"], CoverageReport()),
         (_qa_surface("**/*.css"), ["qa-paths-without-qa"], CoverageReport()),
         (_qa_surface("docs/../lib/dashboard_static/a.css"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("lib/dashboard*", "lib/dashboard*.py"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("`lib/dashboard*`", "lib/dashboard*.py"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("**lib/dashboard***", "lib/dashboard*.py"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("lib/dashboard.p?", "lib/dashboard*.py"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("*/index.css", "web/**"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("**/index.css"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("*.tsx", "app*.tsx"), ["qa-paths-without-qa"], CoverageReport()),
+        # The child's own `Touches:` says `lib/`, so it may write the whole directory.
+        (_qa_surface("lib/*"), ["qa-paths-without-qa"], CoverageReport()),
+        (
+            {
+                "source": _qa_surface("lib/dashboard*")["source"],
+                "plan": _edited_plan(("Touches: docs/export.md\n", "")),
+                "target": _qa_surface("lib/dashboard*", "lib/dashboard*.py")["target"],
+            },
+            ["qa-paths-without-qa"],
+            CoverageReport(),
+        ),
+        (
+            {
+                "source": {"description": re.sub("Touches: .*\n", "", E2E_SOURCE_BODY)},
+                "plan": _edited_plan(("Document the format", "Edit lib/dash*"), ("Touches: docs/export.md\n", "")),
+                "target": _qa_surface("x", "lib/dashboard*.py")["target"],
+            },
+            ["qa-paths-without-qa"],
+            CoverageReport(),
+        ),
         (
             {
                 "source": {"description": re.sub("Touches: .*\n", "", E2E_SOURCE_BODY)},
@@ -4457,6 +4484,16 @@ def _qa_surface(path, qa_path="lib/dashboard_static/**"):
         "qa-suffix-glob-without-qa",
         "qa-leading-glob-without-qa",
         "qa-parent-segment-without-qa",
+        "qa-trailing-star-without-qa",
+        "qa-quoted-trailing-star-without-qa",
+        "qa-bold-trailing-star-without-qa",
+        "qa-trailing-question-mark-without-qa",
+        "qa-leading-star-without-qa",
+        "qa-leading-double-star-without-qa",
+        "qa-root-star-without-qa",
+        "qa-star-read-as-directory-without-qa",
+        "qa-inherited-trailing-star-without-qa",
+        "qa-prose-trailing-star-without-qa",
         "qa-prose-glob-without-qa",
         "qa-prose-path-without-qa",
         "tickets-not-linear",
@@ -4523,6 +4560,25 @@ BOLD_CRITERIA = (
         _qa_surface("lib/**/*.md", "lib/dashboard*.py"),
         _qa_surface("lib/*/a.py", "lib/dashboard*.py"),
         _qa_surface("**/*.md", "lib/dashboard*.py"),
+        _qa_surface("*/index.css"),
+        _qa_surface("./*/index.css"),
+        _qa_surface("*/index.css", "*.css"),
+        _qa_surface("lib/export*", "lib/dashboard*.py"),
+        _qa_surface("**docs/export.md**"),
+        _qa_surface("**docs/export.md, docs/format.md**"),
+        {
+            "source": _qa_surface("*/index.css")["source"],
+            "plan": _edited_plan(("Touches: docs/export.md\n", "")),
+            "target": _qa_surface("*/index.css")["target"],
+        },
+        {
+            "source": {"description": re.sub("Touches: .*\n", "", E2E_SOURCE_BODY)},
+            "plan": _edited_plan(
+                ("Document the format", "Edit */index.css. **docs/export.md is updated**"),
+                ("Touches: docs/export.md\n", ""),
+            ),
+            "target": _qa_surface("x")["target"],
+        },
     ],
     ids=[
         "renumbered-untagged-criterion",
@@ -4535,6 +4591,14 @@ BOLD_CRITERIA = (
         "suffix-glob-beside-qa-glob",
         "nested-glob-beside-qa-glob",
         "leading-glob-beside-qa-glob",
+        "leading-star-above-qa-directory",
+        "dotted-leading-star-above-qa-directory",
+        "leading-star-below-qa-root-glob",
+        "trailing-star-beside-qa-glob",
+        "bold-path-beside-qa-directory",
+        "bold-list-beside-qa-directory",
+        "inherited-leading-star-above-qa-directory",
+        "prose-leading-star-above-qa-directory",
     ],
 )
 def test_preview_linear_split_accepts_compatible_variants(changed):
@@ -4638,7 +4702,7 @@ def test_module_is_pure():
         "lib.split_coverage",
     }
     allowed_symbols = {
-        "dataclasses": {"asdict", "dataclass", "replace"},
+        "dataclasses": {"asdict", "dataclass", "field", "replace"},
         "graphlib": {"CycleError", "TopologicalSorter"},
         "lib.evidence.criteria": {"CriteriaEvidence", "Criterion", "criteria_evidence"},
         "lib.factory_md": {"RECOMMENDED_MAX_DEPTH", "effective_estimate", "padded_estimate", "padding_text"},
@@ -4649,6 +4713,7 @@ def test_module_is_pure():
             "matches_at_or_under",
             "parse_gate_lines",
             "path_matches",
+            "touches_globs",
             "unfenced_lines",
         },
         "lib.followups": {

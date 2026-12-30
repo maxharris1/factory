@@ -5,7 +5,7 @@ import json
 import posixpath
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -19,6 +19,7 @@ from lib.feeder_gates import (
     matches_at_or_under,
     parse_gate_lines,
     path_matches,
+    touches_globs,
     unfenced_lines,
 )
 from lib.followups import (
@@ -359,6 +360,7 @@ class RawSplitPart:
     """One child of a plan's proposed split as written, before ordering or inheriting from the parent.
 
     `None` for `risk`, `goal`, `touches` or `design_refs` means the part has no such value; `()` means it names none.
+    `touches_text` is the `Touches:` lines as written, with the wildcards that `touches` drops.
     """
 
     source_part_index: int
@@ -373,10 +375,12 @@ class RawSplitPart:
     touches: tuple[str, ...] | None = None
     requires: tuple[str, ...] = ()
     design_refs: tuple[str, ...] | None = None
+    touches_text: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
         _require_int(self.source_part_index, "source_part_index", minimum=1)
         _require_nonempty(self.title, "title")
+        _require_str(self.touches_text, "touches_text")
         object.__setattr__(self, "criteria", _freeze_items(self.criteria, "criteria", str))
         if not self.criteria:
             raise ValueError("criteria must not be empty")
@@ -649,8 +653,12 @@ def _restriction_values(found: Iterable[re.Match[str]], name: str, group: str = 
     return [match[group] for match in found if " ".join(match["name"].lower().split()) == name]
 
 
+def _restriction_text(found: Iterable[re.Match[str]], name: str) -> str:
+    return "\n".join(f"{name}:{value}" for value in _restriction_values(found, name))
+
+
 def _restriction_gates(found: Iterable[re.Match[str]], name: str) -> GateLines:
-    return parse_gate_lines("\n".join(f"{name}: {value}" for value in _restriction_values(found, name)), "")
+    return parse_gate_lines(_restriction_text(found, name), "")
 
 
 def _parse_depends(
@@ -745,6 +753,7 @@ def parse_linear_split_parts(plan_text: str) -> tuple[tuple[RawSplitPart, ...], 
                 touches=tuple(sorted(touches)) if _restriction_values(restrictions, "touches") else None,
                 requires=tuple(sorted(_restriction_gates(restrictions, "requires").requires)),
                 design_refs=split_design_ref_field(_restriction_values(restrictions, "design ref", "field")),
+                touches_text=_restriction_text(restrictions, "touches"),
             )
         )
     return ((), tuple(defects)) if defects else (tuple(parts), ())
@@ -754,6 +763,7 @@ def _canonical_part_key(part: RawSplitPart) -> tuple[str, str]:
     content = asdict(part)
     content.pop("source_part_index")
     content.pop("depends_on_parts")
+    content.pop("touches_text")
     content["external_blockers"] = sorted(set(part.external_blockers))
     content["requires"] = sorted(set(part.requires))
     if part.touches is not None:
@@ -1733,10 +1743,7 @@ def _globs_overlap(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
 
 
 def _touches_overlap(touch: str, pattern: str) -> bool:
-    path = posixpath.normpath(touch) + ("/" if touch.endswith("/") else "")
-    if path.startswith("/"):
-        # `path_tokens` strips a leading `*`, so `**/*.py` arrives as `/*.py`.
-        path = f"**/{path.lstrip('/')}"
+    path = posixpath.normpath(touch).lstrip("/") + ("/" if touch.endswith("/") else "")
     return any(_globs_overlap(first, second) for first in _pattern_globs(path) for second in _pattern_globs(pattern))
 
 
@@ -2022,26 +2029,20 @@ def _restriction_defects(
             defects.append(SplitDefect("unapproved-design-ref", message, part_id=item.part_id, field="design_refs"))
 
     parts = {item.part_id: item.part for item in ordered}
+    parent_globs = touches_globs(source.description)
     qa_paths = () if target.factory.qa is None else target.factory.qa.paths
     for child in children:
         part = parts[child.part_id]
         if part.risk == "low" and child.risk == "high":
             message = f"{child.part_id} says `Risk: low`, but the parent is high risk and its paths are not low risk"
             defects.append(SplitDefect("risk-downgrade", message, part_id=child.part_id, field="risk"))
-        writes = SplitPart(
-            part.title,
-            part.criteria,
-            part.estimate,
-            None,
-            scope=part.scope,
-            goal=part.goal,
-            touches=child.touches or None,
-        )
-        writes_qa_path = any(
-            _touches_overlap(path, qa_path)
-            for path in split_write_paths(writes, include_goal=True)
-            for qa_path in qa_paths
-        )
+        globs = parent_globs if part.touches is None else touches_globs(part.touches_text)
+        if child.touches:
+            writes = {glob for path in child.touches for glob in globs.get(path, {path})}
+        else:
+            prose = SplitPart(part.title, part.criteria, part.estimate, None, scope=part.scope, goal=part.goal)
+            writes = {*split_write_paths(prose, include_goal=True, as_globs=True), *globs.get("", ())}
+        writes_qa_path = any(_touches_overlap(path, qa_path) for path in writes for qa_path in qa_paths)
         if writes_qa_path and all(qa_tag(criterion) is None for criterion in part.criteria):
             message = f"{child.part_id} covers `qa.paths` ({', '.join(qa_paths)}) but has no `qa:` criterion"
             defects.append(SplitDefect("qa-paths-without-qa", message, part_id=child.part_id, field="criteria"))
