@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from lib.dispatch.bookkeeping import locked_write
-from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
+from lib.dispatch.constants import SIZE_APPROVAL_STALE, UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _matching_head, _scope, grant_open, red_checks
 from lib.dispatch.qa import QaEvidence, _scenario_rows, report_revision, unique_primary_qa_run
@@ -763,8 +763,11 @@ class ResumeMixin:
                 SELECT 1 FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ?
                   AND source_comment_id = ? AND dedupe_key LIKE 't5:%'
+                UNION ALL
+                SELECT 1 FROM plan_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = ?
                 """,
-                (ticket.repo.lower(), ticket.ticket_id, comment.id),
+                (*(ticket.repo.lower(), ticket.ticket_id, comment.id) * 2, SIZE_APPROVAL_STALE),
             ).fetchone()
         return None if resumed is None else self._resume_paused(ticket, comment)
 

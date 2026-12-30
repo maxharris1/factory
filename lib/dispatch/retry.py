@@ -897,7 +897,7 @@ def _newest_harness_job(
     return None
 
 
-def _predates_stop(
+def predates_stop(
     connection: sqlite3.Connection,
     key: tuple[str, str],
     comment: Comment,
@@ -1308,7 +1308,7 @@ class RetryCoordinator:
         if (
             stopped_by_approver
             and row["stuck_since"] is not None
-            and _predates_stop(connection, key, comment, float(row["stuck_since"]))
+            and predates_stop(connection, key, comment, float(row["stuck_since"]))
         ):
             return record_retry(
                 connection, ticket, comment, reason, None, "rejected-retry-stopped", at=now
