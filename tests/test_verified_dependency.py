@@ -532,6 +532,7 @@ def test_ac3_not_wired_live():
         "lib/feeder/runner.py",
         "lib/feeder_gates.py",
         "lib/queue.py",
+        "lib/release_coordination.py",
         "lib/verified_dependency.py",
     }
     assert mentions("factory_review_evidence") == {"lib/queue.py"}
