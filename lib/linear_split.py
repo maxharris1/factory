@@ -2740,9 +2740,9 @@ def _source_state_path(directory: Path, source_issue_id: str) -> Path:
     return directory / f"s-{digest}.state"
 
 
-def _part_lock_path(directory: Path, source_issue_id: str, part_id: str) -> Path:
-    digest = hashlib.sha256(f"{source_issue_id}\0{part_id}".encode("utf-8")).hexdigest()
-    return directory / f"p-{digest}.lock"
+def _lock_path(directory: Path, source_issue_id: str, kind: Literal["p", "r"], keys: tuple[str, ...]) -> Path:
+    digest = hashlib.sha256("\0".join((source_issue_id, *keys)).encode("utf-8")).hexdigest()
+    return directory / f"{kind}-{digest}.lock"
 
 
 def _read_epoch(state_fd: int) -> int:
@@ -2771,47 +2771,47 @@ def _write_epoch(state_fd: int, epoch: int) -> None:
         offset += written
 
 
-def _begin_part_lookup(source_issue_id: str, part_id: str) -> int | None:
+def _begin_lock_lookup(source_issue_id: str, kind: Literal["p", "r"], keys: tuple[str, ...]) -> int | None:
     directory = _coordination_dir()
     state_fd = _open_coordination_file(_source_state_path(directory, source_issue_id))
     try:
         fcntl.flock(state_fd, fcntl.LOCK_EX)
-        part_fd = _open_coordination_file(_part_lock_path(directory, source_issue_id, part_id))
+        lock_fd = _open_coordination_file(_lock_path(directory, source_issue_id, kind, keys))
         try:
             try:
-                fcntl.flock(part_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return None
         finally:
-            os.close(part_fd)
+            os.close(lock_fd)
         return _read_epoch(state_fd)
     finally:
         os.close(state_fd)
 
 
-def _claim_part_create(
-    source_issue_id: str, part_id: str, seen_epoch: int
+def _claim_lock_create(
+    source_issue_id: str, kind: Literal["p", "r"], keys: tuple[str, ...], seen_epoch: int
 ) -> tuple[Literal["claimed", "stale", "in-flight"], int | None]:
     directory = _coordination_dir()
     state_fd = _open_coordination_file(_source_state_path(directory, source_issue_id))
     try:
         fcntl.flock(state_fd, fcntl.LOCK_EX)
-        part_fd = _open_coordination_file(_part_lock_path(directory, source_issue_id, part_id))
-        keep_part_fd = False
+        lock_fd = _open_coordination_file(_lock_path(directory, source_issue_id, kind, keys))
+        keep_lock_fd = False
         try:
             try:
-                fcntl.flock(part_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return "in-flight", None
             current_epoch = _read_epoch(state_fd)
             if current_epoch != seen_epoch:
                 return "stale", None
             _write_epoch(state_fd, current_epoch + 1)
-            keep_part_fd = True
-            return "claimed", part_fd
+            keep_lock_fd = True
+            return "claimed", lock_fd
         finally:
-            if not keep_part_fd:
-                os.close(part_fd)
+            if not keep_lock_fd:
+                os.close(lock_fd)
     finally:
         os.close(state_fd)
 
@@ -2847,6 +2847,203 @@ def _outcome_detail(outcome: object, prefix: str) -> str:
     return f"{prefix}{reason.strip()}"
 
 
+def _recheck_before_write(
+    proposal: LinearSplitProposal,
+    decision: LinearSplitDecision,
+    client: LinearSplitClient,
+    target: LinearSplitTarget,
+    approvals: Approvals,
+    part_id: str,
+) -> SplitDefect | None:
+    try:
+        source, plan = client.linear_split_source(proposal.binding.issue_id, proposal.binding.plan_comment_id)
+    except Exception as exc:
+        msg = f"could not re-read Linear split source ({type(exc).__name__})"
+        return SplitDefect("source-read-failed", msg, part_id=part_id, field="source")
+    if not isinstance(source, LinearIssueSnapshot) or not isinstance(plan, LinearPlanSnapshot):
+        return SplitDefect("source-read-failed", "linear_split_source returned unexpected snapshot types", part_id=part_id, field="source")
+    defects = decision_defects(decision, proposal, approvals) or verify_proposal_freshness(
+        proposal, source=source, plan=plan, target=target
+    )
+    return defects[0] if defects else None
+
+
+def _read_existing_blocks(client: LinearSplitClient, blocked_id: str, part_id: str) -> set[str] | SplitDefect:
+    def failed(reason: str) -> SplitDefect:
+        msg = f"could not read existing Linear blocks ({reason})"
+        return SplitDefect("blocks-read-failed", msg, part_id=part_id, field="blocker_edges")
+
+    try:
+        blocker_ids = client.linear_blocks(blocked_id)
+    except Exception as exc:
+        return failed(type(exc).__name__)
+    if not isinstance(blocker_ids, Sequence) or isinstance(blocker_ids, (str, bytes, bytearray)):
+        return failed("response is not a sequence")
+    if any(not _nonempty(blocker_id) or blocker_id != blocker_id.strip() for blocker_id in blocker_ids):
+        return failed("response has an invalid issue id")
+    return set(blocker_ids)
+
+
+def _create_blocks_relation(
+    client: LinearSplitClient, blocker_id: str, blocked_id: str, part_id: str
+) -> str | SplitDefect:
+    def defect(code: str, message: str) -> SplitDefect:
+        return SplitDefect(code, message, part_id=part_id, field="blocker_edges")
+
+    try:
+        outcome = client.create_linear_blocks(blocker_id, blocked_id)
+    except Exception as exc:
+        if _is_named_type(exc, "ForeignTicketError"):
+            return defect("write-refused", "Linear blocks relation was refused (ForeignTicketError)")
+        return defect("write-unconfirmed", f"Linear blocks relation was not confirmed ({type(exc).__name__})")
+    if isinstance(outcome, str) and outcome and outcome == outcome.strip():
+        return outcome
+    if _is_named_type(outcome, "LinearWriteRefused"):
+        return defect("write-refused", f"Linear blocks relation was refused{_outcome_detail(outcome, ': ')}")
+    if _is_named_type(outcome, "LinearWriteUnconfirmed"):
+        detail = _outcome_detail(outcome, " (")
+        return defect("write-unconfirmed", f"Linear blocks relation was not confirmed{detail}{')' if detail else ''}")
+    return defect("write-unconfirmed", f"Linear blocks relation returned unexpected {type(outcome).__name__}")
+
+
+def _blocker_drift(existing: set[str], reread: set[str], required: Sequence[str], part_id: str) -> SplitDefect | None:
+    if existing.intersection(required) - reread:
+        msg = "a required Linear blocks relation disappeared during reconciliation"
+        return SplitDefect("reconcile-drift", msg, part_id=part_id, field="blocker_edges")
+    return None
+
+
+def _claim_blocker_edge(
+    proposal: LinearSplitProposal,
+    decision: LinearSplitDecision,
+    child: CreatedLinearChild,
+    blocker_id: str,
+    existing: set[str],
+    required: Sequence[str],
+    *,
+    client: LinearSplitClient,
+    target: LinearSplitTarget,
+    approvals: Approvals,
+) -> tuple[set[str], int | None] | SplitDefect:
+    def defect(code: str, message: str) -> SplitDefect:
+        return SplitDefect(code, message, part_id=child.part_id, field="blocker_edges")
+
+    source_issue_id = proposal.binding.issue_id
+    edge = (blocker_id, child.linear_id)
+    uncoordinated = defect("coordination-lock-failed", f"could not coordinate adding a blocker to {child.part_id}")
+    in_flight = defect("concurrent-blocker-create", f"another writer is already adding a blocker to {child.part_id}")
+
+    for _ in range(max(2, len(proposal.children) + len(proposal.blocker_edges) + 1)):
+        try:
+            seen_epoch = _begin_lock_lookup(source_issue_id, "r", edge)
+        except OSError:
+            return uncoordinated
+        if seen_epoch is None:
+            return in_flight
+        if stale := _recheck_before_write(proposal, decision, client, target, approvals, child.part_id):
+            return stale
+        reread = _read_existing_blocks(client, child.linear_id, child.part_id)
+        if isinstance(reread, SplitDefect):
+            return reread
+        if drift := _blocker_drift(existing, reread, required, child.part_id):
+            return drift
+        existing = reread
+        if blocker_id in existing:
+            return existing, None
+        try:
+            claim, lock_fd = _claim_lock_create(source_issue_id, "r", edge, seen_epoch)
+        except OSError:
+            return uncoordinated
+        if claim == "claimed":
+            return existing, lock_fd
+        if claim == "in-flight":
+            return in_flight
+    return defect("concurrent-blocker-create", f"concurrent writers changed blockers while adding one to {child.part_id}")
+
+
+def _add_native_blockers(
+    proposal: LinearSplitProposal,
+    decision: LinearSplitDecision,
+    resolved: Mapping[str, CreatedLinearChild],
+    *,
+    client: LinearSplitClient,
+    target: LinearSplitTarget,
+    approvals: Approvals,
+) -> LinearSplitCreateResult:
+    children = _ordered_children(proposal, resolved)
+    relations_added: list[str] = []
+
+    def stop(defect: SplitDefect) -> LinearSplitCreateResult:
+        return LinearSplitCreateResult(children=children, relations_added=tuple(relations_added), stopped=defect)
+
+    external_ids: dict[str, str] = {}
+    blockers_by_part: dict[str, list[str]] = {}
+    for edge in proposal.blocker_edges:
+        if edge.blocker_part_id is not None:
+            blocker_id = resolved[edge.blocker_part_id].linear_id
+        else:
+            key = edge.blocker_issue_key
+            assert key is not None
+            if key not in external_ids:
+                external_id = _resolve_external_blocker_id(client, key)
+                if isinstance(external_id, SplitDefect):
+                    return stop(external_id)
+                external_ids[key] = external_id
+            blocker_id = external_ids[key]
+        part_id = edge.blocked_part_id
+        if blocker_id == resolved[part_id].linear_id:
+            return stop(SplitDefect("self-blocker-edge", "a part cannot block itself", part_id, "blocker_edges"))
+        blockers_by_part.setdefault(part_id, []).append(blocker_id)
+
+    # An external key can name a sibling created by this split, so the preview's cycle check cannot see that edge.
+    part_by_id = {child.linear_id: child.part_id for child in children}
+    sibling_blockers = {
+        part_id: [part_by_id[blocker_id] for blocker_id in blocker_ids if blocker_id in part_by_id]
+        for part_id, blocker_ids in blockers_by_part.items()
+    }
+    try:
+        TopologicalSorter(sibling_blockers).prepare()
+    except CycleError as error:
+        msg = f"created children form a dependency cycle, blocker to blocked: {' -> '.join(error.args[1])}"
+        return stop(SplitDefect("dependency-cycle", msg, field="blocker_edges"))
+
+    for child in children:
+        if child.part_id not in blockers_by_part:
+            continue
+        existing = _read_existing_blocks(client, child.linear_id, child.part_id)
+        if isinstance(existing, SplitDefect):
+            return stop(existing)
+        required = blockers_by_part[child.part_id]
+        for blocker_id in required:
+            if blocker_id in existing:
+                continue
+            claimed = _claim_blocker_edge(
+                proposal, decision, child, blocker_id, existing, required, client=client, target=target, approvals=approvals
+            )
+            if isinstance(claimed, SplitDefect):
+                return stop(claimed)
+            existing, lock_fd = claimed
+            if lock_fd is None:
+                continue
+            try:
+                relation = _create_blocks_relation(client, blocker_id, child.linear_id, child.part_id)
+                if isinstance(relation, str):
+                    relations_added.append(relation)
+                    existing.add(blocker_id)
+                    continue
+                if relation.code != "write-unconfirmed":
+                    return stop(relation)
+                reconciled = _read_existing_blocks(client, child.linear_id, child.part_id)
+                if isinstance(reconciled, SplitDefect) or blocker_id not in reconciled:
+                    return stop(relation)
+                if drift := _blocker_drift(existing, reconciled, required, child.part_id):
+                    return stop(drift)
+                existing = reconciled
+            finally:
+                os.close(lock_fd)
+    return LinearSplitCreateResult(children=children, relations_added=tuple(relations_added))
+
+
 def create_linear_split_children(
     proposal: LinearSplitProposal,
     decision: LinearSplitDecision,
@@ -2856,7 +3053,7 @@ def create_linear_split_children(
     approvals: Approvals,
     activate: bool = False,
 ) -> LinearSplitCreateResult:
-    """Reconcile existing marked children and create every missing child of one approved Linear split proposal.
+    """Reconcile and create every child of one approved Linear split proposal, then add its missing native blockers.
 
     Inactive by default (`activate=False`): returns a private stop defect and sends zero requests.
     """
@@ -2916,7 +3113,7 @@ def create_linear_split_children(
         try:
             for _ in range(max_lookup_attempts):
                 try:
-                    seen_epoch = _begin_part_lookup(source_issue_id, child.part_id)
+                    seen_epoch = _begin_lock_lookup(source_issue_id, "p", (child.part_id,))
                 except OSError:
                     msg = f"could not coordinate Linear split child creation for {child.part_id}"
                     return stop(SplitDefect("coordination-lock-failed", msg, part_id=child.part_id, field="create"))
@@ -2924,18 +3121,8 @@ def create_linear_split_children(
                     msg = f"another writer is already creating {child.part_id}"
                     return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
 
-                try:
-                    source, plan = client.linear_split_source(source_issue_id, proposal.binding.plan_comment_id)
-                except Exception as exc:
-                    msg = f"could not re-read Linear split source ({type(exc).__name__})"
-                    return stop(SplitDefect("source-read-failed", msg, part_id=child.part_id, field="source"))
-                if not isinstance(source, LinearIssueSnapshot) or not isinstance(plan, LinearPlanSnapshot):
-                    return stop(SplitDefect("source-read-failed", "linear_split_source returned unexpected snapshot types", part_id=child.part_id, field="source"))
-
-                if per_write_decision := decision_defects(decision, proposal, approvals):
-                    return stop(per_write_decision[0])
-                if freshness := verify_proposal_freshness(proposal, source=source, plan=plan, target=target):
-                    return stop(freshness[0])
+                if stale := _recheck_before_write(proposal, decision, client, target, approvals, child.part_id):
+                    return stop(stale)
 
                 write_inputs = _resolve_child_write_inputs(child, target, client)
                 if isinstance(write_inputs, SplitDefect):
@@ -2960,7 +3147,9 @@ def create_linear_split_children(
                     break
 
                 try:
-                    claim, claimed_part_fd = _claim_part_create(source_issue_id, child.part_id, seen_epoch)
+                    claim, claimed_part_fd = _claim_lock_create(
+                        source_issue_id, "p", (child.part_id,), seen_epoch
+                    )
                 except OSError:
                     msg = f"could not coordinate Linear split child creation for {child.part_id}"
                     return stop(SplitDefect("coordination-lock-failed", msg, part_id=child.part_id, field="create"))
@@ -3016,4 +3205,4 @@ def create_linear_split_children(
             if claimed_part_fd is not None:
                 os.close(claimed_part_fd)
 
-    return LinearSplitCreateResult(children=_ordered_children(proposal, resolved))
+    return _add_native_blockers(proposal, decision, resolved, client=client, target=target, approvals=approvals)
