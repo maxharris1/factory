@@ -1,9 +1,12 @@
 import ast
+import json
 from dataclasses import FrozenInstanceError, replace
+from enum import StrEnum
 from http import HTTPStatus
 from itertools import permutations
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple
 
 import pytest
 
@@ -16,6 +19,7 @@ from lib.linear_split import (
     LinearChildSpec,
     LinearIssueSnapshot,
     LinearPlanSnapshot,
+    LinearSplitProposal,
     LinearSplitTarget,
     NativeBlockerEdge,
     SourceRevisionBinding,
@@ -23,6 +27,7 @@ from lib.linear_split import (
     _nonempty,
     _require_int,
     _require_nonempty,
+    _to_jsonable,
 )
 from lib.split_coverage import (
     Claim,
@@ -283,6 +288,47 @@ def _make_revision_binding(**overrides):
     return SourceRevisionBinding(**defaults)
 
 
+def _make_proposal(**overrides):
+    defaults = {
+        "binding": _make_revision_binding(estimate=640, deletions=12),
+        "children": (
+            _make_child_spec(
+                order=1,
+                part_id="part-1",
+                source_part_index=1,
+                title="Add proposal model",
+                labels=("backend",),
+                touches=("lib/linear_split.py",),
+                journeys=(Journey("replay"), Journey("upload-file", new=True)),
+                claims=(SEEK,),
+            ),
+            _make_child_spec(
+                order=2,
+                part_id="part-2",
+                source_part_index=2,
+                title="Wire preview result",
+                risk="high",
+                estimate=140,
+                blocked_by_parts=("part-1",),
+                external_blockers=("LIN-9",),
+                claims=(PROGRESS,),
+            ),
+        ),
+        "blocker_edges": (
+            NativeBlockerEdge("part-1", None, "part-2"),
+            NativeBlockerEdge(None, "LIN-9", "part-2"),
+        ),
+        "coverage": CoverageReport(deferred=("later",)),
+        "fingerprint": "f" * 64,
+        "over_size_summary": "Estimate 640 exceeds max_size 300",
+        "source_split_depth": 1,
+        "child_split_depth": 2,
+        "split_max_depth": 3,
+    }
+    defaults.update(overrides)
+    return LinearSplitProposal(**defaults)
+
+
 def test_constants():
     assert SCHEMA_VERSION == 1
     assert DECISION_STATE == "waiting-max-size"
@@ -321,6 +367,7 @@ def test_validation_helpers():
         (NativeBlockerEdge("part-1", None, "part-2"), "blocked_part_id", "part-3"),
         (_make_child_spec(), "title", "Changed"),
         (_make_revision_binding(), "plan_sha256", "c" * 64),
+        (_make_proposal(), "fingerprint", "e" * 64),
         (SplitDefect("too-deep", "Split is too deep"), "code", "other"),
     ],
     ids=[
@@ -331,6 +378,7 @@ def test_validation_helpers():
         "NativeBlockerEdge",
         "LinearChildSpec",
         "SourceRevisionBinding",
+        "LinearSplitProposal",
         "SplitDefect",
     ],
 )
@@ -686,6 +734,247 @@ def test_split_defect_validation():
             replace(located, **{name: None})
 
 
+def test_proposal_collections_are_normalized_and_typed():
+    child_1 = _make_child_spec(order=1, part_id="part-1", source_part_index=1)
+    child_2 = _make_child_spec(order=2, part_id="part-2", source_part_index=2)
+    edge = NativeBlockerEdge("part-1", None, "part-2")
+
+    raw_children = [child_1]
+    raw_edges = [edge]
+    proposal = _make_proposal(children=raw_children, blocker_edges=raw_edges)
+    raw_children.append(child_2)
+    raw_edges.append(NativeBlockerEdge(None, "LIN-9", "part-2"))
+
+    assert proposal.children == (child_1,) and isinstance(proposal.children, tuple)
+    assert proposal.blocker_edges == (edge,) and isinstance(proposal.blocker_edges, tuple)
+
+    from_generators = _make_proposal(
+        children=(item for item in (child_1, child_2)),
+        blocker_edges=(item for item in (edge,)),
+    )
+    assert from_generators.children == (child_1, child_2)
+    assert from_generators.blocker_edges == (edge,)
+
+    no_edges = _make_proposal(blocker_edges=[])
+    assert no_edges.blocker_edges == () and isinstance(no_edges.blocker_edges, tuple)
+
+    for empty in ((), [], (item for item in ())):
+        with pytest.raises(ValueError, match="children"):
+            _make_proposal(children=empty)
+        with pytest.raises(ValueError, match="children"):
+            replace(proposal, children=empty)
+
+    for name in ("children", "blocker_edges"):
+        for bad_collection in ("bare-string", b"bare-bytes", bytearray(b"bare-bytearray"), 42, None):
+            with pytest.raises(TypeError, match=name):
+                _make_proposal(**{name: bad_collection})
+            with pytest.raises(TypeError, match=name):
+                replace(proposal, **{name: bad_collection})
+
+    for bad_child in (None, "child", edge, _make_revision_binding()):
+        with pytest.raises(TypeError, match="children"):
+            _make_proposal(children=(child_1, bad_child))
+        with pytest.raises(TypeError, match="children"):
+            replace(proposal, children=(child_1, bad_child))
+
+    for bad_edge in (None, "edge", child_1, _make_revision_binding()):
+        with pytest.raises(TypeError, match="blocker_edges"):
+            _make_proposal(blocker_edges=(edge, bad_edge))
+        with pytest.raises(TypeError, match="blocker_edges"):
+            replace(proposal, blocker_edges=(edge, bad_edge))
+
+
+def test_proposal_policy_invariants_fail_closed():
+    proposal = _make_proposal()
+    assert proposal.schema_version == SCHEMA_VERSION == 1
+    assert proposal.decision_state == DECISION_STATE == "waiting-max-size"
+    assert proposal.operator_decision_required is True
+    assert proposal.auto_create is False
+
+    non_ok = _make_proposal(
+        coverage=CoverageReport(missing=("seek",)),
+        source_split_depth=0,
+        child_split_depth=3,
+        split_max_depth=0,
+    )
+    assert non_ok.coverage.ok is False
+    assert (non_ok.source_split_depth, non_ok.child_split_depth, non_ok.split_max_depth) == (0, 3, 0)
+
+    not_int = (True, False, HTTPStatus.OK, 1.0, "1", None)
+    blank = ("", " \t\n")
+    rejected = {
+        "binding": {TypeError: (None, "binding", {}, _make_issue_snapshot())},
+        "coverage": {TypeError: (None, "coverage", {}, SEEK)},
+        "fingerprint": {TypeError: (None, 1, b"fp"), ValueError: blank},
+        "over_size_summary": {TypeError: (None, 1, b"summary"), ValueError: blank},
+        "source_split_depth": {TypeError: not_int, ValueError: (-1,)},
+        "child_split_depth": {TypeError: not_int, ValueError: (-1,)},
+        "split_max_depth": {TypeError: not_int, ValueError: (-1,)},
+        "schema_version": {TypeError: not_int, ValueError: (-1, 0, 2)},
+        "decision_state": {
+            TypeError: (None, 123, b"waiting-max-size"),
+            ValueError: (*blank, "approved", "WAITING-MAX-SIZE", "waiting-max-size "),
+        },
+        "operator_decision_required": {TypeError: (1, 0, "true", None), ValueError: (False,)},
+        "auto_create": {TypeError: (0, 1, "false", None), ValueError: (True,)},
+    }
+    for name, cases in rejected.items():
+        for exc_type, bad_values in cases.items():
+            for bad in bad_values:
+                with pytest.raises(exc_type, match=name):
+                    _make_proposal(**{name: bad})
+                with pytest.raises(exc_type, match=name):
+                    replace(proposal, **{name: bad})
+
+
+def _assert_strict_json_types(value: object) -> None:
+    if value is None or type(value) in (str, bool, int):
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            assert type(key) is str
+            _assert_strict_json_types(item)
+        return
+    if type(value) is list:
+        for item in value:
+            _assert_strict_json_types(item)
+        return
+    raise AssertionError(f"unexpected type in JSON payload: {type(value).__name__}")
+
+
+@pytest.mark.parametrize(
+    "build_model",
+    [_make_proposal],
+    ids=["proposal"],
+)
+def test_to_dict_round_trips_strict_json(build_model):
+    proposal = build_model()
+    payload = proposal.to_dict()
+    _assert_strict_json_types(payload)
+    assert json.loads(json.dumps(payload, sort_keys=True, allow_nan=False)) == payload
+
+    assert payload["schema_version"] == 1
+    assert payload["decision_state"] == "waiting-max-size"
+    assert payload["operator_decision_required"] is True
+    assert payload["auto_create"] is False
+    assert payload["binding"]["estimate"] == 640
+    assert payload["binding"]["deletions"] == 12
+    assert payload["coverage"] == {
+        "missing": [],
+        "downgraded": [],
+        "unassigned": [],
+        "unknown": [],
+        "invalid_deferrals": [],
+        "deferred": ["later"],
+        "ok": True,
+    }
+    assert payload["children"][0]["journeys"] == [
+        {"id": "replay", "new": False},
+        {"id": "upload-file", "new": True},
+    ]
+    assert payload["children"][0]["claims"] == [
+        {"slice_id": "child-1", "outcome_id": "seek", "proof_ids": ["scrub"], "label": "ac-1"}
+    ]
+    assert payload["blocker_edges"] == [
+        {
+            "blocker_part_id": "part-1",
+            "blocker_issue_key": None,
+            "blocked_part_id": "part-2",
+            "relation_type": "blocks",
+        },
+        {
+            "blocker_part_id": None,
+            "blocker_issue_key": "LIN-9",
+            "blocked_part_id": "part-2",
+            "relation_type": "blocks",
+        },
+    ]
+
+    payload["children"].clear()
+    assert len(proposal.to_dict()["children"]) == 2
+
+    failing_coverage = CoverageReport(
+        missing=("seek",),
+        downgraded=(("progress", ("header", "segments")),),
+        unassigned=("owner-gap",),
+        unknown=("ghost",),
+        invalid_deferrals=("bad-def",),
+        deferred=("later",),
+    )
+    failing_payload = replace(proposal, coverage=failing_coverage).to_dict()
+    _assert_strict_json_types(failing_payload)
+    assert json.loads(json.dumps(failing_payload, sort_keys=True, allow_nan=False)) == failing_payload
+    assert failing_payload["coverage"] == {
+        "missing": ["seek"],
+        "downgraded": [["progress", ["header", "segments"]]],
+        "unassigned": ["owner-gap"],
+        "unknown": ["ghost"],
+        "invalid_deferrals": ["bad-def"],
+        "deferred": ["later"],
+        "ok": False,
+    }
+
+
+class _SampleStrEnum(StrEnum):
+    VALUE = "value"
+
+
+class _SampleNamedTuple(NamedTuple):
+    x: int
+
+
+class _DictSubclass(dict):
+    pass
+
+
+class _ListSubclass(list):
+    pass
+
+
+def test_to_dict_rejects_non_json_values():
+    assert _to_jsonable({"a": (1, True, False, None, "x"), "b": [2]}) == {
+        "a": [1, True, False, None, "x"],
+        "b": [2],
+    }
+
+    for bad_value in (
+        object(),
+        1.5,
+        float("nan"),
+        float("inf"),
+        {1: "a"},
+        {"nested": {None: "a"}},
+        {"s"},
+        b"bytes",
+        HTTPStatus.OK,
+        _SampleStrEnum.VALUE,
+        _SampleNamedTuple(1),
+        MappingProxyType({}),
+        _DictSubclass({"a": 1}),
+        _ListSubclass([1]),
+        {_SampleStrEnum.VALUE: "a"},
+    ):
+        with pytest.raises(TypeError):
+            _to_jsonable(bad_value)
+
+    for bad_journey in (
+        object(),
+        1.5,
+        float("nan"),
+        float("inf"),
+        {1: "a"},
+        {"s"},
+        b"bytes",
+        HTTPStatus.OK,
+        _SampleStrEnum.VALUE,
+        _SampleNamedTuple(1),
+        MappingProxyType({}),
+    ):
+        proposal = _make_proposal(children=(_make_child_spec(journeys=(bad_journey,)),))
+        with pytest.raises(TypeError):
+            proposal.to_dict()
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -699,7 +988,8 @@ def test_module_is_pure():
         "lib.split_coverage",
     }
     allowed_symbols = {
-        "lib.split_coverage": {"Claim", "Deferral"},
+        "dataclasses": {"asdict", "dataclass"},
+        "lib.split_coverage": {"Claim", "CoverageReport", "Deferral"},
         "types": {"MappingProxyType"},
     }
     allowed_type_checking = {
