@@ -12,7 +12,6 @@ from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import github_refs, parse_gate_lines, unfenced_lines
 from lib.followups import (
     HEADING,
-    SPLIT_DEPENDS,
     split_bounds,
     split_criteria,
     split_design_ref_field,
@@ -41,6 +40,12 @@ _LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 _PART_ID = re.compile(r"part-[1-9][0-9]*")
 _PART_REF = re.compile(r"(?:parts?\s*)?(0|[1-9][0-9]*)", re.IGNORECASE)
 _DEPENDS_SEPARATOR = re.compile(r"\s*,\s*(?:(?:and|&)\s+)?|\s+and\s+|\s*&\s*", re.IGNORECASE)
+_SPLIT_DEPENDS = re.compile(
+    r"(?:(?:[-*+]|\d+[.)])\s+)?(?:estimate:(?:.*?(?:[.,;|)\u2013\u2014]|\s-)\s*|\s*\d\S*\s+))?"
+    r"(?:\*\*|__)?depends\s+on(?:\*\*|__)?\s*:(?:\*\*|__)?(.*)",
+    re.IGNORECASE,
+)
+_SPLIT_CRITERION = re.compile(r"ac-[1-9][0-9]*:.*\w", re.IGNORECASE)
 _SPLIT_REQUIRES = re.compile(r"(?:[-*+]\s+)?(?:\*\*|__)?requires(?:\*\*|__)?\s*:", re.IGNORECASE)
 _T = TypeVar("_T")
 
@@ -497,7 +502,8 @@ def _extract_requires(lines: Iterable[str]) -> tuple[tuple[str, ...], list[str]]
 def _parse_depends(
     lines: Iterable[str], number: int, count: int
 ) -> tuple[tuple[int, ...], tuple[str, ...], list[tuple[str, str]]]:
-    values = [match.group(1) for line in lines if (match := SPLIT_DEPENDS.search(line))]
+    declared = [match.group(1).strip() for line in lines if (match := _SPLIT_DEPENDS.match(line))]
+    values = [value.removesuffix(".").rstrip() for value in declared]
     if not values:
         return (), (), [("missing-depends-on", "has no `Depends on:` line")]
     if len(values) > 1:
@@ -557,6 +563,8 @@ def parse_linear_split_parts(plan_text: str) -> tuple[tuple[RawSplitPart, ...], 
             problems.append(("missing-title", "title", "has no title"))
         if not criteria:
             problems.append(("missing-criteria", "criteria", "has no `ac-<n>:` criteria"))
+        elif bad := [criterion for criterion in criteria if not _SPLIT_CRITERION.match(criterion)]:
+            problems.append(("missing-criteria", "criteria", f"has criteria without a number or text: {bad}"))
         if estimate is None:
             problems.append(("missing-estimate", "estimate", "has no whole-number `Estimate:` line"))
         problems += [(code, "depends_on", problem) for code, problem in depends_problems]

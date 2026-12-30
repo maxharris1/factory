@@ -316,7 +316,8 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
 _SPLIT_FIELD = re.compile(
-    r"^(?:estimate|depends\s+on|risk|goal|touches|(?:(?:\*\*|__)\s*)?design\s+ref(?:\s*(?:\*\*|__))?):",
+    r"^(?:estimate:|(?:\*\*)?(?:risk|goal|touches):|(?:\*\*|__)?depends\s+on(?:\*\*|__)?\s*:"
+    r"|(?:(?:\*\*|__)\s*)?design\s+ref\s*(?:\*\*|__)?\s*:)",
     re.IGNORECASE,
 )
 _SPLIT_SCOPE = re.compile(r"^(?:scope:\s*(.*)|#+\s+scope:?)$", re.IGNORECASE)
@@ -335,7 +336,7 @@ _MARKER_LINKS = frozenset(
     {"a", "an", "the", "this", "that", "for", "of", "in", "on", "to", "by", "with", "from", "at", "as", "is", "are",
      "and", "or", "&", "file", "files", "input", "inputs", "source", "sources"}
 )
-SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
+_SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
 _DESIGN_REF_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+$")
 _DESIGN_REF_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
@@ -641,7 +642,7 @@ def unapproved_design_refs(part: SplitPart, parent: tuple[str, ...]) -> tuple[st
 
 def _split_depends(lines: list[str], number: int) -> tuple[int, ...] | None:
     for line in lines:
-        match = SPLIT_DEPENDS.search(line)
+        match = _SPLIT_DEPENDS.search(line)
         if match is None:
             continue
         value = match.group(1)

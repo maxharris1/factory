@@ -1975,6 +1975,104 @@ def test_parse_linear_split_parts_rejects_dependency(value, code):
     assert defects[0].message.startswith("part 1 ('A') ")
 
 
+def _first_part(fields: str) -> RawSplitPart:
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{fields}"))
+    assert defects == ()
+    return parts[0]
+
+
+DEPENDS_PROSE = [
+    "Goal: Show what this task depends on: ABC-404",
+    "Risk: low, though it depends on: ABC-404",
+    "Whatever this depends on: ABC-404",
+    "- This depends on: ABC-404",
+    "Estimate: 5 unless the work depends on: ABC-404",
+]
+
+
+@pytest.mark.parametrize("prose", DEPENDS_PROSE)
+def test_parse_linear_split_parts_ignores_prose_dependencies(prose):
+    fields = f"{prose}\n- ac-1: works\nEstimate: 5\n"
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{fields}"))
+    assert parts == ()
+    assert [(defect.code, defect.field) for defect in defects] == [("missing-depends-on", "depends_on")]
+    part = _first_part(f"{fields}Depends on: part 2\n")
+    assert (part.depends_on_parts, part.external_blockers) == ((2,), ())
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Depends on: ABC-12",
+        "- Depends on: ABC-12.",
+        "1. depends on: ABC-12",
+        "**Depends on:** ABC-12",
+        "- **Depends on**: ABC-12",
+        "__Depends on:__ ABC-12",
+        "Estimate: 5. Depends on: ABC-12",
+        "Estimate: 5 Depends on: ABC-12",
+        "Estimate: 5 lines. Depends on: ABC-12",
+        "Estimate: 5 (docs 2), **Depends on:** ABC-12",
+    ],
+)
+def test_parse_linear_split_parts_reads_declared_dependency(line):
+    estimate = "" if line.startswith("Estimate") else "Estimate: 5\n"
+    part = _first_part(f"- ac-1: works\n{estimate}{line}\n")
+    assert (part.criteria, part.estimate, part.external_blockers) == (("ac-1: works",), 5, ("ABC-12",))
+
+
+def test_parse_linear_split_parts_rejects_two_dependencies_after_one_estimate():
+    parts, defects = parse_linear_split_parts(
+        _split_plan("### A\n- ac-1: works\nEstimate: 5. Depends on: part 2. Depends on: none\n")
+    )
+    assert parts == ()
+    assert [defect.code for defect in defects] == ["malformed-depends-on"]
+
+
+@pytest.mark.parametrize(
+    "criteria",
+    [
+        "- ac-1:",
+        "- ac-1:\n**Risk:** high",
+        "- ac-1:\n  -",
+        "- ac-TBD: works",
+        "- ac-0: works",
+        "- ac-1x: works",
+        "- ac-1: works\n- ac-2:",
+        "- ac-1: works\n- ac-TBD: later",
+    ],
+)
+def test_parse_linear_split_parts_rejects_criterion_without_number_or_text(criteria):
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{criteria}\nEstimate: 5\nDepends on: none\n"))
+    assert parts == ()
+    assert [(defect.code, defect.field) for defect in defects] == [("missing-criteria", "criteria")]
+
+
+@pytest.mark.parametrize("criterion", ["- ac-1:\n  works", "- ac-1:\nworks", "- AC-1: works", "- ac-10: works"])
+def test_parse_linear_split_parts_accepts_numbered_criterion_with_text(criterion):
+    (text,) = _first_part(f"{criterion}\nEstimate: 5\nDepends on: none\n").criteria
+    assert text.endswith(": works")
+
+
+@pytest.mark.parametrize("before", ["- ac-1: works\n", "- ac-1: works\n  and wraps\n", "Scope: Only A.\n"])
+def test_parse_linear_split_parts_keeps_bold_fields_after_multiline_text(before):
+    part = _first_part(
+        f"{before}**Risk:** high\n**Touches:** lib/api.py\n**Goal:** Ship it.\n"
+        "**Design ref** : docs/a.md\n**Depends on:** ABC-12\n- ac-2: more\nEstimate: 5\n"
+    )
+    assert (part.risk, part.touches, part.goal) == ("high", ("lib/api.py",), "Ship it.")
+    assert (part.design_refs, part.external_blockers) == (("docs/a.md",), ("ABC-12",))
+    assert part.scope == ("Only A." if before.startswith("Scope") else "")
+    assert part.criteria[-1] == "ac-2: more"
+    assert not any("Risk" in criterion for criterion in part.criteria)
+
+
+def test_parse_linear_split_parts_keeps_indented_and_bold_prose_in_the_criterion():
+    part = _first_part("- ac-1: works\n  **Risk:** stays here\n**Riskier** text\nEstimate: 5\nDepends on: none\n")
+    assert part.criteria == ("ac-1: works **Risk:** stays here **Riskier** text",)
+    assert part.risk is None
+
+
 def test_parse_linear_split_parts_rejects_non_text():
     with pytest.raises(TypeError):
         parse_linear_split_parts(None)
@@ -2005,7 +2103,6 @@ def test_module_is_pure():
         "lib.feeder_gates": {"github_refs", "parse_gate_lines", "unfenced_lines"},
         "lib.followups": {
             "HEADING",
-            "SPLIT_DEPENDS",
             "split_bounds",
             "split_criteria",
             "split_design_ref_field",
