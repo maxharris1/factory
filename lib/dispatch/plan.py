@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkab
 
 from lib import job_detail
 from lib.dispatch.bookkeeping import LockLedger, locked_write
+from lib.dispatch.constants import SIZE_APPROVAL_STALE
 from lib.dispatch.helpers import (
     _comment_link,
     _planner_harness,
@@ -75,7 +76,6 @@ if TYPE_CHECKING:
 
 
 _SPLIT_COHORT_LABEL = "factory:v2"
-SIZE_APPROVAL_STALE = "size-approval-stale"
 
 
 def _split_issue_number(ticket: TrackedTicket) -> str:
@@ -1956,6 +1956,15 @@ class PlanCoordinator:
             ),
         )
 
+    def size_approval_refused(self, connection: sqlite3.Connection, ticket: TrackedTicket, approval_id: str) -> bool:
+        return (
+            connection.execute(
+                "SELECT 1 FROM plan_events WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = ?",
+                (ticket.repo.lower(), ticket.ticket_id, approval_id, SIZE_APPROVAL_STALE),
+            ).fetchone()
+            is not None
+        )
+
     def refuse_stale_size_approval(
         self,
         connection: sqlite3.Connection,
@@ -1966,6 +1975,10 @@ class PlanCoordinator:
         plan_text: str,
         generation: int,
     ) -> bool:
+        from lib.dispatch.retry import _predates_stop
+
+        if self.size_approval_refused(connection, ticket, approval.id):
+            return True
         key = (ticket.repo.lower(), ticket.ticket_id)
         stops = connection.execute(
             """
@@ -1981,8 +1994,11 @@ class PlanCoordinator:
             details[-1].get("size_inputs") if details else None,
             size_inputs(ticket, plan_comment_id, plan_text),
         )
-        if not changed and approval.predates(stops[-1]["created_at"]):
-            changed = "the approval predates this stop"
+        if not changed:
+            stopped_at = float(stops[-1]["created_at"])
+            # GitHub times are whole seconds, so one in the stop's own second may be from before it.
+            if approval.created_at <= stopped_at or _predates_stop(connection, key, approval, stopped_at):
+                changed = "the approval predates this stop"
         if not changed:
             return False
         first = str(details[0].get("detail", "")) if details else ""

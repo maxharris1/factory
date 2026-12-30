@@ -126,6 +126,7 @@ GROK_WAKE_REASONS = (
 )
 GROK_WAKE_SKIP = frozenset({"done", "refused", "rejected", "unparsed", "stale"})
 ORCHESTRATOR_COMMAND_KINDS = frozenset({"retry", "rebase", "answers", "go"})
+SIZE_APPROVAL_STALE: Final = "size-approval-stale"
 CORE_KINDS = ("go", "plan", "ready", "retry", "rebase")
 REJECTED_QA_NO_SCENARIOS: Final = "rejected-qa-no-scenarios"
 RETRY_REJECTION_NOTES = {

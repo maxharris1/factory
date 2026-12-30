@@ -8,10 +8,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from lib.dispatch.bookkeeping import locked_write
-from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
+from lib.dispatch.constants import SIZE_APPROVAL_STALE, UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _matching_head, _scope, grant_open, red_checks
-from lib.dispatch.plan import SIZE_APPROVAL_STALE
 from lib.dispatch.qa import QaEvidence, _scenario_rows, report_revision, unique_primary_qa_run
 from lib.dispatch.retry import _has_running_job
 from lib.dispatch.transitions import write_workflow_state

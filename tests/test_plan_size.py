@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,7 +17,7 @@ from lib.dispatch.plan import _split_child_risk
 from lib.factory_md import HoldConfig, effective_estimate, padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
 from lib.dispatcher import Dispatcher
-from lib.dispatch.types import AlreadyMergedShip, TrackedTicket
+from lib.dispatch.types import AlreadyMergedShip, RetryableStateError, TrackedTicket
 from lib.followups import (
     Breakdown,
     SplitPart,
@@ -352,11 +354,14 @@ def test_one_approval_of_a_fixture_heavy_plan_builds_once_across_redelivery_and_
     assert json.loads(flow.claim("build").request.detail)["plan_text"] == FIXTURE_HEAVY.strip()
 
 
-@pytest.mark.parametrize(
+APPROVALS = pytest.mark.parametrize(
     ("author", "body"),
     [(MAX, SLASH_GO), (MAX, GO.format(state="building")), ("grok-login", ANSWERS)],
     ids=["slash-go", "go", "answers"],
 )
+
+
+@APPROVALS
 @pytest.mark.parametrize(
     ("drift", "changed", "stop"),
     [
@@ -436,6 +441,125 @@ def test_a_second_approval_posted_before_the_refreshed_stop_does_not_approve_it(
 
     assert [handled_outcome(flow.queue, comment_id) for comment_id in ("501", "502")] == [STALE, STALE]
     assert job_count(flow.queue, "build") == 0
+
+
+def post(flow: SizeFlow, comment_id: str, body: str, author: str, at: float) -> None:
+    flow.comments.append(comment(comment_id, body, author=author, created_at=at, url=f"{PR}{comment_id}"))
+
+
+def test_two_approvals_in_the_second_of_the_refreshed_stop_do_not_approve_it(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    flow.head = HEADS[1]
+    second = flow.now[0] + 10
+    post(flow, "501", SLASH_GO, MAX, second)
+    post(flow, "502", SLASH_GO, MAX, second)
+    flow.now[0] = second + 0.5
+
+    flow.dispatcher.process(flow.snapshot())
+
+    assert [handled_outcome(flow.queue, comment_id) for comment_id in ("501", "502")] == [STALE, STALE]
+    assert job_count(flow.queue, "build") == 0
+
+    post(flow, "503", SLASH_GO, MAX, second + 1)
+    flow.now[0] = second + 1.5
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "503") == "resumed-build"
+    assert job_count(flow.queue, "build") == 1
+
+
+@pytest.mark.parametrize("ahead", [0, 5], ids=["same-second", "github-clock-ahead"])
+def test_a_go_handled_before_the_stop_does_not_approve_it_when_replayed(tmp_path: Path, ahead: int) -> None:
+    flow = SizeFlow(tmp_path)
+    second = flow.now[0] + 10
+    post(flow, "499", SLASH_GO, MAX, second + ahead)
+    flow.now[0] = second + 0.2
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "499") == "slash-go-no-target"
+    flow.finish_with("500")
+    post(flow, "500", plan_header("ac=met") + FIXTURE_HEAVY, "claude-login", second + ahead)
+    flow.now[0] = second + 0.8
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "500") == "waiting-max-size"
+
+    assert flow.restart_and_replay("499") == STALE
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+
+
+class IssueFlow(SizeFlow):
+    """SizeFlow whose criteria come from a source issue that is read again at the answer."""
+
+    body: str | None = "## Acceptance criteria\n- Criterion 1.\n- Criterion 2.\n"
+    cached: str | None = body
+
+    def read(self) -> str | None:
+        return self.body
+
+    def snapshot(self) -> TrackedTicket:
+        return replace(super().snapshot(), issue_body=self.cached, read_issue_body=self.read)
+
+
+@APPROVALS
+@pytest.mark.parametrize("cached", [IssueFlow.cached, None], ids=["cached", "never-read"])
+def test_an_unread_source_issue_builds_nothing_and_the_approval_is_retried(
+    tmp_path: Path, author: str, body: str, cached: str | None
+) -> None:
+    flow = IssueFlow(tmp_path)
+    assert flow.plan("500", "ac=met", FIXTURE_HEAVY) == "waiting-max-size"
+    readable, flow.body, flow.cached = flow.body, None, cached
+
+    with pytest.raises(RetryableStateError, match="could not read source issue body for owner/repo#42"):
+        flow.say("501", body, author)
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+    assert len(size_wakes(flow)) == 1
+
+    flow.body = readable
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "501") == "resumed-build"
+    assert job_count(flow.queue, "build") == 1
+
+
+def test_an_edited_source_issue_needs_fresh_review_once_it_can_be_read(tmp_path: Path) -> None:
+    flow = IssueFlow(tmp_path)
+    assert flow.plan("500", "ac=met", FIXTURE_HEAVY) == "waiting-max-size"
+    flow.body = None
+    with pytest.raises(RetryableStateError):
+        flow.say("501", SLASH_GO, MAX)
+    flow.body = "## Acceptance criteria\n- Criterion 1.\n- Another check.\n"
+
+    flow.dispatcher.process(flow.snapshot())
+
+    assert handled_outcome(flow.queue, "501") == STALE
+    assert job_count(flow.queue, "build") == 0
+    assert "changed: criteria text" in size_wakes(flow)[-1]["detail"].splitlines()
+
+
+@pytest.mark.parametrize("after", [0.5, 10.0], ids=["same-second", "later"])
+def test_one_approval_handled_twice_at_once_is_refused_once(tmp_path: Path, after: float) -> None:
+    flow = IssueFlow(tmp_path)
+    assert flow.plan("500", "ac=met", FIXTURE_HEAVY) == "waiting-max-size"
+    flow.head = HEADS[1]
+    second = flow.now[0] + 10
+    post(flow, "501", SLASH_GO, MAX, second)
+    flow.now[0] = second + after
+    both_read = threading.Barrier(2, timeout=30)
+
+    def read() -> str | None:
+        both_read.wait()
+        return flow.body
+
+    snapshot = replace(flow.snapshot(), read_issue_body=read)
+    with ThreadPoolExecutor(2) as pool:
+        runs = [pool.submit(flow.dispatcher._resume_paused, snapshot, snapshot.comments[-1]) for _ in range(2)]
+        outcomes = [run.result() for run in runs]
+
+    assert outcomes == [(True, STALE)] * 2
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+    assert len(size_wakes(flow)) == 2
 
 
 @pytest.mark.parametrize("author", [APP_BOT, "max-login"])

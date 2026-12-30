@@ -87,9 +87,11 @@ The estimate, deletions and criteria alone decide the size
 
 A size stop records the repository, ticket, head, plan, estimate breakdown, criteria
 and project limits it was made on. An approval builds once, and only if those
-inputs are unchanged and it was posted after the stop. Otherwise the dispatcher
-records `size-approval-stale`, builds nothing and asks for a fresh review that names
-the change. A stop with no usable record needs a fresh review too
+inputs are unchanged and it was posted after the stop. One from the same second as
+the stop does not count. Otherwise the dispatcher records `size-approval-stale`,
+builds nothing and asks for a fresh review that names the change. A stop with no
+usable record needs a fresh review too. If the source issue cannot be read, the
+dispatcher builds nothing and reads the approval again on the next poll
 ([size tests](../tests/test_plan_size.py)).
 
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
