@@ -1,15 +1,40 @@
+import hashlib
 import hmac
-from dataclasses import dataclass, field
-from typing import Literal, get_args
+import json
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import asdict, dataclass, field, replace
+from typing import ClassVar, Literal, cast, get_args
 
+from lib.artifact_store import scan_public_text
 from lib.contract_packet import PacketRefused, PrivateEvidenceRecord, check_binding
+from lib.feeder.gates import assignee_allowed, gate_lines, github_intake_label, intake_trusted
+from lib.feeder.runner import validate_linear_branch
+from lib.feeder.template import IntakeIssue
+from lib.feeder_gates import Ref, RefStatus, Tracker
+from lib.orch_yml import OrchConfig, Project
 from lib.project_identity import InvalidRepoError, normalize_repo
-from lib.verified_dependency import VerifiedDependencyResult, is_full_sha, is_sha256_digest
+from lib.verified_dependency import (
+    ReasonCode as DependencyReasonCode, VerifiedDependencyEvidence, VerifiedDependencyPolicy,
+    VerifiedDependencyResult, evaluate_blocker_waits, is_full_sha, is_sha256_digest,
+)
 
 CoordinationReasonCode = Literal[
     "pin-missing", "pin-unsatisfied", "pin-stale", "binding-refused", "source-mismatch",
 ]
 COORDINATION_REASON_CODES = frozenset(get_args(CoordinationReasonCode))
+SideStatus = Literal["ready", "waits"]
+BlockerReasonCode = Literal[
+    "blocker-open", "blocker-cycle", "blocker-closed", "blocker-missing", "blocker-unreadable",
+]
+NativeRuleReasonCode = Literal[
+    "coordination-unauthorized", "tracker-mismatch", "repo-mismatch", "invalid-ticket-key", "intake-disabled",
+    "untrusted-actor", "missing-intake-label", "wrong-linear-project", "disallowed-assignee", "invalid-branch",
+]
+PreviewReasonCode = CoordinationReasonCode | DependencyReasonCode | BlockerReasonCode | NativeRuleReasonCode
+PREVIEW_REASON_CODES = frozenset(code for codes in get_args(PreviewReasonCode) for code in get_args(codes))
+_NOT_ATOMIC = "Each tracker is written separately; no cross-service write is atomic."
+_TICKET_KEY = {"linear": re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*"), "github": re.compile(r"[1-9][0-9]*")}
 _STALE_PIN_CODES = frozenset({"stale-read", "stale-evidence", "moved-head", "moved-base"})
 
 
@@ -69,3 +94,175 @@ def check_side_source(
     if repo is None or not hmac.compare_digest(repo, trusted.repo):
         raise CoordinationRefused("source-mismatch")
     return trusted
+
+
+@dataclass(frozen=True, repr=False)
+class ReleaseSide:
+    consumer: Ref
+    project: Project
+    config: OrchConfig
+    record: PrivateEvidenceRecord
+    packet_text: str
+    evidence: bytes
+    receipt: IntakeIssue
+    policy: VerifiedDependencyPolicy | None = None
+    dependency_evidence: VerifiedDependencyEvidence | None = None
+    tickets: str | None = None
+
+
+@dataclass(frozen=True, repr=False)
+class ReleasePair:
+    linear: ReleaseSide
+    github: ReleaseSide
+    blocker: Ref
+    authorized: bool = False
+
+    def __post_init__(self) -> None:
+        if (self.linear.consumer.tracker, self.github.consumer.tracker) != ("linear", "github"):
+            raise ValueError("each side must name a consumer on its own tracker")
+
+
+@dataclass(frozen=True)
+class SidePreview:
+    tracker: Tracker
+    reasons: tuple[PreviewReasonCode, ...]
+    fingerprint: str = field(repr=False)
+
+    @property
+    def status(self) -> SideStatus:
+        return "waits" if self.reasons else "ready"
+
+
+@dataclass(frozen=True)
+class ReleasePreview:
+    linear: SidePreview
+    github: SidePreview
+    fingerprint: str = field(repr=False)
+    atomic: ClassVar[Literal[False]] = False
+
+
+def side_consumer_id(ref: Ref) -> str:
+    """The consumer a side's private record must name, so a record never binds the other side."""
+    return f"{ref.tracker}:{_normalized(ref.repo) or ref.repo.lower()}:{ref.key}"
+
+
+def preview_release(pair: ReleasePair, *, statuses: Mapping[Ref, RefStatus], now: float) -> ReleasePreview:
+    """Evaluate both sides without I/O. Each side is judged alone, on its own inputs."""
+    linear, github = (
+        _preview_side(side, pair.blocker, pair.authorized, statuses, now) for side in (pair.linear, pair.github)
+    )
+    return ReleasePreview(linear, github, _digest({
+        "blocker": asdict(pair.blocker), "authorized": pair.authorized,
+        "linear": linear.fingerprint, "github": github.fingerprint,
+    }))
+
+
+def render_preview(preview: ReleasePreview) -> str:
+    """Public text: tracker names, statuses and closed reason codes only."""
+    lines = ["Coordinated release preview"]
+    for side in (preview.linear, preview.github):
+        if side.tracker not in get_args(Tracker) or not PREVIEW_REASON_CODES.issuperset(side.reasons):
+            raise ValueError("preview holds a value outside the public vocabulary")
+        lines.append(f"- {side.tracker}: {side.status}" + (f" ({', '.join(side.reasons)})" if side.reasons else ""))
+    text = "\n".join((*lines, _NOT_ATOMIC, ""))
+    scan_public_text(text, field_name="release preview")
+    return text
+
+
+def _preview_side(
+    side: ReleaseSide, blocker: Ref, authorized: bool, statuses: Mapping[Ref, RefStatus], now: float,
+) -> SidePreview:
+    key = (side.consumer, blocker)
+    lines = gate_lines(side.receipt)
+    lines = replace(lines, blocked_by=lines.blocked_by | {blocker})
+    waits, pins = evaluate_blocker_waits(
+        {side.consumer: lines}, statuses,
+        {} if side.policy is None else {key: side.policy},
+        {} if side.dependency_evidence is None else {key: side.dependency_evidence},
+        now=now,
+    )
+    pin = pins.get(key)
+
+    reasons: list[PreviewReasonCode] = [] if authorized is True else ["coordination-unauthorized"]
+    if wait := waits.get(side.consumer):
+        if wait.attention is not None:
+            reasons.append(cast(BlockerReasonCode, wait.attention))
+        if wait.open_blockers:
+            reasons.append("blocker-open")
+        if any(statuses.get(ref) is None for ref in lines.blocked_by):
+            reasons.append("blocker-unreadable")
+    if pin is not None and pin.reason_code is not None:
+        reasons.append(pin.reason_code)
+    try:
+        check_side_source(
+            side.record, side.packet_text, side.evidence, consumer=side_consumer_id(side.consumer), pin=pin,
+        )
+    except CoordinationRefused as refused:
+        reasons.append(refused.reason)
+    reasons.extend(_native_rule_reasons(side))
+    return SidePreview(side.consumer.tracker, tuple(reasons), _side_fingerprint(side, pin))
+
+
+def _native_rule_reasons(side: ReleaseSide) -> Iterator[NativeRuleReasonCode]:
+    consumer, project, receipt = side.consumer, side.project, side.receipt
+    on_linear = consumer.tracker == "linear"
+    if receipt.tracker != consumer.tracker:
+        yield "tracker-mismatch"
+    repo = _normalized(consumer.repo)
+    if repo is None or not repo == _normalized(project.repo) == _normalized(receipt.repo):
+        yield "repo-mismatch"
+    if receipt.key != consumer.key or not _TICKET_KEY[consumer.tracker].fullmatch(consumer.key):
+        yield "invalid-ticket-key"
+
+    if bool(project.linear_project_ids) != on_linear:
+        yield "intake-disabled"
+        return
+    if receipt.applied_by not in intake_trusted(side.config, project):
+        yield "untrusted-actor"
+    if on_linear:
+        if project.intake is None or project.intake.linear_state is None:
+            yield "intake-disabled"
+        if receipt.linear_project not in project.linear_project_ids:
+            yield "wrong-linear-project"
+        branch_ok = validate_linear_branch(receipt.branch, issue_key=receipt.key) is None
+    else:
+        label = github_intake_label(project, side.tickets)
+        if label is None:
+            yield "intake-disabled"
+        elif label.lower() not in {name.lower() for name in receipt.labels}:
+            yield "missing-intake-label"
+        branch_ok = receipt.branch in (None, _github_branch(side))
+    if not assignee_allowed(project, receipt):
+        yield "disallowed-assignee"
+    if not branch_ok:
+        yield "invalid-branch"
+
+
+def _github_branch(side: ReleaseSide) -> str:
+    owner = f"{side.config.factory_owner}/" if side.project.shared_repo else ""
+    return f"factory/{owner}issue-{side.consumer.key}"
+
+
+def _side_fingerprint(side: ReleaseSide, pin: VerifiedDependencyResult | None) -> str:
+    project, intake = side.project, side.project.intake
+    linear = side.consumer.tracker == "linear"
+    takers = project.linear_takers(side.receipt.linear_project) if linear else project.github_takers
+    return _digest({
+        "consumer": asdict(side.consumer),
+        "record": asdict(side.record),
+        "packet": hashlib.sha256(side.packet_text.encode("utf-8", "surrogatepass")).hexdigest(),
+        "evidence": hashlib.sha256(side.evidence).hexdigest(),
+        "policy": None if side.policy is None else asdict(side.policy),
+        "pin": None if pin is None else asdict(pin),
+        "receipt": asdict(side.receipt),
+        "project": [project.repo, project.shared_repo, side.config.factory_owner, side.tickets],
+        "native_rules": [
+            sorted(project.linear_project_ids), sorted(intake_trusted(side.config, project)),
+            None if intake is None else [intake.label, intake.linear_state],
+            None if takers is None else sorted(takers),
+        ],
+    })
+
+
+def _digest(bound: Mapping[str, object]) -> str:
+    return hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
