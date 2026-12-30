@@ -2080,7 +2080,7 @@ class _SharedLinearSplitStore:
         on_after_children_query: Callable[[dict[str, Any]], None] | None = None,
         unconfirm_parts: set[str] | None = None,
         refuse_once_parts: set[str] | None = None,
-        external_issue: dict[str, str] | None = None,
+        external_issue: Any = None,
         unconfirm_relations: bool = False,
     ) -> None:
         self.source_reply = source_reply
@@ -2149,6 +2149,8 @@ class _SharedLinearSplitStore:
                 raise TimeoutError(f"delayed-timeout-{part_id}")
             return {"data": {"issueCreate": {"success": True, "issue": node}}}
         if query == LINEAR_ISSUE_ID_QUERY:
+            if isinstance(self.external_issue, _RawReply):
+                return self.external_issue.document
             return {"data": {"issue": self.external_issue}}
         if query == LINEAR_BLOCKS_QUERY:
             with self._lock:
@@ -3621,3 +3623,197 @@ def test_blockers_propagate_base_exceptions(query: str) -> None:
     _, run = _blocker_run(on_before_query=_raise_on(query, KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         run()
+
+
+MUTATION_QUERIES = frozenset({LINEAR_ISSUE_CREATE_MUTATION, LINEAR_ISSUE_RELATION_CREATE_MUTATION})
+
+
+class _GatedSharedStore(_SharedLinearSplitStore):
+    def __init__(self, gate: WriteGate, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.gate = gate
+
+    def _linear_request(self, document: dict[str, Any]) -> Any:
+        self.gate.linear(document)
+        return super()._linear_request(document)
+
+
+class _FlippingApprovals(Approvals):
+    def __init__(self, base: Approvals, allow: Callable[[], bool]) -> None:
+        super().__init__(
+            app_trust=base.app_trust, logins=base.logins, gh_config_dir=base.gh_config_dir,
+            app_logins=base.app_logins, linear_users=base.linear_users,
+        )
+        object.__setattr__(self, "_allow", allow)
+
+    def may_approve_linear(self, author: str) -> bool:
+        return self._allow() and super().may_approve_linear(author)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_code"),
+    [
+        ("duplicate-child", "reconcile-duplicate-child"),
+        ("foreign-fingerprint", "reconcile-foreign-fingerprint"),
+        ("project-out-of-scope", "child-project-out-of-scope"),
+        ("assignee-out-of-scope", "child-assignee-out-of-scope"),
+        ("external-none", "unresolved-external-blocker"),
+        ("external-mismatched", "unresolved-external-blocker"),
+        ("external-blank-id", "unresolved-external-blocker"),
+        ("external-malformed-reply", "unresolved-external-blocker"),
+        ("external-exception", "unresolved-external-blocker"),
+        ("external-self-block", "self-blocker-edge"),
+        ("child-unconfirmed-settled", None),
+        ("child-unconfirmed-unsettled", "write-unconfirmed"),
+        ("relation-unconfirmed-settled", None),
+        ("relation-unconfirmed-unsettled", "write-unconfirmed"),
+        ("child-refused-store", "write-refused"),
+        ("child-refused-gate", "write-refused"),
+        ("relation-refused-gate", "write-refused"),
+        ("stale-between-relations", "stale-proposal"),
+        ("untrusted-between-relations", "untrusted-decision-author"),
+        ("overlapping-blocker-writers", "concurrent-blocker-create"),
+    ],
+)
+def test_ambiguous_results_stop_privately(case: str, expected_code: str | None, db: Database) -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture(
+        part2_depends="part 1, AUT-5"
+    )
+    part1 = _child_node(proposal, 0, issue_id="child-10", identifier="AUT-10", branch="Max/AUT-10-part-1")
+    part2 = _child_node(proposal, 1, issue_id="child-11", identifier="AUT-11", branch="Max/AUT-11-part-2")
+    foreign_marker = child_marker(proposal.binding.issue_id, "f" * 64, "part-1")
+    dup_part1 = _child_node(proposal, 0, issue_id="child-10b", identifier="AUT-12", branch="Max/AUT-12-dup")
+    foreign_part1 = _child_node(
+        proposal, 0, issue_id="child-10", identifier="AUT-10", branch="Max/AUT-10-old", marker=foreign_marker
+    )
+    seeded_by_case: dict[str, list[dict[str, Any]]] = {
+        "duplicate-child": [part1, dup_part1],
+        "foreign-fingerprint": [foreign_part1],
+        "project-out-of-scope": [{**part1, "project": {"id": "project-uuid-9"}}],
+        "assignee-out-of-scope": [{**part1, "assignee": {"id": "user-uuid-9"}}],
+        "relation-refused-gate": [part1, part2],
+    }
+    malformed_ext = _RawReply({"errors": ["secret-echo-malformed"], "data": {"issue": EXTERNAL_BLOCKER}})
+    external_by_case: dict[str, Any] = {
+        "external-none": None,
+        "external-mismatched": {"id": "secret-echo-ext", "identifier": "AUT-6"},
+        "external-blank-id": {"id": "   ", "identifier": "AUT-5"},
+        "external-malformed-reply": malformed_ext,
+        "external-self-block": {"id": "child-11", "identifier": "AUT-5"},
+    }
+    hooks_by_case: dict[str, dict[str, Any]] = {
+        "external-exception": {
+            "on_before_query": _raise_on(LINEAR_ISSUE_ID_QUERY, RuntimeError("secret-echo-external"))
+        },
+        "child-unconfirmed-settled": {"unconfirm_parts": {"part-1"}},
+        "child-unconfirmed-unsettled": {
+            "on_before_query": _raise_on(LINEAR_ISSUE_CREATE_MUTATION, TimeoutError("secret-echo-child"))
+        },
+        "relation-unconfirmed-settled": {"unconfirm_relations": True},
+        "relation-unconfirmed-unsettled": {
+            "on_before_query": _raise_on(LINEAR_ISSUE_RELATION_CREATE_MUTATION, TimeoutError("secret-echo-relation"))
+        },
+        "child-refused-store": {"refuse_once_parts": {"part-1"}},
+    }
+    store_kwargs = {"external_issue": external_by_case.get(case, EXTERNAL_BLOCKER), **hooks_by_case.get(case, {})}
+    if case in ("child-refused-gate", "relation-refused-gate"):
+        gate = WriteGate(db.connect, shared_config(linear=True))
+        store: _SharedLinearSplitStore = _GatedSharedStore(gate, source_reply, scope_reply, **store_kwargs)
+    else:
+        store = _SharedLinearSplitStore(source_reply, scope_reply, **store_kwargs)
+    store.issues.extend(seeded_by_case.get(case, []))
+
+    nested_runs: list[tuple[LinearSplitCreateResult, list[str]]] = []
+    ran_nested = False
+
+    if case == "stale-between-relations":
+        def edit_source(query: str) -> None:
+            if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+                current = store.source_reply["issue"]["description"]
+                store.source_reply = _changed(store.source_reply, "issue.description", f"{current}\nEdited.\n")
+
+        store.on_before_query = edit_source
+    elif case == "untrusted-between-relations":
+        approvals = _FlippingApprovals(approvals, lambda: not store.relations)
+    elif case == "overlapping-blocker-writers":
+        def overlap_blocker(query: str) -> None:
+            nonlocal ran_nested
+            if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION and not ran_nested:
+                ran_nested = True
+                start = len(store.queries)
+                nested = create_linear_split_children(
+                    proposal, decision, client=LinearIntakeClient(store, REPOS),
+                    target=target, approvals=approvals, activate=True,
+                )
+                nested_runs.append((nested, store.queries[start:]))
+
+        store.on_before_query = overlap_blocker
+
+    result = create_linear_split_children(
+        proposal, decision, client=LinearIntakeClient(store, REPOS),
+        target=target, approvals=approvals, activate=True,
+    )
+
+    if case in ("child-unconfirmed-settled", "relation-unconfirmed-settled"):
+        assert result.ok is True and result.stopped is None
+        assert store.created_parts == ["part-1", "part-2"]
+        assert store.queries.count(LINEAR_ISSUE_CREATE_MUTATION) == 2
+        assert store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == 2
+        assert store.relations == [["child-10", "child-11"], ["ext-5", "child-11"]]
+        if case == "child-unconfirmed-settled":
+            assert [(c.part_id, c.adopted) for c in result.children] == [("part-1", True), ("part-2", False)]
+            assert result.relations_added == ("relation-1", "relation-2")
+        else:
+            assert result.relations_added == ()
+        return
+
+    if case == "overlapping-blocker-writers":
+        [(nested, nested_queries)] = nested_runs
+        assert nested.ok is False and nested.stopped is not None
+        assert (nested.stopped.code, nested.stopped.part_id, nested.stopped.field) == (
+            expected_code, "part-2", "blocker_edges",
+        )
+        assert "secret-echo" not in nested.stopped.message
+        assert nested.relations_added == () and MUTATION_QUERIES.isdisjoint(nested_queries)
+        assert result.ok is True and result.relations_added == ("relation-1", "relation-2")
+        assert store.relations == [["child-10", "child-11"], ["ext-5", "child-11"]]
+        assert store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == 2
+        return
+
+    assert result.ok is False and result.stopped is not None
+    assert result.stopped.code == expected_code
+    assert "secret-echo" not in result.stopped.message
+
+    if case in ("duplicate-child", "foreign-fingerprint", "project-out-of-scope", "assignee-out-of-scope"):
+        assert store.queries == [LINEAR_SPLIT_CHILDREN_QUERY]
+        assert store.created_parts == [] and store.relations == []
+    elif case.startswith("external-"):
+        assert store.queries[-1] == LINEAR_ISSUE_ID_QUERY
+        assert store.relations == [] and result.relations_added == ()
+        assert LINEAR_ISSUE_RELATION_CREATE_MUTATION not in store.queries
+        if case == "external-exception":
+            assert "RuntimeError" in result.stopped.message
+    elif case == "child-unconfirmed-unsettled":
+        assert store.queries[-2:] == [LINEAR_ISSUE_CREATE_MUTATION, LINEAR_SPLIT_CHILDREN_QUERY]
+        assert store.queries.count(LINEAR_ISSUE_CREATE_MUTATION) == 1
+        assert store.created_parts == [] and store.relations == []
+    elif case == "relation-unconfirmed-unsettled":
+        assert store.queries[-2:] == [LINEAR_ISSUE_RELATION_CREATE_MUTATION, LINEAR_BLOCKS_QUERY]
+        assert store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == 1
+        assert result.relations_added == () and store.relations == []
+    elif case == "child-refused-store":
+        assert store.queries[-1] == LINEAR_ISSUE_CREATE_MUTATION
+        assert store.queries.count(LINEAR_ISSUE_CREATE_MUTATION) == 1
+        assert store.created_parts == [] and store.relations == []
+    elif case in ("child-refused-gate", "relation-refused-gate"):
+        assert "no ticket this Factory took" in result.stopped.message
+        assert MUTATION_QUERIES.isdisjoint(store.queries) and store.relations == []
+        if case == "relation-refused-gate":
+            assert (result.stopped.part_id, result.stopped.field) == ("part-2", "blocker_edges")
+            assert all(c.adopted for c in result.children) and result.relations_added == ()
+        else:
+            assert store.created_parts == []
+    elif case in ("stale-between-relations", "untrusted-between-relations"):
+        assert store.queries[-1] == LINEAR_SPLIT_SOURCE_QUERY
+        assert store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == 1
+        assert result.relations_added == ("relation-1",) and store.relations == [["child-10", "child-11"]]
