@@ -12,6 +12,34 @@
 3. Record evidence on the relevant revision, what it covers and what remains
    unknown. Reuse a previous measurement only when its inputs still match.
 
+## Review one Linear feature across several tickets
+
+Use [feed-ticket](../skills/factory/feed-ticket/SKILL.md) for the parent and intake headers.
+[Live intake](../tests/test_feeder_target.py) checks a declared group against the
+direct parent and its branch. Draft lint checks the header pair only. Existing
+tickets without a group retain ordinary routing. An existing draft already has a
+recorded base. Wait for handoff before changing it, then recheck the new diff
+and approvals. Do not skip the configured CI or local gate.
+
+Keep a trusted JSON roster outside the checkout. Reconcile it against all active
+Linear sub-issues after splits or additions. The command checks the listed GitHub
+heads only. It cannot discover omitted Linear work or prove acceptance.
+
+```json
+{"repo":"owner/app","base":"dev","groups":{"AUT-42":{
+  "branch":"max/aut-42-search","children":{"AUT-43":"max/aut-43-index","AUT-44":"max/aut-44-ui"}
+}}}
+```
+
+After normal review, land each child by merge commit on the group branch in dependency
+order. Run `bin/orch review-group roster.json AUT-42` for a read-only report.
+Exit 1 means outstanding children, 2 means a configuration or read failure.
+Once complete, add `--open` to create a single draft for the combined review.
+[The command](../lib/commands/review_group.py) requires each child head and merge
+commit in the combined diff. It never retargets, approves or merges PRs. Verify the
+reported group SHA, all extra commits, parent criteria, evidence and combined CI
+before requesting human review. See [coverage](../tests/test_review_group.py).
+
 ## Release a bootstrap follow-up
 
 For a GitHub project using [bootstrap](../docs/factory.example.md), switch

@@ -201,7 +201,7 @@ class FakeLinearSource:
 LINEAR_ISSUE_FIELDS = frozenset({
     "id", "identifier", "title", "description", "url", "branchName", "priority",
     "createdAt", "labels", "history", "project", "assignee", "state", "team", "comments",
-    "attachments", "creator",
+    "attachments", "creator", "parent",
 })
 
 
@@ -254,6 +254,7 @@ def test_linear_intake_reads_who_moved_the_issue_to_the_state() -> None:
     source = FakeLinearSource({"issues": {"nodes": [{
         "id": "uuid-7", "identifier": "AUT-7", "title": "T", "description": "D",
         "url": "https://linear.app/x/issue/aut-7", "gitBranchName": "max/aut-7-t",
+        "parent": {"identifier": "AUT-5", "gitBranchName": "max/aut-5-group"},
         "priority": 1, "createdAt": "2026-11-12T20:00:00Z",
         "labels": {"nodes": [{"name": "Bug"}]},
         "history": {"nodes": [
@@ -266,6 +267,8 @@ def test_linear_intake_reads_who_moved_the_issue_to_the_state() -> None:
 
     found = client.linear_intake(frozenset({"proj-1"}), "In Progress", {})
 
+    assert "parent { identifier gitBranchName: branchName }" in LINEAR_INTAKE_QUERY
+    assert (found[0].parent_identifier, found[0].parent_branch) == ("AUT-5", "max/aut-5-group")
     assert source.documents[0]["query"] == LINEAR_INTAKE_QUERY
     assert source.documents[0]["variables"] == {
         "projects": ["proj-1"], "state": "In Progress", "after": None,

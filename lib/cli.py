@@ -111,6 +111,7 @@ commands:
   check-config     validate orch.yml, machines.yml and factory.md
   config           show where your settings are, start new ones, or move them out of the checkout
   check-handoff    validate a local handoff body against a job
+  review-group     verify grouped child PRs and optionally open their combined draft
   check-ticket     read-only preflight preview of a ticket draft against trusted settings
   install-skills   install the pinned pstack and router skills
   doctor           canary the pinned poteto-mode skill
@@ -987,6 +988,10 @@ def main(argv: list[str] | None = None) -> int:
         return config_move.main(argv[1:])
     if argv[0] == "check-handoff":
         return _call(check_handoff_command, argv[1:])
+    if argv[0] == "review-group":
+        from lib.commands import review_group
+
+        return _call(review_group.main, argv[1:])
     if argv[0] == "check-ticket":
         return _call(_check_ticket, argv[1:])
     if argv[0] == "install-skills":

@@ -64,6 +64,7 @@ _UNBOUNDED = re.compile(
 _LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*)$")
 _FIELD = r"^\s*(?:[-*+]\s+)?(?:\*\*|__)?\s*{name}\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(?P<value>.*?)\s*$"
 _RISK_LINE = re.compile(_FIELD.format(name=r"risk"), re.IGNORECASE)
+_GROUP_LINE = re.compile(_FIELD.format(name=r"review\s+group"), re.IGNORECASE)
 _TARGET_LINE = re.compile(
     r"^\s*(?:[-*+]\s+)?(?P<open>\*\*|__)?\s*target\s+branch\s*(?P<close>\*\*|__)?\s*:\s*(?P<value>.*?)\s*$",
     re.IGNORECASE,
@@ -139,6 +140,7 @@ class IntakeTemplate:
     target_branch: str | None = None
     design_refs: tuple[str, ...] = ()
     goal: tuple[str, ...] = ()
+    review_group: str | None = None
 
 
 def _unfenced(body: str) -> list[str]:
@@ -318,6 +320,33 @@ def _target_branch(lines: Sequence[str], head: str | None) -> tuple[str | None, 
     return value, None
 
 
+def is_group_branch(group: str, target: str | None) -> bool:
+    return bool(
+        re.fullmatch(r"[A-Z][A-Z0-9]*-\d+", group) and target and _is_target_branch(target)
+        and re.search(rf"(?i)(?:^|/){re.escape(group)}(?:-|$)", target)
+    )
+
+
+def _review_group(
+    lines: Sequence[str], target: str | None, issue: IntakeIssue | None,
+) -> tuple[str | None, Defect | None]:
+    """A review group opts into stricter routing. Draft lint has no live Linear parent."""
+    values = [m["value"].strip("*_ ") for m in map(_GROUP_LINE.match, lines) if m]
+    if not values:
+        return None, None
+    group = _LINEAR_MENTION.sub(lambda m: m["link"] or m["tag"], values[0]).upper()
+    if len(values) != 1 or not re.fullmatch(r"[A-Z][A-Z0-9]*-\d+", group):
+        return None, Defect("bad-target-branch", "keep one `Review group:` line with the Linear parent identifier")
+    if not is_group_branch(group, target):
+        return None, Defect("bad-target-branch", f"set `Target branch:` to the Linear branch for {group}")
+    if issue is not None and (
+        issue.tracker != "linear" or group == issue.key or group != issue.parent_identifier
+        or target != issue.parent_branch
+    ):
+        return None, Defect("bad-target-branch", f"verify the direct Linear parent is {group} and its branch is {target}")
+    return group, None
+
+
 def _prose_and_link_targets(item: str, document: dict[str, object]) -> tuple[str, ...]:
     words: list[str] = []
     targets: list[str] = []
@@ -380,7 +409,9 @@ def _section_items(lines: Sequence[str]) -> dict[str, list[str]]:
     return sections
 
 
-def parse_intake(body: str, labels: Collection[str], *, head: str | None = None) -> IntakeTemplate:
+def parse_intake(
+    body: str, labels: Collection[str], *, head: str | None = None, issue: IntakeIssue | None = None,
+) -> IntakeTemplate:
     """The ticket's intake template fields and what is wrong with them."""
     body = _LONG_RUN.sub(lambda run: run[0][:40], body or "")
     lines = _unfenced(body)
@@ -443,8 +474,11 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
         defects.append(Defect("bad-type", f"`Type: {ticket_type}` is not one of {valid} (no line means feature)"))
         ticket_type = None
     target_branch, target_defect = _target_branch(lines, head)
+    review_group, group_defect = _review_group(lines, target_branch, issue)
     if target_defect is not None:
         defects.append(target_defect)
+    elif group_defect is not None:
+        defects.append(group_defect)
     design_refs, design_defects = _design_refs(_design_ref_value(lines))
     defects.extend(design_defects)
     journeys, bad = parse_features(_field(lines, _FEATURES_LINE))
@@ -465,6 +499,7 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
         out_of_scope=tuple(sections["out_of_scope"]),
         warnings=tuple(warnings),
         target_branch=target_branch,
+        review_group=review_group,
         design_refs=design_refs,
         goal=tuple(sections["goal"]),
     )
@@ -503,6 +538,9 @@ class IntakeIssue:
     assignees: tuple[str, ...] = ()  # GitHub logins
     applied_at: float | None = None  # GitHub's time for the event applied_by comes from
     author: str | None = None  # the GitHub login that wrote the issue
+
+    parent_identifier: str | None = None
+    parent_branch: str | None = None
 
     @property
     def urgent(self) -> bool:
@@ -688,6 +726,11 @@ def _brief(
         ),
     )
     sections: list[str] = []
+    if template.review_group:
+        sections.append(
+            f"- Review group {template.review_group} integrates on `{base}`. Keep fixes and required proof on this PR. "
+            "Link separate work to the source ticket and group. Leave integration to the operator."
+        )
     for title, items in (
         ("Acceptance criteria", template.criteria),
         ("Assumed environment", template.assumed_environment),

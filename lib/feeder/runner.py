@@ -1427,7 +1427,9 @@ class Feeder:
                         context=context,
                         issue=issue,
                         lines=gate_lines(issue),
-                        template=parse_intake(issue.body, issue.labels, head=self._head_branch_for(issue)),
+                        template=parse_intake(
+                            issue.body, issue.labels, head=self._head_branch_for(issue), issue=issue,
+                        ),
                     )
                 )
         return found, read, errors

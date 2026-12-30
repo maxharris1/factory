@@ -1,11 +1,11 @@
 ---
 name: feed-ticket
-description: Turn a request, defect or approved initiative into grounded, independently verifiable #204 Factory tickets. Use for discovery, design handoff, splitting, validation and authorized GitHub or Linear intake.
+description: Write verifiable #204 Factory tickets for GitHub or Linear. Covers discovery, design handoff, splitting, validation and authorized intake.
 ---
 
 # Feed ticket
 
-Preserve the requested outcome from discovery through the final check. Leave implementation choices to engineers. Omit discovery reasoning unless it changes a decision.
+Preserve outcomes. Leave implementation to engineers. Report only decision-relevant reasoning.
 
 ## Choose the path
 
@@ -32,13 +32,13 @@ Ask one question at a time with options and a default when outcome, scope, fidel
 
 ## Phase 2. Executive alignment brief
 
-For substantial work, summarize outcome, exclusions, binding decisions, verification, proposed slices, design fidelity and fixture gaps. Request one sign-off if needed. A draft request is not filing authority. Record approved scope changes with their source.
+Summarize substantial scope, exclusions, decisions, proof, slices, fidelity and fixture gaps. Seek sign-off once if needed. A draft request is not filing authority. Source scope changes.
 
 ## Phase 3. Pre-slice and write
 
 ### Preserve the whole outcome
 
-For multi-ticket work keep a short parent spec with source links. Map each required behavior, visual state, invariant and proof to a slice by stable requirement ID (distinct from local ac-1, ac-2). Check all children together against the source, including obligations outside the criteria. Resolve gaps.
+Link sources on the parent. Map behaviors, states, invariants and proofs to slices by stable requirement ID (separate from ac-1). Verify combined coverage against sources, including noncriteria obligations.
 
 Each slice must land independently. Include outcome, constraints, exclusions, design refs, write paths, QA owner, proof, parent risk and feature bindings directly. Never drop requirements to fit a cap. For missing UI fields, establish a contract or get a scope decision. Verify interacting slices together.
 
@@ -55,7 +55,7 @@ Count additions and deletions including tests, fixtures and docs. Use project si
 
 ### Maximize independent work
 
-Draw a dependency graph with only direct prerequisites (data, new journey, interface). Keep independent work parallel with separate files where practical. Use conflicts for mutual exclusion without ordering. Preserve user priority. Never serialize by number. Check cycles, orphans, write collisions and first runnable set.
+Build a dependency graph of direct prerequisites. Parallelize independent files. Use conflicts for unordered exclusion. Preserve user priority. Never serialize by number. Check cycles, orphans, collisions and runnable roots.
 
 ### Write the smallest complete ticket
 
@@ -119,7 +119,8 @@ To change live QA, have the issue updated with approval. Ask the feeder operator
 
 1. For a batch, validate the graph with provisional IDs offline. File in topological order, substitute real IDs and revalidate before signaling. Read back the stored body, edges and intake signal. If interrupted, reconcile by stable key and existing tracker ID before retrying. Check for duplicates.
 2. GitHub uses the configured intake label (default factory:ready) from a trusted account. For an authorized single ticket use `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh issue create --repo <owner/repo> --title "..." --body-file ticket.md --label factory:ready` with the project's actual label. For a batch, stage without the label until dependencies validate.
-3. Linear uses the configured linear_state, trusted actor, linear_assignees when set and native blocks relations. Do not mirror issues into GitHub. Without tracker access, deliver validated drafts and the remaining checks.
+3. Linear uses linear_state, trusted actors, linear_assignees and native blocks. Never mirror to GitHub. Use existing states. Without access deliver validated drafts and pending checks.
+4. Group Linear slices by review outcome under a nonqueued parent. Create its branch when authorized. Give direct sub-issues (splits too) `Review group: AUT-42` and `Target branch: max/aut-42-search` using actual parent values. Keep fixes on the open PR. Link distinct work. Never retarget running jobs. After approval merge children there by merge commit before opening the combined draft via `orch review-group`.
 
 ## Example: a phone replay slice
 
