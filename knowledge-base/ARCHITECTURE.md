@@ -213,6 +213,15 @@ A recheck can extend a fresh pin. Replacing a stale pin requires a new decision
 and preserves the earlier events
 ([lifecycle tests](../tests/test_verified_dependency_lifecycle.py)).
 
+The [feeder](../lib/feeder/runner.py) takes an optional `VerifiedPins` port: the
+enrolled consumer and blocker pairs, plus a reader for their evidence. It is empty
+by default and nothing in production fills it, so every open blocker still waits. For
+an enrolled pair, each poll reads the evidence once and uses the result in both
+blocker checks. Proof that passes clears that blocker for that consumer only, and the
+feed records the pin before it posts the brief or go. A feed that failed midway must
+pass again. The consumer keeps its own base and branch, and the upstream is only read
+([intake tests](../tests/test_verified_dependency_lifecycle.py)).
+
 The offline [correction helper](../lib/correction_input.py) is disabled by default.
 It requires private operator authorization and a successful decision for the same
 source policy. It binds the source head, trusted base, artifact digest and allowed

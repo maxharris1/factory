@@ -9,7 +9,9 @@ from lib import queue
 from lib.dispatch.types import Comment, LabelEvent
 from lib.dispatcher import Dispatcher
 from lib.factory_md import HoldConfig
-from lib.feeder_gates import Ref
+from lib.feeder import Feeder
+from lib.feeder.runner import VerifiedPins
+from lib.feeder_gates import Progress, Ref, RefStatus
 from lib.queue import JobRequest, SQLiteJobQueue, factory_review_evidence
 from lib.verified_dependency import (
     CheckSnapshot,
@@ -27,6 +29,21 @@ from lib.verified_dependency import (
 )
 from tests.qa_support import REPO, TICKET, Harness, evidence_verdict, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
+from tests.test_feeder import (
+    FACTORY_MD,
+    GITHUB_ORCH,
+    LINEAR_FACTORY_MD,
+    LINEAR_ORCH,
+    TEMPLATE,
+    FakeGitHub,
+    FakeLinear,
+    context_for,
+    issue,
+    linear_issue,
+    machines,
+    orch_config,
+    rows,
+)
 
 NOW = 1000.0
 HEAD, BASE, OTHER = "a" * 40, "b" * 40, "c" * 40
@@ -101,7 +118,7 @@ class Factory:
         )
 
 
-def evaluate(queue, ticket_id, pull_request, comments, *, now, native=(), families=FAMILIES, trusted=TRUSTED):
+def evidence_for(queue, ticket_id, pull_request, comments, *, native=(), families=FAMILIES, trusted=TRUSTED):
     read = pull_request.read
     with queue.connect() as connection:
         before = connection.total_changes
@@ -110,13 +127,17 @@ def evaluate(queue, ticket_id, pull_request, comments, *, now, native=(), famili
             trusted_logins=trusted, families=families, native_reviews=native,
         )
         assert connection.total_changes == before
-    evidence = VerifiedDependencyEvidence(
+    return VerifiedDependencyEvidence(
         tracker=TrackerStateSnapshot("project", "team", "review", "Ready for Review", "started", read),
         pull_request=pull_request,
         reviews=reviews,
         checks=ChecksSnapshot((CheckSnapshot("ci", "completed", "success", HEAD, BASE),), read),
         contract_artifact=ContractArtifactSnapshot("contract", True, DIGEST, CONTENT, HEAD, BASE, read),
     )
+
+
+def evaluate(queue, ticket_id, pull_request, comments, *, now, **identities):
+    evidence = evidence_for(queue, ticket_id, pull_request, comments, **identities)
     policy = replace(POLICY, expected_pr_repo=pull_request.repo.lower(), expected_pr_number=pull_request.number)
     return evaluate_verified_dependency(policy, evidence, now=now)
 
@@ -581,3 +602,228 @@ def test_invalid_pin_inputs_leave_no_writes(jobs):
         with pytest.raises(queue.QueueError):
             queue.pinned_blocked(db, float("nan"))
         assert db.total_changes == 0
+
+
+CONSUMER_BASE = "d" * 40
+UPSTREAM = POLICY.dependency
+ENROLLED = Ref("linear", "org/repo", "TEAM-10")
+PINNED = {(ENROLLED, UPSTREAM): POLICY}
+FEATURES = ".claude/skills/verify-app/features"
+
+
+class ConsumerGitHub(FakeGitHub):
+    def branch_sha(self, repo, branch):
+        return CONSUMER_BASE if branch in ("main", "dev") else super().branch_sha(repo, branch)
+
+
+class Intake:
+    def __init__(self, tmp_path, *consumers, tracker="linear", factory_md=None):
+        tmp_path.mkdir(exist_ok=True)
+        self.path = tmp_path
+        self.db = tmp_path / "orch.db"
+        self.now = [NOW]
+        self.tracker = tracker
+        self.factory_md = factory_md or {"linear": LINEAR_FACTORY_MD, "github": FACTORY_MD}[tracker]
+        self.reads = []
+        self.logs = []
+        self.change = lambda evidence: evidence
+        factory = Factory(self.db)
+        factory.job("build", "claude", "c-ready")
+        factory.job("review", "codex", "c-approve")
+        factory.shipped()
+        self.queue = SQLiteJobQueue(self.db, clock=lambda: self.now[0])
+        self.github, self.linear = ConsumerGitHub(), FakeLinear()
+        if tracker == "linear":
+            self.linear.issues = list(consumers)
+        else:
+            self.github.issues["org/repo"] = list(consumers)
+
+    def read(self, pair, policy):
+        self.reads.append(pair)
+        self.now[0] += 1
+        pull_request = replace(PR, read=ReadEnvelope(read_at=self.now[0]))
+        return self.change(evidence_for(self.queue, "TEAM-7", pull_request, [APPROVAL]))
+
+    def poll(self, pins):
+        orch = {
+            "linear": LINEAR_ORCH.replace("acme/linear-app", "org/repo").replace(
+                "    intake:\n", "    linear_ready_for_review: true\n    intake:\n"
+            ),
+            "github": GITHUB_ORCH.replace("owner/app", "org/repo"),
+        }[self.tracker]
+        feeder = Feeder(
+            self.queue, orch_config(self.path, orch), machines(self.path, box=4),
+            github=self.github, linear=self.linear, factory_for=lambda project: context_for(self.factory_md),
+            head=lambda: None, log=self.logs.append, verified_pins=pins,
+        )
+        return [ref.ticket_id for ref in feeder.feed_once().fed]
+
+    def enroll(self, policies=PINNED):
+        return self.poll(VerifiedPins(policies, self.read))
+
+    def state(self, key):
+        row = rows(self.db)[key]
+        return row["state"], row["waiting_reason"]
+
+    def pins(self):
+        with self.queue.connect() as connection:
+            return [dict(row) for row in connection.execute("SELECT * FROM verified_pins")], events(connection)
+
+    def published(self):
+        comments = [comment.body for posted in self.linear.posted.values() for comment in posted]
+        comments += [comment.body for posted in self.github.posted.values() for comment in posted]
+        return "\n".join([*comments, *(pull["title"] + pull["body"] for pull in self.github.pulls.values())])
+
+
+def consumer(key, *blockers, body=None):
+    made = linear_issue(key)
+    relation = tuple((blocker, "started") for blocker in blockers)
+    return replace(made, repo="org/repo", blocked_by=relation, body=made.body if body is None else body)
+
+
+def test_enrolled_edge_feeds_only_enrolled_consumer_and_stamps_pin(tmp_path):
+    consumers = [consumer("TEAM-10", "TEAM-7"), consumer("TEAM-11", "TEAM-7")]
+    intake = Intake(tmp_path, *consumers)
+    assert intake.enroll() == ["TEAM-10"]
+    assert intake.state("TEAM-11") == ("waiting-blocked", "waiting on TEAM-7")
+
+    decided = NOW + 1
+    pin = queue.VerifiedPin(
+        "org/repo", "TEAM-10", "TEAM-7", "TEAM-10", "org/repo", 42, HEAD, BASE, DIGEST,
+        decided, decided, decided + POLICY.max_read_age_seconds,
+    )
+    edge = ("org/repo", "TEAM-10", "TEAM-7")
+    assert intake.pins() == ([{**asdict(pin), "state": "fresh"}], [(1, *edge, decided, "intake", "fresh", None)])
+
+    row = rows(intake.db)["TEAM-10"]
+    assert (row["base_branch"], row["branch"]) == ("dev", consumers[0].branch)
+    assert row["stack_parent_pr"] is row["stack_parent_branch"] is row["stack_parent_head_at_feed"] is None
+    assert [(repo, parent) for repo, parent, _ in intake.github.commits] == [("org/repo", CONSUMER_BASE)]
+    assert set(intake.github.branches) == {("org/repo", consumers[0].branch)}
+    assert [(pull["head"], pull["base"]) for pull in intake.github.pulls.values()] == [(consumers[0].branch, "dev")]
+    assert set(intake.linear.posted) == {"uuid-TEAM-10"}
+    assert intake.linear.issues == [consumer("TEAM-10", "TEAM-7"), consumer("TEAM-11", "TEAM-7")]
+    assert not any(secret in intake.published() for secret in (HEAD, DIGEST, CONTENT.decode()))
+
+
+def test_intake_recheck_and_final_blocker_waits_both_honor_enrolled_edge(tmp_path):
+    qa = (
+        "qa:\n  enabled: true\n  runners: [claude-cloud]\n  profile: none\n  verify: verify-app\n"
+        "  claude_cloud:\n    environment: qa-env\n  lane:\n    boot: bash boot.sh\n"
+        "    base_url: http://127.0.0.1:8080\nfeeder:\n"
+    )
+    body = "Features: bulk-export" + TEMPLATE.replace("It works.", "qa(bulk-export): Export writes a zip.")
+    touches = "Touches: lib/x.py\n"
+
+    def run(name, policies):
+        intake = Intake(
+            tmp_path / name, consumer("TEAM-9", body=touches + TEMPLATE),
+            consumer("TEAM-10", "TEAM-7", body=touches + body), consumer("TEAM-11", "TEAM-7", body=body),
+            factory_md=LINEAR_FACTORY_MD.replace("feeder:\n", qa),
+        )
+        intake.github.trees["org/repo"] = ((f"{FEATURES}/search.md", f"{FEATURES[:-9]}/SKILL.md"), False)
+        intake.github.dirs[("org/repo", FEATURES)] = ("search.md",)
+        assert intake.enroll(policies) == ["TEAM-9"]
+        return intake, rows(intake.db)["TEAM-9"]["unblocks"]
+
+    unenrolled, team_9_unblocks = run("unenrolled", {})
+    assert unenrolled.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7") and team_9_unblocks == 1
+
+    intake, team_9_unblocks = run("enrolled", PINNED)
+    assert team_9_unblocks == 0
+    state, reason = intake.state("TEAM-10")
+    assert state == "refused-intake" and "bulk-export" in reason
+    assert intake.state("TEAM-11") == ("waiting-blocked", "waiting on TEAM-7")
+    assert intake.reads == [(ENROLLED, UPSTREAM)]
+    assert intake.pins() == ([], [])
+
+
+def test_unrelated_open_blocker_still_waits_and_stamps_no_pin(tmp_path):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7", "TEAM-8"))
+    assert intake.enroll() == []
+    assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-8")
+    assert intake.pins() == ([], []) and intake.github.pulls == {}
+
+
+def generic_started(evidence):
+    tracker = replace(evidence.tracker, state_id="progress", state_name="In Progress")
+    return replace(evidence, tracker=tracker)
+
+
+def unreadable(evidence):
+    raise RuntimeError("provider down")
+
+
+@pytest.mark.parametrize("change", [
+    generic_started,
+    unreadable,
+    lambda evidence: replace(evidence, reviews=replace(evidence.reviews, reviews=())),
+    lambda evidence: replace(evidence, pull_request=replace(evidence.pull_request, head_sha=OTHER)),
+    lambda evidence: replace(evidence, contract_artifact=replace(evidence.contract_artifact, content=b"other")),
+], ids=["generic-started", "unreadable", "no-handled-approval", "moved-head", "other-artifact"])
+def test_enrolled_edge_waits_without_current_proof(tmp_path, change):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    intake.change = change
+    assert intake.enroll() == []
+    assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7")
+    assert intake.pins() == ([], []) and intake.github.pulls == {}
+    assert any("cannot read verified evidence" in line for line in intake.logs) == (change is unreadable)
+
+
+@pytest.mark.parametrize("age", [0, -1, 1e-15, float("inf"), float("nan")])
+def test_enrolled_edge_without_a_stampable_window_waits_unread(tmp_path, age):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    assert intake.enroll({(ENROLLED, UPSTREAM): replace(POLICY, max_read_age_seconds=age)}) == []
+    assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7")
+    assert intake.reads == []
+
+
+@pytest.mark.parametrize("tracker", ["linear", "github"])
+def test_feed_that_failed_before_its_pin_is_verified_again(tmp_path, tracker):
+    if tracker == "linear":
+        ticket, key, blocker, ticket_id = consumer("TEAM-10", "TEAM-7"), "TEAM-10", UPSTREAM, "TEAM-10"
+    else:
+        body = "Work." + TEMPLATE.replace("Depends on: none", "Depends on: #7")
+        ticket, key, blocker, ticket_id = (
+            issue(10, repo="org/repo", body=body, template=False), "10", Ref("github", "org/repo", "7"), "501"
+        )
+    intake = Intake(tmp_path, ticket, tracker=tracker)
+    intake.github.statuses[blocker] = RefStatus(Progress.OPEN)
+    policies = {(Ref(tracker, "org/repo", key), blocker): replace(POLICY, dependency=blocker)}
+    waiting = ("waiting-blocked", f"waiting on {blocker.label('org/repo')}")
+
+    intake.github.fail["pull"] = 1
+    assert intake.enroll(policies) == []
+    assert intake.state(key)[0] == "error" and intake.pins() == ([], [])
+
+    intake.change = generic_started
+    assert intake.enroll(policies) == [] and intake.state(key) == waiting
+    assert intake.published() == "" and intake.pins() == ([], [])
+
+    intake.change = lambda evidence: evidence
+    assert intake.enroll(policies) == [ticket_id]
+    (pin,), history = intake.pins()
+    assert (pin["ticket_id"], pin["blocker"], pin["state"]) == (ticket_id, blocker.label("org/repo"), "fresh")
+    assert len(history) == 1
+
+
+def test_empty_pin_port_matches_default_waits_and_never_stacks_or_writes_upstream(tmp_path):
+    def run(name, pins):
+        intake = Intake(
+            tmp_path / name, consumer("TEAM-10", "TEAM-7"), consumer("TEAM-11", "TEAM-8"), consumer("TEAM-12")
+        )
+        fed = intake.poll(pins)
+        return fed, rows(intake.db), intake.github.calls, intake.github.pulls, intake.linear.posted, intake
+
+    *default, intake = run("default", None)
+    *empty, _ = run("empty", VerifiedPins())
+    assert default == empty
+    assert default[0] == ["TEAM-12"]
+    assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7")
+    assert intake.state("TEAM-11") == ("waiting-blocked", "waiting on TEAM-8")
+    assert intake.pins() == ([], [])
+
+    row = rows(intake.db)["TEAM-12"]
+    assert row["base_branch"] == "dev" and row["stack_parent_pr"] is None
+    assert [(repo, parent) for repo, parent, _ in intake.github.commits] == [("org/repo", CONSUMER_BASE)]
+    assert set(intake.linear.posted) == {"uuid-TEAM-12"} and intake.github.posted == {}

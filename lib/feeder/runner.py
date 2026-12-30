@@ -11,6 +11,8 @@ import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import partial
+from math import inf
+from types import MappingProxyType
 from typing import NamedTuple, NoReturn, Protocol, TypeVar
 
 from lib import attention, github_actions, intake_pause, lane_limit, live_settings, merged_sources, ownership
@@ -154,7 +156,16 @@ from lib.ownership import Owned
 from lib.pr_title import read_sources
 from lib.schema import AUT0_REPO
 from lib import routing_settings
-from lib.queue import RECIPIENTS, JobRequest, SQLiteJobQueue, _has_table, rank, set_ticket_priority
+from lib.queue import (
+    RECIPIENTS,
+    JobRequest,
+    SQLiteJobQueue,
+    VerifiedPin,
+    _has_table,
+    rank,
+    set_ticket_priority,
+    stamp_pin,
+)
 from lib.role_router import (
     RoutingConfig,
     RoutingError,
@@ -164,6 +175,12 @@ from lib.role_router import (
     slot_pool,
 )
 from lib.split_parent import close_split_parent, split_evidence
+from lib.verified_dependency import (
+    VerifiedDependencyEvidence,
+    VerifiedDependencyPolicy,
+    VerifiedDependencyResult,
+    evaluate_blocker_waits,
+)
 from lib.write_gate import WriteScopes, no_scope
 
 _T = TypeVar("_T")
@@ -556,6 +573,29 @@ def _dispatcher_merged(connection: sqlite3.Connection, repo: str, pr_number: str
     return row is not None
 
 
+def _no_verified_evidence(
+    pair: tuple[Ref, Ref], policy: VerifiedDependencyPolicy
+) -> VerifiedDependencyEvidence:
+    return VerifiedDependencyEvidence()
+
+
+@dataclass(frozen=True)
+class VerifiedPins:
+    """The (consumer, blocker) edges enrolled in verified dependencies, and their evidence reader."""
+
+    policies: Mapping[tuple[Ref, Ref], VerifiedDependencyPolicy] = MappingProxyType({})
+    read_evidence: Callable[
+        [tuple[Ref, Ref], VerifiedDependencyPolicy], VerifiedDependencyEvidence
+    ] = _no_verified_evidence
+
+
+class _PinDecision(NamedTuple):
+    blocker: Ref
+    policy: VerifiedDependencyPolicy
+    result: VerifiedDependencyResult
+    at: float
+
+
 class Feeder:
     def __init__(
         self,
@@ -570,6 +610,7 @@ class Feeder:
         log: Log | None = None,
         fan_out: FanOut = inline_fan_out,
         write_scope: WriteScopes = no_scope,
+        verified_pins: VerifiedPins | None = None,
     ):
         self.queue = queue
         self.config = config
@@ -580,6 +621,7 @@ class Feeder:
         self.factory_for = factory_for
         self.fan_out = fan_out
         self.write_scope = write_scope
+        self.verified_pins = verified_pins or VerifiedPins()
         self.log = log or (lambda line: None)
         self._base_notes: set[tuple[str, int, str, str, str]] = set()
         self._assignee_notes: set[tuple[str, str, tuple[str, ...]]] = set()
@@ -657,7 +699,7 @@ class Feeder:
                 and candidate.ref not in split
             }
 
-        waits, critical, holds, recovery, gate_read, unblocks, tiers = self._gates(
+        waits, critical, holds, recovery, gate_read, unblocks, tiers, pins = self._gates(
             candidates, states, pulls, refusals() | unfed, unlanded.keys() & refusable - split
         )
         for candidate in candidates:
@@ -776,7 +818,10 @@ class Feeder:
             self._go_published = accepted_go is not None
             try:
                 with self.write_scope(candidate.issue.repo, issue=candidate.issue.key):
-                    ref = self._feed(candidate, now, holds, accepted_go)
+                    ref = self._feed(
+                        candidate, now, holds, accepted_go,
+                        pins.get(candidate.ref, ()) if accepted_go is None else (),
+                    )
             except _Held as held:
                 if accepted_go is None:
                     holds.drop(candidate.ref)
@@ -2684,10 +2729,13 @@ class Feeder:
         bool,
         dict[Ref, int],
         dict[Ref, int | None],
+        dict[Ref, list[_PinDecision]],
     ]:
         """A ticket refused at intake is not gated, but every candidate, fed or not,
         passes its tier to its blockers. A ticket in `unless_waiting` is
-        refused too once the statuses show it waits on no blocker."""
+        refused too once the statuses show it waits on no blocker. A feed that
+        failed midway is gated again on its enrolled blockers only, as it may
+        have no pin yet."""
         rows = self._feeder_rows()
         linear_refs = {ref.key: ref for ref in rows if ref.tracker == "linear"}
         linear_refs.update({c.ref.key: c.ref for c in candidates if c.ref.tracker == "linear"})
@@ -2728,7 +2776,14 @@ class Feeder:
             return unstarted, gated, conflicts, flaggable, outside
 
         unstarted, gated, conflicts, flaggable, outside = scope(refused)
-        blockers = {ref for lines in gated.values() for ref in lines.blocked_by}
+        resumed_enrolled: dict[Ref, GateLines] = {}
+        for consumer, blocker in self.verified_pins.policies:
+            if states.get(consumer) in IN_FLIGHT and blocker in lines_of.get(consumer, GateLines()).blocked_by:
+                enrolled = resumed_enrolled.get(consumer, GateLines()).blocked_by
+                resumed_enrolled[consumer] = GateLines(blocked_by=enrolled | {blocker})
+        blockers = {
+            ref for lines in (*gated.values(), *resumed_enrolled.values()) for ref in lines.blocked_by
+        }
         via = {ref: pull_of[ref] for ref in blockers if ref in pull_of}
         linear = {
             linear_ref(c.issue.repo, key): linear_status(state_type)
@@ -2751,7 +2806,9 @@ class Feeder:
         for blocker, pull in via.items():
             if _progress(statuses, pull) is Progress.DONE:
                 statuses[blocker] = statuses[pull]
-        if late := set(unless_waiting) - set(refused) - blocker_waits(gated, statuses).keys():
+        proven, pins = self._verified_edges({**gated, **resumed_enrolled}, statuses)
+        waiting = blocker_waits(gated, statuses, verified_review_heads=proven)
+        if late := set(unless_waiting) - set(refused) - waiting.keys():
             unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
             external = {ref for ref in conflicts if ref not in known}
         lineage = self._split_lineage({*rows, *(c.ref for c in candidates)})
@@ -2821,7 +2878,43 @@ class Feeder:
             critical[(blocker.repo, blocker.key, ATTENTION_CRITICAL_PATH)] = (
                 f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
             )
-        return blocker_waits(gated, statuses), critical, holds, recovery, ok, unblocks, tiers
+        waits = blocker_waits(gated, statuses, verified_review_heads=proven)
+        waits.update(blocker_waits(resumed_enrolled, statuses, verified_review_heads=proven))
+        return waits, critical, holds, recovery, ok, unblocks, tiers, pins
+
+    def _verified_edges(
+        self, gated: Mapping[Ref, GateLines], statuses: Mapping[Ref, RefStatus]
+    ) -> tuple[dict[tuple[Ref, Ref], VerifiedDependencyResult], dict[Ref, list[_PinDecision]]]:
+        now = self.queue.now()
+        active = {
+            (consumer, blocker): policy
+            for (consumer, blocker), policy in self.verified_pins.policies.items()
+            if consumer in gated and blocker in gated[consumer].blocked_by
+            and _progress(statuses, blocker) is Progress.OPEN
+            and policy.dependency == blocker
+            and now < now + policy.max_read_age_seconds < inf
+        }
+        if not active:
+            return {}, {}
+        evidence: dict[tuple[Ref, Ref], VerifiedDependencyEvidence] = {}
+        for pair, policy in active.items():
+            try:
+                evidence[pair] = self.verified_pins.read_evidence(pair, policy)
+            except Exception as exc:
+                consumer, blocker = pair
+                self.log(
+                    f"feeder: cannot read verified evidence for {consumer.repo} {consumer.key} "
+                    f"on {blocker.label(consumer.repo)}: {safe_ship_error(exc)}"
+                )
+        at = self.queue.now()
+        _, results = evaluate_blocker_waits(gated, statuses, active, evidence, now=at)
+        pins: dict[Ref, list[_PinDecision]] = {}
+        for (consumer, blocker), result in results.items():
+            if result.satisfied:
+                pins.setdefault(consumer, []).append(
+                    _PinDecision(blocker, active[consumer, blocker], result, at)
+                )
+        return results, pins
 
     def _split_lineage(self, refs: Collection[Ref]) -> dict[Ref, frozenset[Ref]]:
         """Each GitHub ticket's trusted split ancestors, as their issue and PR refs."""
@@ -3569,7 +3662,8 @@ class Feeder:
     # -- one ticket ----------------------------------------------------------------
 
     def _feed(
-        self, candidate: _Candidate, now: float, holds: Holds, accepted_go: str | None
+        self, candidate: _Candidate, now: float, holds: Holds, accepted_go: str | None,
+        pins: Sequence[_PinDecision] = (),
     ) -> TicketRef | None:
         """Feed one ticket; None when its recorded PR is no longer open.
 
@@ -3684,6 +3778,8 @@ class Feeder:
                 tier=candidate.effective_tier, own_tier=candidate.own_tier,
                 unblocks=candidate.unblocks, at=now,
             )
+            for pin in pins:
+                self._stamp(connection, pin, repo, ticket_id, candidate.ref)
         linear = issue.tracker == "linear"
         if linear:
             if self.linear is None or issue.linear_id is None:
@@ -3748,6 +3844,25 @@ class Feeder:
             go_id = post(_go(issue, state=state, risk=risk, number=number, visible=linear))
         self._record(candidate, go_comment_id=go_id, state="fed", fed_at=now, error=None)
         return TicketRef(repo, ticket_id, issue.tracker)
+
+    def _stamp(
+        self, connection: sqlite3.Connection, pin: _PinDecision, repo: str, ticket_id: str, consumer: Ref
+    ) -> None:
+        policy, result = pin.policy, pin.result
+        assert policy.expected_pr_repo and result.pr_number is not None
+        assert result.source_sha and result.base_sha and result.artifact_digest
+        stamp_pin(
+            connection,
+            VerifiedPin(
+                repo=repo.lower(), ticket_id=ticket_id,
+                blocker=pin.blocker.label(repo), consumer=consumer.label(repo),
+                pr_repo=policy.expected_pr_repo.lower(), pr_number=result.pr_number,
+                source_sha=result.source_sha, base_sha=result.base_sha,
+                artifact_digest=result.artifact_digest,
+                decided_at=pin.at, checked_at=pin.at, fresh_until=pin.at + policy.max_read_age_seconds,
+            ),
+            at=pin.at,
+        )
 
     def _stack_parent(
         self, row: sqlite3.Row, repo: str, base: str, tips: dict[str, str]
