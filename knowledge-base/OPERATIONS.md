@@ -1208,15 +1208,64 @@ concurrent writers and a kill during the write.
 
 ## Read a dashboard route probe
 
-The [route probe](../lib/commands/route_probe.py) prints one classified row for
-each vantage, then `remote_availability`. Exit 0 means the remote route is
-`available` and every configured route gave a fresh `valid_read`; only an HTTP
-200 can. Exit 1 means a route fell short, and exit 2 means there is no result.
-A local 401 alone, like any run without a remote route, reports `unverified` and
-exits 1. When both routes are probed, only the remote result decides
-`remote_availability`; a local 401 still makes the run exit 1, even beside
-`available`. The [probe tests](../tests/test_route_probe.py) cover stale poller
-reports, clock skew and the 180-second age limit.
+Run the standalone read-only [route probe](../lib/commands/route_probe.py) with
+`python3 -m lib.commands.route_probe --orch <orch.yml> --http-env <http.env>`
+(or `--config <file>`, plus `--json` for `factory-route-probe/v3`). It prints
+one classified row for each vantage and a summary line with
+`remote_availability`, `local_health`, `diagnosis`, `next_action`, and
+`stale_after_seconds` (180 seconds).
+
+Exit 0 means `remote_availability=available` and every configured route gave a
+fresh `valid_read` (`both_vantages_healthy` or `remote_only_healthy`); only an
+HTTP 200 can. Exit 1 means a route fell short, and exit 2 means there is no
+result (usage, config, origin, or internal refusal). A local 401 alone never
+proves remote health: it reports `remote_availability=unverified`
+(`local_auth_only_remote_unverified`) and exits 1. When both routes are probed,
+only the remote result decides `remote_availability`; a local 401 still makes
+the run exit 1, even beside `available`.
+
+| Pair (`diagnosis`) | `next_action` | Operator move |
+| --- | --- | --- |
+| `both_vantages_healthy`, `remote_only_healthy` | `none` | Routes are healthy. |
+| `remote_503_local_auth_challenge`, `remote_timeout_local_auth_challenge`, `remote_unavailable_local_auth_challenge` | `stop_do_not_resubmit_use_authenticated_fallback` | Stop without resubmitting; confirm the affected work via a supported authenticated fallback and check the remote row's `server_signal` (`dashboard_server` vs `proxy_or_other`). |
+| `remote_503_local_stale_health`, `remote_unavailable_local_stale_health`, `remote_unavailable_local_unavailable`, `stale_health`, `local_only_unavailable_remote_unverified` | `stop_do_not_resubmit_inspect_host` | Stop without resubmitting; inspect the host service and poller. |
+| `remote_503_local_fresh`, `remote_unavailable_local_fresh` | `use_authenticated_fallback_and_inspect_proxy` | Host reads are fresh; use an authenticated fallback and inspect the remote proxy or edge. |
+| `remote_tls_error_local_auth_challenge` | `inspect_tls_or_proxy_config` | Stop without resubmitting; inspect TLS certificates or proxy config without disabling TLS or auth. |
+| `local_auth_only_remote_unverified`, `local_only_remote_unverified` | `probe_remote_or_use_authenticated_fallback` | Probe the remote route or use an authenticated fallback; never infer remote health from local alone. |
+| `remote_healthy_local_auth_challenge`, `remote_auth_gated` | `use_authenticated_fallback` | Route requires sign-in; use a supported authenticated fallback. |
+| `remote_healthy_local_degraded`, `remote_auth_gated_local_unavailable` | `inspect_local_service` | Inspect the local HTTP service on the host. |
+| `remote_503_local_unverified`, `remote_unavailable_local_unverified`, `remote_unverified`, `both_vantages_unverified` | `stop_do_not_resubmit_use_authenticated_fallback` | Stop without resubmitting; confirm the affected work via a supported authenticated fallback. |
+
+**Supported authenticated fallbacks (confirm affected work before resubmitting):**
+- Over the tailnet, sign in interactively in a browser from an allowlisted
+  `DASHBOARD_ACTION_CLIENTS` address against
+  [`factory-dashboard-http.py`](../deploy/factory-dashboard-http.py) (including
+  when `DASHBOARD_REQUIRE_AUTH_READS` is enabled) and inspect a fresh signed-in
+  view of the affected work. Preserve auth and TLS gates; never disable auth or
+  reuse session cookies in scripts.
+- On the dispatcher host, run read-only `orch trace 'owner/repo#123'`
+  ([CLI](../lib/cli.py)) against the dispatcher database to inspect the
+  affected ticket's job attempts and handoff verdicts.
+
+**Host service diagnostics (not ticket confirmation):**
+- Use [`dashboard-http-service.sh`](../deploy/dashboard-http-service.sh)
+  `status` or `verify` and read-only `orch status` or `orch health` during
+  `inspect_host` or `inspect_local_service` to check unit liveness, installed
+  release identity, queue state, or component heartbeats.
+- `dashboard-http-service.sh status` and `verify` send only an anonymous
+  `GET /` and accept `Server: factory-dashboard` even on HTTP 503 without
+  reading ticket state, so neither confirms affected work or clears a stop.
+
+**When to stop without resubmitting:** Stop and do not resubmit tickets,
+retries, or handoffs on exit `2`, on remote 503/timeout/TLS/transport errors
+without a verified fresh view, on `stale` or `unknown` freshness (age over 180
+seconds, future skew over 30 seconds, or `poller.health.state=stale`), or when
+only a local 401 is observed (`remote_availability=unverified`). Confirm the
+affected work through a fresh signed-in view or `orch trace 'owner/repo#123'`
+on the dispatcher host first, and keep the stop in effect if the outcome
+remains uncertain. The [probe tests](../tests/test_route_probe.py) cover the
+synthetic pair matrix, loopback CLI reports, clock skew, and the 180-second
+age limit.
 
 ## Refresh a live dashboard handler
 

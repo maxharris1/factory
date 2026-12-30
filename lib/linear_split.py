@@ -9,7 +9,18 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from lib.feeder.template import BODY_LIMIT, parse_intake
-from lib.feeder_gates import parse_gate_lines
+from lib.feeder_gates import github_refs, parse_gate_lines, unfenced_lines
+from lib.followups import (
+    HEADING,
+    split_bounds,
+    split_criteria,
+    split_design_ref_field,
+    split_goal,
+    split_risk,
+    split_scope,
+    split_touches,
+)
+from lib.handoff import plan_estimate
 from lib.split_coverage import Claim, CoverageReport, Deferral
 
 if TYPE_CHECKING:
@@ -27,6 +38,15 @@ Risk = Literal["low", "high"]
 _RISKS = frozenset(("low", "high"))
 _LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 _PART_ID = re.compile(r"part-[1-9][0-9]*")
+_PART_REF = re.compile(r"(?:parts?\s*)?(0|[1-9][0-9]*)", re.IGNORECASE)
+_DEPENDS_SEPARATOR = re.compile(r"\s*,\s*(?:(?:and|&)\s+)?|\s+and\s+|\s*&\s*", re.IGNORECASE)
+_SPLIT_DEPENDS = re.compile(
+    r"(?:(?:[-*+]|\d+[.)])\s+)?(?:estimate:(?:.*?(?:[.,;|)\u2013\u2014]|\s-)\s*|\s*\d\S*\s+))?"
+    r"(?:\*\*|__)?depends\s+on(?:\*\*|__)?\s*:(?:\*\*|__)?(.*)",
+    re.IGNORECASE,
+)
+_SPLIT_CRITERION = re.compile(r"ac-[1-9][0-9]*:.*\w", re.IGNORECASE)
+_SPLIT_REQUIRES = re.compile(r"(?:[-*+]\s+)?(?:\*\*|__)?requires(?:\*\*|__)?\s*:", re.IGNORECASE)
 _T = TypeVar("_T")
 
 
@@ -274,6 +294,76 @@ class LinearChildSpec:
 
 
 @dataclass(frozen=True)
+class RawSplitPart:
+    """One child of a plan's proposed split as written, before ordering or inheriting from the parent.
+
+    `None` for `risk`, `goal`, `touches` or `design_refs` means the part has no such value; `()` means it names none.
+    """
+
+    source_part_index: int
+    title: str
+    criteria: tuple[str, ...]
+    estimate: int
+    depends_on_parts: tuple[int, ...] = ()
+    external_blockers: tuple[str, ...] = ()
+    risk: Risk | None = None
+    goal: str | None = None
+    scope: str = ""
+    touches: tuple[str, ...] | None = None
+    requires: tuple[str, ...] = ()
+    design_refs: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        _require_int(self.source_part_index, "source_part_index", minimum=1)
+        _require_nonempty(self.title, "title")
+        object.__setattr__(self, "criteria", _freeze_items(self.criteria, "criteria", str))
+        if not self.criteria:
+            raise ValueError("criteria must not be empty")
+        for criterion in self.criteria:
+            _require_nonempty(criterion, "criteria")
+        _require_int(self.estimate, "estimate")
+        object.__setattr__(self, "depends_on_parts", _freeze_tuple(self.depends_on_parts, "depends_on_parts"))
+        for index in self.depends_on_parts:
+            if _require_int(index, "depends_on_parts", minimum=1) == self.source_part_index:
+                raise ValueError(f"part {index} must not depend on itself")
+        object.__setattr__(self, "external_blockers", _freeze_tuple(self.external_blockers, "external_blockers"))
+        for key in self.external_blockers:
+            _require_match(key, "external_blockers", _LINEAR_KEY)
+        if self.risk is not None and _require_str(self.risk, "risk") not in _RISKS:
+            raise ValueError(f"risk must be one of {sorted(_RISKS)} or None, got {self.risk!r}")
+        _optional_nonempty(self.goal, "goal")
+        _require_str(self.scope, "scope")
+        object.__setattr__(self, "requires", _freeze_items(self.requires, "requires", str))
+        for name in ("touches", "design_refs"):
+            if getattr(self, name) is not None:
+                object.__setattr__(self, name, _freeze_items(getattr(self, name), name, str))
+
+
+@dataclass(frozen=True)
+class OrderedSplitPart:
+    order: int
+    part_id: str
+    part: RawSplitPart
+    blocked_by_parts: tuple[str, ...] = ()
+    external_blockers: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_int(self.order, "order", minimum=1)
+        expected_id = f"part-{self.order}"
+        if _require_str(self.part_id, "part_id") != expected_id:
+            raise ValueError(f"part_id must be {expected_id!r}, got {self.part_id!r}")
+        if not isinstance(self.part, RawSplitPart):
+            raise TypeError(f"part must be a RawSplitPart, got {type(self.part).__name__}")
+        object.__setattr__(self, "blocked_by_parts", _freeze_items(self.blocked_by_parts, "blocked_by_parts", str))
+        for blocker in self.blocked_by_parts:
+            if _require_match(blocker, "blocked_by_parts", _PART_ID) == self.part_id:
+                raise ValueError(f"{blocker} must not block itself")
+        object.__setattr__(self, "external_blockers", _freeze_items(self.external_blockers, "external_blockers", str))
+        for key in self.external_blockers:
+            _require_match(key, "external_blockers", _LINEAR_KEY)
+
+
+@dataclass(frozen=True)
 class SourceRevisionBinding:
     repo: str
     issue_id: str
@@ -420,6 +510,442 @@ class LinearSplitPreviewResult:
         if self.coverage is not None:
             raw["coverage"]["ok"] = self.coverage.ok
         return _to_jsonable(raw)
+
+
+def _extract_requires(lines: Iterable[str]) -> tuple[tuple[str, ...], list[str]]:
+    found: list[str] = []
+    rest: list[str] = []
+    for line in lines:
+        match = _SPLIT_REQUIRES.match(line)
+        if match:
+            found.append(f"Requires: {line[match.end():]}")
+        rest.append("" if match else line)
+    return tuple(sorted(parse_gate_lines("\n".join(found), "").requires)), rest
+
+
+def _parse_depends(
+    lines: Iterable[str], number: int, count: int
+) -> tuple[tuple[int, ...], tuple[str, ...], list[tuple[str, str]]]:
+    declared = [match.group(1).strip() for line in lines if (match := _SPLIT_DEPENDS.match(line))]
+    values = [value.removesuffix(".").rstrip() for value in declared]
+    if not values:
+        return (), (), [("missing-depends-on", "has no `Depends on:` line")]
+    if len(values) > 1:
+        return (), (), [("malformed-depends-on", f"has {len(values)} `Depends on:` lines")]
+    if values[0].lower() == "none":
+        return (), (), []
+    known = {str(index): index for index in range(1, count + 1)}
+    parts: set[int] = set()
+    keys: set[str] = set()
+    problems: list[tuple[str, str]] = []
+    for token in _DEPENDS_SEPARATOR.split(values[0]):
+        if ref := _PART_REF.fullmatch(token):
+            index = known.get(ref.group(1))
+            if index is None:
+                problems.append(("unknown-part-ref", f"depends on {token!r}, but the split has parts 1 to {count}"))
+            elif index == number:
+                problems.append(("self-dependency", "depends on itself"))
+            else:
+                parts.add(index)
+        elif _LINEAR_KEY.fullmatch(token):
+            keys.add(token)
+        elif github_refs(token, ""):
+            problems.append(("github-blocker-ref", f"depends on GitHub ref {token!r}; name a part or a Linear key"))
+        else:
+            problems.append(("malformed-depends-on", f"has an unreadable `Depends on:` entry {token!r}"))
+    return tuple(sorted(parts)), tuple(sorted(keys)), problems
+
+
+def parse_linear_split_parts(plan_text: str) -> tuple[tuple[RawSplitPart, ...], tuple[SplitDefect, ...]]:
+    """Return the parts of the plan's proposed split in source order, or no parts and every defect found."""
+    lines = list(unfenced_lines(_require_str(plan_text, "plan_text")))
+    bounds = split_bounds(lines)
+    if bounds is None:
+        return (), (SplitDefect("no-proposed-split", "the plan has no unfenced `## Proposed split` section"),)
+    section = lines[bounds[0] : bounds[1]]
+    child_level = len(section[0].split()[0]) + 1
+    blocks: list[tuple[str, list[str]]] = []
+    for line in section[1:]:
+        heading = HEADING.match(f"{line.strip()} ")
+        if heading and len(heading.group(1)) == child_level:
+            blocks.append((heading.group(2), []))
+        elif blocks:
+            blocks[-1][1].append(line)
+
+    parts: list[RawSplitPart] = []
+    defects: list[SplitDefect] = []
+    if len(blocks) < 2:
+        defects.append(SplitDefect("too-few-parts", f"the proposed split has {len(blocks)} parts; it needs at least 2"))
+    for number, (title, block) in enumerate(blocks, 1):
+        requires, block = _extract_requires(block)
+        scope, block = split_scope(block)
+        criteria, block = split_criteria(block)
+        estimate = plan_estimate("\n".join(block))
+        depends_on_parts, external_blockers, depends_problems = _parse_depends(block, number, len(blocks))
+        problems: list[tuple[str, str, str]] = []
+        if not title:
+            problems.append(("missing-title", "title", "has no title"))
+        if not criteria:
+            problems.append(("missing-criteria", "criteria", "has no `ac-<n>:` criteria"))
+        elif bad := [criterion for criterion in criteria if not _SPLIT_CRITERION.match(criterion)]:
+            problems.append(("missing-criteria", "criteria", f"has criteria without a number or text: {bad}"))
+        if estimate is None:
+            problems.append(("missing-estimate", "estimate", "has no whole-number `Estimate:` line"))
+        problems += [(code, "depends_on", problem) for code, problem in depends_problems]
+        if problems or estimate is None:
+            label = f"part {number} ({title!r})" if title else f"part {number}"
+            defects += [SplitDefect(code, f"{label} {problem}", field=field) for code, field, problem in problems]
+            continue
+        parts.append(
+            RawSplitPart(
+                source_part_index=number,
+                title=title,
+                criteria=criteria,
+                estimate=estimate,
+                depends_on_parts=depends_on_parts,
+                external_blockers=external_blockers,
+                risk=split_risk(block),
+                goal=split_goal(block),
+                scope=scope,
+                touches=split_touches(block),
+                requires=requires,
+                design_refs=split_design_ref_field(block),
+            )
+        )
+    return ((), tuple(defects)) if defects else (tuple(parts), ())
+
+
+def _canonical_part_key(part: RawSplitPart) -> tuple[str, str]:
+    content = asdict(part)
+    content.pop("source_part_index")
+    content.pop("depends_on_parts")
+    content["external_blockers"] = sorted(set(part.external_blockers))
+    content["requires"] = sorted(set(part.requires))
+    if part.touches is not None:
+        content["touches"] = sorted(set(part.touches))
+    serialized = json.dumps(_to_jsonable(content), sort_keys=True, separators=(",", ":"))
+    return (part.title.casefold(), serialized)
+
+
+def _join_part_numbers(numbers: Sequence[int]) -> str:
+    items = [str(number) for number in numbers]
+    if len(items) <= 1:
+        return "".join(items)
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _refine_part_colors(
+    nodes: Sequence[int],
+    content_keys: Mapping[int, tuple[str, str]],
+    deps: Mapping[int, set[int]],
+    dependents: Mapping[int, list[int]],
+    order_by_index: Mapping[int, int],
+) -> dict[int, int]:
+    raw = {index: (content_keys[index], order_by_index.get(index, 0)) for index in nodes}
+    palette = sorted(set(raw.values()))
+    rank = {value: color for color, value in enumerate(palette)}
+    colors = {index: rank[value] for index, value in raw.items()}
+    while True:
+        next_raw = {
+            index: (
+                colors[index],
+                tuple(sorted(colors[dep] for dep in deps[index])),
+                tuple(sorted(colors[dep] for dep in dependents[index])),
+            )
+            for index in nodes
+        }
+        next_palette = sorted(set(next_raw.values()))
+        if len(next_palette) == len(palette):
+            return colors
+        palette = next_palette
+        rank = {value: color for color, value in enumerate(palette)}
+        colors = {index: rank[value] for index, value in next_raw.items()}
+
+
+_StepCode = tuple[str, str, tuple[int, ...]]
+
+
+def _next_ready_groups(
+    ready: set[int],
+    nodes: Sequence[int],
+    content_keys: Mapping[int, tuple[str, str]],
+    deps: Mapping[int, set[int]],
+    dependents: Mapping[int, list[int]],
+    order_by_index: Mapping[int, int],
+) -> tuple[_StepCode, list[list[int]]]:
+    base_keys: dict[int, _StepCode] = {
+        index: (*content_keys[index], tuple(sorted(order_by_index[dep] for dep in deps[index])))
+        for index in ready
+    }
+    best_base = min(base_keys.values())
+    tied = [index for index, key in base_keys.items() if key == best_base]
+    if len(tied) == 1:
+        return best_base, [tied]
+
+    colors = _refine_part_colors(nodes, content_keys, deps, dependents, order_by_index)
+    best_color = min(colors[index] for index in tied)
+    tied = [index for index in tied if colors[index] == best_color]
+    if len(tied) == 1:
+        return best_base, [tied]
+
+    twin_groups: dict[tuple[frozenset[int], frozenset[int]], list[int]] = {}
+    for index in tied:
+        neighborhood = (frozenset(deps[index]), frozenset(dependents[index]))
+        twin_groups.setdefault(neighborhood, []).append(index)
+    if len(twin_groups) == 1:
+        return best_base, [tied]
+
+    next_order = len(order_by_index) + 1
+    best_signature: tuple[tuple[int, tuple[str, str], int, tuple[int, ...], tuple[int, ...]], ...] | None = None
+    winning_groups: list[list[int]] = []
+    for group in twin_groups.values():
+        tentative = {**order_by_index, min(group): next_order}
+        refined = _refine_part_colors(nodes, content_keys, deps, dependents, tentative)
+        signature = tuple(
+            sorted(
+                (
+                    refined[index],
+                    content_keys[index],
+                    tentative.get(index, 0),
+                    tuple(sorted(refined[dep] for dep in deps[index])),
+                    tuple(sorted(refined[dep] for dep in dependents[index])),
+                )
+                for index in nodes
+            )
+        )
+        if best_signature is None or signature < best_signature:
+            best_signature = signature
+            winning_groups = [group]
+        elif signature == best_signature:
+            winning_groups.append(group)
+    return best_base, winning_groups
+
+
+def _canonical_topological_order(
+    nodes: Sequence[int],
+    content_keys: Mapping[int, tuple[str, str]],
+    deps: Mapping[int, set[int]],
+    dependents: Mapping[int, list[int]],
+) -> list[int]:
+    total = len(nodes)
+    best_code: list[_StepCode] | None = None
+    best_order: list[int] | None = None
+    automorphisms: list[dict[int, int]] = []
+
+    def advance(
+        current: int,
+        step_code: _StepCode,
+        ordered: list[int],
+        code: list[_StepCode],
+        order_by_index: dict[int, int],
+        in_degree: dict[int, int],
+        ready: set[int],
+    ) -> None:
+        ready.remove(current)
+        ordered.append(current)
+        code.append(step_code)
+        order_by_index[current] = len(ordered)
+        for dependent in dependents[current]:
+            in_degree[dependent] -= 1
+            if in_degree[dependent] == 0:
+                ready.add(dependent)
+
+    def search(
+        ordered: list[int],
+        code: list[_StepCode],
+        order_by_index: dict[int, int],
+        in_degree: dict[int, int],
+        ready: set[int],
+    ) -> int | None:
+        nonlocal best_code, best_order
+        if best_code is None:
+            strictly_better = True
+        else:
+            prefix_best = best_code[: len(code)]
+            if code > prefix_best:
+                return None
+            strictly_better = code < prefix_best
+
+        while ready:
+            step_code, groups = _next_ready_groups(
+                ready, nodes, content_keys, deps, dependents, order_by_index
+            )
+            pos = len(code)
+            if not strictly_better and best_code is not None:
+                if step_code > best_code[pos]:
+                    return None
+                if step_code < best_code[pos]:
+                    strictly_better = True
+
+            if len(groups) == 1:
+                advance(min(groups[0]), step_code, ordered, code, order_by_index, in_degree, ready)
+                continue
+
+            group_of = {node: gid for gid, group in enumerate(groups) for node in group}
+            parent = list(range(len(groups)))
+
+            def find(gid: int) -> int:
+                while parent[gid] != gid:
+                    parent[gid] = parent[parent[gid]]
+                    gid = parent[gid]
+                return gid
+
+            applied = 0
+            searched: list[int] = []
+            for gid, group in enumerate(groups):
+                while applied < len(automorphisms):
+                    sigma = automorphisms[applied]
+                    applied += 1
+                    if all(sigma[node] == node for node in ordered):
+                        for node, src_gid in group_of.items():
+                            dst_gid = group_of.get(sigma[node])
+                            if dst_gid is not None:
+                                r1, r2 = find(src_gid), find(dst_gid)
+                                if r1 != r2:
+                                    parent[r2] = r1
+                root = find(gid)
+                if any(find(done) == root for done in searched):
+                    continue
+
+                child_ordered = list(ordered)
+                child_code = list(code)
+                child_order_by_index = dict(order_by_index)
+                child_in_degree = dict(in_degree)
+                child_ready = set(ready)
+                advance(
+                    min(group),
+                    step_code,
+                    child_ordered,
+                    child_code,
+                    child_order_by_index,
+                    child_in_degree,
+                    child_ready,
+                )
+                jump = search(
+                    child_ordered,
+                    child_code,
+                    child_order_by_index,
+                    child_in_degree,
+                    child_ready,
+                )
+                searched.append(gid)
+                if jump is not None and jump < pos:
+                    return jump
+            return None
+
+        if best_code is None or best_order is None or strictly_better:
+            best_code = list(code)
+            best_order = list(ordered)
+            return None
+
+        lca = next(i for i in range(total) if ordered[i] != best_order[i])
+        automorphisms.append({best_order[i]: ordered[i] for i in range(total)})
+        return lca
+
+    initial_in_degree = {index: len(deps[index]) for index in nodes}
+    initial_ready = {index for index, degree in initial_in_degree.items() if degree == 0}
+    search([], [], {}, initial_in_degree, initial_ready)
+    return [] if best_order is None else best_order
+
+
+def order_linear_split_parts(
+    parts: Iterable[RawSplitPart],
+    external_blockers: Iterable[str] = (),
+) -> tuple[tuple[OrderedSplitPart, ...], tuple[NativeBlockerEdge, ...], tuple[SplitDefect, ...]]:
+    """Topologically order raw split parts deterministically and build their native blocker edges."""
+    raw_parts = _freeze_items(parts, "parts", RawSplitPart)
+    by_index: dict[int, RawSplitPart] = {}
+    for part in raw_parts:
+        if part.source_part_index in by_index:
+            raise ValueError(f"duplicate source_part_index: {part.source_part_index}")
+        by_index[part.source_part_index] = part
+
+    deps: dict[int, set[int]] = {}
+    dependents: dict[int, list[int]] = {index: [] for index in by_index}
+    for index, part in by_index.items():
+        part_deps: set[int] = set()
+        for dep in part.depends_on_parts:
+            if dep not in by_index:
+                raise ValueError(f"part {index} depends on unknown part index {dep}")
+            part_deps.add(dep)
+        deps[index] = part_deps
+        for dep in part_deps:
+            dependents[dep].append(index)
+
+    inherited = _freeze_items(external_blockers, "external_blockers", str)
+    bad_inherited = sorted({key for key in inherited if not _LINEAR_KEY.fullmatch(key)})
+    defects: list[SplitDefect] = [
+        SplitDefect(
+            "invalid-external-blocker",
+            f"inherited external blocker {key!r} is not a valid Linear issue key",
+            field="external_blockers",
+        )
+        for key in bad_inherited
+    ]
+
+    in_degree = {index: len(part_deps) for index, part_deps in deps.items()}
+    ready = [index for index, degree in in_degree.items() if degree == 0]
+    visited = 0
+    while ready:
+        current = ready.pop()
+        visited += 1
+        for dependent in dependents[current]:
+            in_degree[dependent] -= 1
+            if in_degree[dependent] == 0:
+                ready.append(dependent)
+
+    if visited < len(by_index):
+        cycle_parts = {index for index, degree in in_degree.items() if degree > 0}
+        while True:
+            pruned = {
+                index
+                for index in cycle_parts
+                if any(dependent in cycle_parts for dependent in dependents[index])
+            }
+            if pruned == cycle_parts:
+                break
+            cycle_parts = pruned
+        defects.append(
+            SplitDefect(
+                "dependency-cycle",
+                f"parts {_join_part_numbers(sorted(cycle_parts))} form a dependency cycle",
+                field="depends_on",
+            )
+        )
+
+    if defects:
+        return (), (), tuple(defects)
+
+    nodes = tuple(by_index)
+    content_keys = {index: _canonical_part_key(part) for index, part in by_index.items()}
+    ordered_indices = _canonical_topological_order(nodes, content_keys, deps, dependents)
+    order_by_index = {index: order for order, index in enumerate(ordered_indices, 1)}
+
+    part_id_by_index = {index: f"part-{order}" for index, order in order_by_index.items()}
+    inherited_set = set(inherited)
+    ordered_parts: list[OrderedSplitPart] = []
+    edges: list[NativeBlockerEdge] = []
+    for index in ordered_indices:
+        order = order_by_index[index]
+        part_id = part_id_by_index[index]
+        part = by_index[index]
+        dep_indices = sorted(deps[index], key=order_by_index.__getitem__)
+        blocked_by_parts = tuple(part_id_by_index[dep] for dep in dep_indices)
+        merged_external = tuple(sorted(inherited_set | set(part.external_blockers)))
+        ordered_parts.append(
+            OrderedSplitPart(
+                order=order,
+                part_id=part_id,
+                part=part,
+                blocked_by_parts=blocked_by_parts,
+                external_blockers=merged_external,
+            )
+        )
+        for dep_id in blocked_by_parts:
+            edges.append(NativeBlockerEdge(dep_id, None, part_id))
+        for key in merged_external:
+            edges.append(NativeBlockerEdge(None, key, part_id))
+    return tuple(ordered_parts), tuple(edges), ()
 
 
 def _journey_fields(journey: Journey) -> tuple[str, bool]:

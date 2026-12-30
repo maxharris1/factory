@@ -29,6 +29,8 @@ from lib.linear_split import (
     LinearSplitProposal,
     LinearSplitTarget,
     NativeBlockerEdge,
+    OrderedSplitPart,
+    RawSplitPart,
     SourceRevisionBinding,
     SplitDefect,
     _nonempty,
@@ -36,6 +38,8 @@ from lib.linear_split import (
     _require_nonempty,
     _to_jsonable,
     canonical_target_policy,
+    order_linear_split_parts,
+    parse_linear_split_parts,
     proposal_fingerprint,
     render_linear_child_body,
 )
@@ -401,6 +405,7 @@ def test_validation_helpers():
         (_make_split_target(), "target_child_state", "Backlog"),
         (NativeBlockerEdge("part-1", None, "part-2"), "blocked_part_id", "part-3"),
         (_make_child_spec(), "title", "Changed"),
+        (RawSplitPart(1, "Parse", ("ac-1: a",), 5), "title", "Changed"),
         (_make_revision_binding(), "plan_sha256", "c" * 64),
         (_make_proposal(), "fingerprint", "e" * 64),
         (SplitDefect("too-deep", "Split is too deep"), "code", "other"),
@@ -413,6 +418,7 @@ def test_validation_helpers():
         "LinearSplitTarget",
         "NativeBlockerEdge",
         "LinearChildSpec",
+        "RawSplitPart",
         "SourceRevisionBinding",
         "LinearSplitProposal",
         "SplitDefect",
@@ -1735,6 +1741,961 @@ def test_proposal_fingerprint_rejects_invalid_inputs(edit, exc_type):
         proposal_fingerprint(**_fingerprint_inputs(**edit))
 
 
+def test_raw_split_part_collections_are_normalized_and_detached():
+    criteria, depends, blockers = ["ac-1: a"], [2, 3], ["ABC-1"]
+    touches, requires, refs = ["lib/a.py"], ["docker"], ["docs/a.md"]
+    part = RawSplitPart(
+        1, "Parse", criteria, 0, depends, blockers, touches=touches, requires=requires, design_refs=refs
+    )
+    for values in (criteria, depends, blockers, touches, requires, refs):
+        values.clear()
+    assert part == RawSplitPart(
+        1,
+        "Parse",
+        ("ac-1: a",),
+        0,
+        (2, 3),
+        ("ABC-1",),
+        touches=("lib/a.py",),
+        requires=("docker",),
+        design_refs=("docs/a.md",),
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, exc_type",
+    [
+        ({"source_part_index": 0}, ValueError),
+        ({"source_part_index": True}, TypeError),
+        ({"title": "  "}, ValueError),
+        ({"criteria": ()}, ValueError),
+        ({"criteria": ("ac-1: a", " ")}, ValueError),
+        ({"criteria": "ac-1: a"}, TypeError),
+        ({"estimate": -1}, ValueError),
+        ({"estimate": None}, TypeError),
+        ({"depends_on_parts": (0,)}, ValueError),
+        ({"depends_on_parts": ("2",)}, TypeError),
+        ({"depends_on_parts": (1,)}, ValueError),
+        ({"external_blockers": ("abc-1",)}, ValueError),
+        ({"external_blockers": ("#12",)}, ValueError),
+        ({"risk": "medium"}, ValueError),
+        ({"risk": 1}, TypeError),
+        ({"goal": ""}, ValueError),
+        ({"scope": None}, TypeError),
+        ({"touches": "lib/a.py"}, TypeError),
+        ({"requires": None}, TypeError),
+        ({"design_refs": (1,)}, TypeError),
+    ],
+)
+def test_raw_split_part_rejects_invalid(overrides, exc_type):
+    valid = {"source_part_index": 1, "title": "Parse", "criteria": ("ac-1: a",), "estimate": 5}
+    RawSplitPart(**valid)
+    with pytest.raises(exc_type):
+        RawSplitPart(**valid | overrides)
+
+
+FULL_SPLIT_PLAN = """## Plan
+
+```markdown
+## Proposed split
+### Decoy
+- ac-1: decoy
+Estimate: 1
+Depends on: #1
+```
+
+Estimate: 900
+
+## Proposed split
+
+Three parts.
+
+### Parse the plan ###
+Goal: Read raw parts.
+Risk: high
+Touches: `lib/b.py`, lib/a.py
+Design ref: docs/design.md, https://example.com/spec
+Scope: Only the parser.
+- No ordering.
+Requires: Docker, gpu
+- ac-1: review: parses headings
+  and keeps wrapped lines
+  - with nested items
+- ac-2: rejects bad input
+  Requires: stays in the criterion
+- **Requires:** docker
+```
+### Fenced heading
+Depends on: #99
+```
+Estimate: 120
+Depends on: part 3
+
+### Order the parts
+#### Scope
+Topological order.
+
+Design ref: none
+- ac-1: orders parts
+Requires: gpu
+Estimate: 0. Depends on: none.
+
+### Wire it up
+- ac-1: wires it
+Estimate: 40
+Depends on: ABC-12, parts 2 and 1, AND-1 & part 2, and ABC-12.
+
+## Tradeoff
+### Not a part
+"""
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_parse_linear_split_parts_reads_every_field(newline):
+    assert parse_linear_split_parts(FULL_SPLIT_PLAN.replace("\n", newline)) == (
+        (
+            RawSplitPart(
+                source_part_index=1,
+                title="Parse the plan",
+                criteria=(
+                    "ac-1: review: parses headings and keeps wrapped lines - with nested items",
+                    "ac-2: rejects bad input Requires: stays in the criterion",
+                ),
+                estimate=120,
+                depends_on_parts=(3,),
+                risk="high",
+                goal="Read raw parts.",
+                scope="Only the parser.\n- No ordering.",
+                touches=("lib/a.py", "lib/b.py"),
+                requires=("docker",),
+                design_refs=("docs/design.md", "https://example.com/spec"),
+            ),
+            RawSplitPart(
+                source_part_index=2,
+                title="Order the parts",
+                criteria=("ac-1: orders parts",),
+                estimate=0,
+                scope="Topological order.",
+                design_refs=(),
+            ),
+            RawSplitPart(
+                source_part_index=3,
+                title="Wire it up",
+                criteria=("ac-1: wires it",),
+                estimate=40,
+                depends_on_parts=(1, 2),
+                external_blockers=("ABC-12", "AND-1"),
+            ),
+        ),
+        (),
+    )
+
+
+VALID_FIELDS = "- ac-1: works\nEstimate: 5\nDepends on: none\n"
+
+
+def _split_plan(first: str, second: str = f"### B\n{VALID_FIELDS}") -> str:
+    return f"## Proposed split\n{first}\n{second}"
+
+
+@pytest.mark.parametrize(
+    "plan, expected",
+    [
+        ("", [("no-proposed-split", None)]),
+        ("## Plan\nEstimate: 5\n", [("no-proposed-split", None)]),
+        (f"```\n{_split_plan(f'### A{chr(10)}{VALID_FIELDS}')}```\n", [("no-proposed-split", None)]),
+        ("## Proposed split\n\nNone.\n", [("too-few-parts", None)]),
+        (_split_plan(""), [("too-few-parts", None)]),
+        (_split_plan(f"### ##\n{VALID_FIELDS}"), [("missing-title", "title")]),
+        (_split_plan(f"###\n{VALID_FIELDS}", f"### B\n{VALID_FIELDS}### C\n{VALID_FIELDS}"), [("missing-title", "title")]),
+        (_split_plan("### A\nEstimate: 5\nDepends on: none\n"), [("missing-criteria", "criteria")]),
+        (_split_plan("### A\n- ac-1: works\nDepends on: none\n"), [("missing-estimate", "estimate")]),
+        (_split_plan("### A\n- ac-1: works\nEstimate: 1,000\nDepends on: none\n"), [("missing-estimate", "estimate")]),
+        (_split_plan("### A\n- ac-1: works\nEstimate: 5\n"), [("missing-depends-on", "depends_on")]),
+        (
+            _split_plan("### A\nEstimate: 5\n", "### B\n- ac-1: works\nEstimate: 5\nDepends on: #7, part 2, part 9, x\n"),
+            [
+                ("missing-criteria", "criteria"),
+                ("missing-depends-on", "depends_on"),
+                ("github-blocker-ref", "depends_on"),
+                ("self-dependency", "depends_on"),
+                ("unknown-part-ref", "depends_on"),
+                ("malformed-depends-on", "depends_on"),
+            ],
+        ),
+    ],
+    ids=[
+        "empty-plan",
+        "no-split",
+        "fenced-split",
+        "no-parts",
+        "one-part",
+        "closing-hashes-only-title",
+        "bare-hashes-title",
+        "no-criteria",
+        "no-estimate",
+        "invalid-estimate",
+        "no-depends-on",
+        "every-defect-in-source-order",
+    ],
+)
+def test_parse_linear_split_parts_reports_defects(plan, expected):
+    parts, defects = parse_linear_split_parts(plan)
+    assert parts == ()
+    assert [(defect.code, defect.field) for defect in defects] == expected
+
+
+@pytest.mark.parametrize(
+    "value, code",
+    [
+        ("", "malformed-depends-on"),
+        ("none, part 2", "malformed-depends-on"),
+        ("part 2,", "malformed-depends-on"),
+        ("part 2 and", "malformed-depends-on"),
+        ("part 02", "malformed-depends-on"),
+        ("parts 1-2", "malformed-depends-on"),
+        ("abc-12", "malformed-depends-on"),
+        ("ABC-0", "malformed-depends-on"),
+        ("the parser", "malformed-depends-on"),
+        ("part 2\nDepends on: none", "malformed-depends-on"),
+        ("part 0", "unknown-part-ref"),
+        ("3", "unknown-part-ref"),
+        pytest.param(f"part {'9' * 5000}", "unknown-part-ref", id="huge-part-number"),
+        ("part 1", "self-dependency"),
+        ("#12", "github-blocker-ref"),
+        ("PR #12", "github-blocker-ref"),
+        ("owner/repo#12", "github-blocker-ref"),
+        ("https://github.com/owner/repo/issues/12", "github-blocker-ref"),
+        ("https://github.com/owner/repo/pull/12", "github-blocker-ref"),
+    ],
+)
+def test_parse_linear_split_parts_rejects_dependency(value, code):
+    plan = _split_plan(f"### A\n- ac-1: works\nEstimate: 5\nDepends on: {value}\n")
+    parts, defects = parse_linear_split_parts(plan)
+    assert parts == ()
+    assert [(defect.code, defect.field, defect.part_id) for defect in defects] == [(code, "depends_on", None)]
+    assert defects[0].message.startswith("part 1 ('A') ")
+
+
+def _first_part(fields: str) -> RawSplitPart:
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{fields}"))
+    assert defects == ()
+    return parts[0]
+
+
+DEPENDS_PROSE = [
+    "Goal: Show what this task depends on: ABC-404",
+    "Risk: low, though it depends on: ABC-404",
+    "Whatever this depends on: ABC-404",
+    "- This depends on: ABC-404",
+    "Estimate: 5 unless the work depends on: ABC-404",
+]
+
+
+@pytest.mark.parametrize("prose", DEPENDS_PROSE)
+def test_parse_linear_split_parts_ignores_prose_dependencies(prose):
+    fields = f"{prose}\n- ac-1: works\nEstimate: 5\n"
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{fields}"))
+    assert parts == ()
+    assert [(defect.code, defect.field) for defect in defects] == [("missing-depends-on", "depends_on")]
+    part = _first_part(f"{fields}Depends on: part 2\n")
+    assert (part.depends_on_parts, part.external_blockers) == ((2,), ())
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Depends on: ABC-12",
+        "- Depends on: ABC-12.",
+        "1. depends on: ABC-12",
+        "**Depends on:** ABC-12",
+        "- **Depends on**: ABC-12",
+        "__Depends on:__ ABC-12",
+        "Estimate: 5. Depends on: ABC-12",
+        "Estimate: 5 Depends on: ABC-12",
+        "Estimate: 5 lines. Depends on: ABC-12",
+        "Estimate: 5 (docs 2), **Depends on:** ABC-12",
+    ],
+)
+def test_parse_linear_split_parts_reads_declared_dependency(line):
+    estimate = "" if line.startswith("Estimate") else "Estimate: 5\n"
+    part = _first_part(f"- ac-1: works\n{estimate}{line}\n")
+    assert (part.criteria, part.estimate, part.external_blockers) == (("ac-1: works",), 5, ("ABC-12",))
+
+
+def test_parse_linear_split_parts_rejects_two_dependencies_after_one_estimate():
+    parts, defects = parse_linear_split_parts(
+        _split_plan("### A\n- ac-1: works\nEstimate: 5. Depends on: part 2. Depends on: none\n")
+    )
+    assert parts == ()
+    assert [defect.code for defect in defects] == ["malformed-depends-on"]
+
+
+@pytest.mark.parametrize(
+    "criteria",
+    [
+        "- ac-1:",
+        "- ac-1:\n**Risk:** high",
+        "- ac-1:\n  -",
+        "- ac-TBD: works",
+        "- ac-0: works",
+        "- ac-1x: works",
+        "- ac-1: works\n- ac-2:",
+        "- ac-1: works\n- ac-TBD: later",
+    ],
+)
+def test_parse_linear_split_parts_rejects_criterion_without_number_or_text(criteria):
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{criteria}\nEstimate: 5\nDepends on: none\n"))
+    assert parts == ()
+    assert [(defect.code, defect.field) for defect in defects] == [("missing-criteria", "criteria")]
+
+
+@pytest.mark.parametrize("criterion", ["- ac-1:\n  works", "- ac-1:\nworks", "- AC-1: works", "- ac-10: works"])
+def test_parse_linear_split_parts_accepts_numbered_criterion_with_text(criterion):
+    (text,) = _first_part(f"{criterion}\nEstimate: 5\nDepends on: none\n").criteria
+    assert text.endswith(": works")
+
+
+@pytest.mark.parametrize("before", ["- ac-1: works\n", "- ac-1: works\n  and wraps\n", "Scope: Only A.\n"])
+def test_parse_linear_split_parts_keeps_bold_fields_after_multiline_text(before):
+    part = _first_part(
+        f"{before}**Risk:** high\n**Touches:** lib/api.py\n**Goal:** Ship it.\n"
+        "**Design ref** : docs/a.md\n**Depends on:** ABC-12\n- ac-2: more\nEstimate: 5\n"
+    )
+    assert (part.risk, part.touches, part.goal) == ("high", ("lib/api.py",), "Ship it.")
+    assert (part.design_refs, part.external_blockers) == (("docs/a.md",), ("ABC-12",))
+    assert part.scope == ("Only A." if before.startswith("Scope") else "")
+    assert part.criteria[-1] == "ac-2: more"
+    assert not any("Risk" in criterion for criterion in part.criteria)
+
+
+def test_parse_linear_split_parts_keeps_indented_and_bold_prose_in_the_criterion():
+    part = _first_part("- ac-1: works\n  **Risk:** stays here\n**Riskier** text\nEstimate: 5\nDepends on: none\n")
+    assert part.criteria == ("ac-1: works **Risk:** stays here **Riskier** text",)
+    assert part.risk is None
+
+
+def test_parse_linear_split_parts_rejects_non_text():
+    with pytest.raises(TypeError):
+        parse_linear_split_parts(None)
+
+
+def _raw_part(
+    index: int,
+    title: str,
+    *,
+    depends_on_parts: tuple[int, ...] = (),
+    external_blockers: tuple[str, ...] = (),
+    criteria: tuple[str, ...] = ("ac-1: works",),
+    estimate: int = 10,
+    touches: tuple[str, ...] | None = None,
+    requires: tuple[str, ...] = (),
+) -> RawSplitPart:
+    return RawSplitPart(
+        source_part_index=index,
+        title=title,
+        criteria=criteria,
+        estimate=estimate,
+        depends_on_parts=depends_on_parts,
+        external_blockers=external_blockers,
+        touches=touches,
+        requires=requires,
+    )
+
+
+def _permute_raw_parts(
+    parts: tuple[RawSplitPart, ...],
+    order: tuple[int, ...],
+    *,
+    reverse_declarations: bool = False,
+) -> tuple[RawSplitPart, ...]:
+    new_index = {parts[old_pos].source_part_index: new_pos for new_pos, old_pos in enumerate(order, 1)}
+    rebuilt: list[RawSplitPart] = []
+    for new_pos, old_pos in enumerate(order, 1):
+        part = parts[old_pos]
+        deps = tuple(new_index[dep] for dep in part.depends_on_parts)
+        external = part.external_blockers
+        touches = part.touches
+        requires = part.requires
+        if reverse_declarations:
+            deps = deps[::-1]
+            external = external[::-1]
+            touches = None if touches is None else touches[::-1]
+            requires = requires[::-1]
+        rebuilt.append(
+            replace(
+                part,
+                source_part_index=new_pos,
+                depends_on_parts=deps,
+                external_blockers=external,
+                touches=touches,
+                requires=requires,
+            )
+        )
+    return tuple(rebuilt)
+
+
+def test_ordered_split_part_validation():
+    part = _raw_part(2, "Build")
+    blocked_by, external = ["part-1"], ["ABC-1"]
+    ordered = OrderedSplitPart(2, "part-2", part, blocked_by, external)
+    blocked_by.clear()
+    external.clear()
+    assert ordered == OrderedSplitPart(2, "part-2", part, ("part-1",), ("ABC-1",))
+
+    with pytest.raises(FrozenInstanceError):
+        ordered.order = 3
+
+    for kwargs, exc_type in (
+        ({"order": 0, "part_id": "part-0"}, ValueError),
+        ({"order": True, "part_id": "part-1"}, TypeError),
+        ({"part_id": "part-1"}, ValueError),
+        ({"part_id": "2"}, ValueError),
+        ({"part_id": 2}, TypeError),
+        ({"part": "not-a-part"}, TypeError),
+        ({"blocked_by_parts": "part-1"}, TypeError),
+        ({"blocked_by_parts": (1,)}, TypeError),
+        ({"blocked_by_parts": ("part-0",)}, ValueError),
+        ({"blocked_by_parts": ("part-2",)}, ValueError),
+        ({"external_blockers": "ABC-1"}, TypeError),
+        ({"external_blockers": (1,)}, TypeError),
+        ({"external_blockers": ("abc-1",)}, ValueError),
+        ({"external_blockers": ("#12",)}, ValueError),
+    ):
+        valid = {
+            "order": 2,
+            "part_id": "part-2",
+            "part": part,
+            "blocked_by_parts": ("part-1",),
+            "external_blockers": ("ABC-1",),
+        }
+        with pytest.raises(exc_type):
+            OrderedSplitPart(**valid | kwargs)
+
+
+def _ordered_signature(ordered: tuple[OrderedSplitPart, ...]) -> list[tuple[object, ...]]:
+    return [
+        (
+            op.order,
+            op.part_id,
+            op.part.title,
+            None if op.part.touches is None else tuple(sorted(op.part.touches)),
+            op.blocked_by_parts,
+            op.external_blockers,
+        )
+        for op in ordered
+    ]
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (
+            _raw_part(1, "First"),
+            _raw_part(2, "Second", depends_on_parts=(1,)),
+            _raw_part(3, "Third", depends_on_parts=(2,)),
+        ),
+        (
+            _raw_part(1, "Root"),
+            _raw_part(2, "Right", depends_on_parts=(1,), external_blockers=("EXT-2", "EXT-1")),
+            _raw_part(3, "Left", depends_on_parts=(1,), touches=("lib/b.py", "lib/a.py")),
+            _raw_part(4, "Sink", depends_on_parts=(2, 3), requires=("gpu", "docker")),
+        ),
+        (
+            _raw_part(1, "Gamma"),
+            _raw_part(2, "Alpha"),
+            _raw_part(3, "Beta"),
+        ),
+        (
+            _raw_part(1, "Same title", touches=("lib/b.py",)),
+            _raw_part(2, "Same title", touches=("lib/a.py",)),
+            _raw_part(3, "Downstream", depends_on_parts=(1, 2)),
+        ),
+        (
+            _raw_part(1, "Setup A"),
+            _raw_part(2, "Setup B"),
+            _raw_part(3, "Verify", depends_on_parts=(1,)),
+            _raw_part(4, "Verify", depends_on_parts=(2,)),
+        ),
+        (
+            _raw_part(1, "Setup"),
+            _raw_part(2, "Setup"),
+            _raw_part(3, "Build", depends_on_parts=(1,)),
+        ),
+        (
+            _raw_part(1, "Setup"),
+            _raw_part(2, "Setup"),
+            _raw_part(3, "Middle", depends_on_parts=(1,)),
+            _raw_part(4, "Middle", depends_on_parts=(2,)),
+            _raw_part(5, "Build", depends_on_parts=(3,)),
+        ),
+        (
+            _raw_part(1, "Setup"),
+            _raw_part(2, "Setup"),
+            _raw_part(3, "Extra"),
+            _raw_part(4, "Middle", depends_on_parts=(1, 3)),
+            _raw_part(5, "Middle", depends_on_parts=(2,)),
+        ),
+        (
+            _raw_part(1, "Setup"),
+            _raw_part(2, "Setup"),
+            _raw_part(3, "Build", depends_on_parts=(1, 2)),
+        ),
+    ],
+    ids=[
+        "chain",
+        "diamond",
+        "independent",
+        "same-title-different-touches",
+        "same-content-different-dependencies",
+        "same-content-different-downstream",
+        "same-content-multihop-downstream",
+        "same-content-upstream-of-downstream",
+        "same-content-symmetric-twins",
+    ],
+)
+def test_order_is_identical_across_permutations(shape):
+    baseline_parts, baseline_edges, baseline_defects = order_linear_split_parts(shape, external_blockers=("TOP-1",))
+    assert baseline_defects == ()
+    baseline_signature = _ordered_signature(baseline_parts)
+
+    for perm in permutations(range(len(shape))):
+        for reverse_declarations in (False, True):
+            permuted = _permute_raw_parts(shape, perm, reverse_declarations=reverse_declarations)
+            ordered, edges, defects = order_linear_split_parts(permuted, external_blockers=("TOP-1",))
+            assert defects == ()
+            assert edges == baseline_edges
+            assert _ordered_signature(ordered) == baseline_signature
+            order_by_id = {op.part_id: op.order for op in ordered}
+            for op in ordered:
+                for dep_id in op.blocked_by_parts:
+                    assert order_by_id[dep_id] < op.order
+
+
+def test_parsed_plan_orders_the_same_across_reorderings():
+    plan_a = """## Proposed split
+
+### Schema
+- ac-1: define schema
+Estimate: 20
+Depends on: none
+
+### Worker
+- ac-1: build worker
+Estimate: 30
+Depends on: part 1, ABC-2, ABC-1
+
+### Api
+- ac-1: expose api
+Estimate: 25
+Depends on: part 1
+
+### Dashboard
+- ac-1: wire dashboard
+Estimate: 15
+Depends on: part 2, part 3, ABC-1
+"""
+    plan_b = """## Proposed split
+
+### Dashboard
+- ac-1: wire dashboard
+Estimate: 15
+Depends on: ABC-1 and parts 4, 2
+
+### Api
+- ac-1: expose api
+Estimate: 25
+Depends on: part 3
+
+### Schema
+- ac-1: define schema
+Estimate: 20
+Depends on: none
+
+### Worker
+- ac-1: build worker
+Estimate: 30
+Depends on: ABC-1 & part 3, and ABC-2
+"""
+    raw_a, parse_defects_a = parse_linear_split_parts(plan_a)
+    raw_b, parse_defects_b = parse_linear_split_parts(plan_b)
+    assert parse_defects_a == ()
+    assert parse_defects_b == ()
+
+    ordered_a, edges_a, order_defects_a = order_linear_split_parts(raw_a, external_blockers=("EXT-9",))
+    ordered_b, edges_b, order_defects_b = order_linear_split_parts(raw_b, external_blockers=("EXT-9",))
+    assert order_defects_a == ()
+    assert order_defects_b == ()
+    assert [(op.part_id, op.part.title, op.blocked_by_parts, op.external_blockers) for op in ordered_a] == [
+        (op.part_id, op.part.title, op.blocked_by_parts, op.external_blockers) for op in ordered_b
+    ]
+    assert [op.part.title for op in ordered_a] == ["Schema", "Api", "Worker", "Dashboard"]
+    assert edges_a == edges_b
+
+
+def _render_depends_lines(ordered: tuple[OrderedSplitPart, ...]) -> list[str]:
+    depends_lines: list[str] = []
+    for op in ordered:
+        child = LinearChildSpec(
+            order=op.order,
+            part_id=op.part_id,
+            source_part_index=op.part.source_part_index,
+            title=op.part.title,
+            body="",
+            risk="low",
+            estimate=op.part.estimate,
+            project_id=None,
+            team_id=None,
+            assignee_id=None,
+            target_branch=None,
+            blocked_by_parts=op.blocked_by_parts,
+            external_blockers=op.external_blockers,
+        )
+        body = render_linear_child_body(
+            child,
+            source_key="ENG-100",
+            goal=f"Deliver {op.part.title}.",
+            criteria=op.part.criteria,
+        )
+        depends_lines.append(next(line for line in body.splitlines() if line.startswith("Depends on:")))
+    return depends_lines
+
+
+def test_parsed_plan_with_duplicate_setup_blocks_orders_and_renders_identically():
+    def run(ref: int) -> tuple[list[tuple[object, ...]], tuple[NativeBlockerEdge, ...], list[str]]:
+        text = "## Proposed split\n" + "".join(
+            f"### {title}\n- ac-1: Validate {title}\nEstimate: 10\nDepends on: {dep}\n"
+            for title, dep in (("Setup", "none"), ("Setup", "none"), ("Build", f"part {ref}"))
+        )
+        raw, parse_defects = parse_linear_split_parts(text)
+        assert parse_defects == ()
+        ordered, edges, order_defects = order_linear_split_parts(raw, external_blockers=("OPS-1",))
+        assert order_defects == ()
+        return _ordered_signature(ordered), edges, _render_depends_lines(ordered)
+
+    assert run(1) == run(2)
+
+
+def test_order_breaks_linked_component_and_regular_bipartite_symmetry():
+    linked = (
+        _raw_part(1, "Alpha"),
+        _raw_part(2, "Alpha"),
+        _raw_part(3, "Beta"),
+        _raw_part(4, "Beta"),
+        _raw_part(5, "Gamma", depends_on_parts=(1, 3)),
+        _raw_part(6, "Gamma", depends_on_parts=(2, 4)),
+    )
+    baseline_parts, baseline_edges, baseline_defects = order_linear_split_parts(linked)
+    assert baseline_defects == ()
+    baseline_sig = _ordered_signature(baseline_parts)
+    for perm in (
+        (0, 1, 3, 2, 4, 5),
+        (1, 0, 2, 3, 5, 4),
+        (5, 4, 3, 2, 1, 0),
+        (3, 5, 1, 2, 4, 0),
+    ):
+        ordered, edges, defects = order_linear_split_parts(_permute_raw_parts(linked, perm))
+        assert defects == ()
+        assert edges == baseline_edges
+        assert _ordered_signature(ordered) == baseline_sig
+
+    # Disjoint 6-cycle (3+3) and 8-cycle (4+4) regular bipartite DAG: 1-WL alone gives all 7 Setup nodes one color.
+    bipartite = (
+        _raw_part(1, "Setup"),
+        _raw_part(2, "Setup"),
+        _raw_part(3, "Setup"),
+        _raw_part(4, "Build", depends_on_parts=(1, 2)),
+        _raw_part(5, "Build", depends_on_parts=(2, 3)),
+        _raw_part(6, "Build", depends_on_parts=(3, 1)),
+        _raw_part(7, "Setup"),
+        _raw_part(8, "Setup"),
+        _raw_part(9, "Setup"),
+        _raw_part(10, "Setup"),
+        _raw_part(11, "Build", depends_on_parts=(7, 8)),
+        _raw_part(12, "Build", depends_on_parts=(8, 9)),
+        _raw_part(13, "Build", depends_on_parts=(9, 10)),
+        _raw_part(14, "Build", depends_on_parts=(10, 7)),
+    )
+    bp_parts, bp_edges, bp_defects = order_linear_split_parts(bipartite)
+    assert bp_defects == ()
+    bp_sig = _ordered_signature(bp_parts)
+    swapped = (6, 7, 8, 9, 10, 11, 12, 13, 0, 1, 2, 3, 4, 5)
+    reversed_perm = tuple(reversed(range(len(bipartite))))
+    interleaved = (6, 0, 7, 1, 8, 2, 9, 10, 3, 11, 4, 12, 5, 13)
+    for perm in (swapped, reversed_perm, interleaved):
+        ordered, edges, defects = order_linear_split_parts(_permute_raw_parts(bipartite, perm))
+        assert defects == ()
+        assert edges == bp_edges
+        assert _ordered_signature(ordered) == bp_sig
+
+
+def test_order_breaks_deep_non_automorphic_symmetry_and_prunes_identical_components():
+    titles = ("Setup", "Setup", "Build", "Build", "Build", "Build", "Test", "Test", "Ship", "Ship")
+
+    def parse_and_render(
+        build_refs: tuple[str, ...],
+    ) -> tuple[list[tuple[object, ...]], tuple[NativeBlockerEdge, ...], list[str]]:
+        deps = (
+            "none",
+            "none",
+            *build_refs,
+            "part 3, part 5",
+            "part 4, part 6",
+            "part 3, part 6, part 7",
+            "part 4, part 5, part 8",
+        )
+        text = "## Proposed split\n" + "".join(
+            f"### {title}\n- ac-1: Validate {title}\nEstimate: 10\nDepends on: {dep}\n"
+            for title, dep in zip(titles, deps)
+        )
+        raw, parse_defects = parse_linear_split_parts(text)
+        assert parse_defects == ()
+        ordered, edges, order_defects = order_linear_split_parts(raw, external_blockers=("OPS-1",))
+        assert order_defects == ()
+        return _ordered_signature(ordered), edges, _render_depends_lines(ordered)
+
+    first = parse_and_render(("part 1", "part 1", "part 2", "part 2"))
+    swapped = parse_and_render(("part 2", "part 2", "part 1", "part 1"))
+    assert first == swapped
+    assert first[2][7] == "Depends on: part-2, part-5, part-7, OPS-1"
+
+    ten_part = (
+        _raw_part(1, "Setup"),
+        _raw_part(2, "Setup"),
+        _raw_part(3, "Build", depends_on_parts=(1,)),
+        _raw_part(4, "Build", depends_on_parts=(1,)),
+        _raw_part(5, "Build", depends_on_parts=(2,)),
+        _raw_part(6, "Build", depends_on_parts=(2,)),
+        _raw_part(7, "Test", depends_on_parts=(3, 5)),
+        _raw_part(8, "Test", depends_on_parts=(4, 6)),
+        _raw_part(9, "Ship", depends_on_parts=(3, 6, 7)),
+        _raw_part(10, "Ship", depends_on_parts=(4, 5, 8)),
+    )
+    base_parts, base_edges, base_defects = order_linear_split_parts(ten_part, external_blockers=("OPS-1",))
+    assert base_defects == ()
+    base_sig = _ordered_signature(base_parts)
+    for perm in (
+        (1, 0, 2, 3, 4, 5, 6, 7, 8, 9),
+        (9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+        (1, 5, 9, 7, 3, 0, 4, 8, 6, 2),
+        (0, 1, 3, 2, 5, 4, 7, 6, 9, 8),
+    ):
+        ordered, edges, defects = order_linear_split_parts(
+            _permute_raw_parts(ten_part, perm, reverse_declarations=True),
+            external_blockers=("OPS-1",),
+        )
+        assert defects == ()
+        assert edges == base_edges
+        assert _ordered_signature(ordered) == base_sig
+
+    doubled = ten_part + tuple(
+        _raw_part(
+            part.source_part_index + 10,
+            part.title,
+            depends_on_parts=tuple(dep + 10 for dep in part.depends_on_parts),
+        )
+        for part in ten_part
+    )
+    dbl_parts, dbl_edges, dbl_defects = order_linear_split_parts(doubled)
+    assert dbl_defects == ()
+    dbl_sig = _ordered_signature(dbl_parts)
+    dbl_perm = (11, 10, 12, 13, 14, 15, 16, 17, 18, 19, 1, 0, 5, 4, 3, 2, 7, 6, 9, 8)
+    dbl_ordered, dbl_perm_edges, dbl_perm_defects = order_linear_split_parts(_permute_raw_parts(doubled, dbl_perm))
+    assert dbl_perm_defects == ()
+    assert dbl_perm_edges == dbl_edges
+    assert _ordered_signature(dbl_ordered) == dbl_sig
+
+    pairs = tuple(
+        part
+        for idx in range(12)
+        for part in (
+            _raw_part(2 * idx + 1, "Setup"),
+            _raw_part(2 * idx + 2, "Build", depends_on_parts=(2 * idx + 1,)),
+        )
+    )
+    pair_parts, pair_edges, pair_defects = order_linear_split_parts(pairs)
+    assert pair_defects == ()
+    rev_parts, rev_edges, rev_defects = order_linear_split_parts(
+        _permute_raw_parts(pairs, tuple(reversed(range(len(pairs)))))
+    )
+    assert rev_defects == ()
+    assert rev_edges == pair_edges
+    assert _ordered_signature(rev_parts) == _ordered_signature(pair_parts)
+
+
+def test_native_blocker_edges_are_exact():
+    parts = (
+        _raw_part(1, "Root", external_blockers=("EXT-1",)),
+        _raw_part(2, "Branch B", depends_on_parts=(1,), external_blockers=("EXT-2",)),
+        _raw_part(3, "Branch A", depends_on_parts=(1,)),
+        _raw_part(4, "Merge", depends_on_parts=(1, 2, 3), external_blockers=("EXT-1", "OWN-5")),
+    )
+    ordered, edges, defects = order_linear_split_parts(parts, external_blockers=("EXT-1", "TOP-9"))
+    assert defects == ()
+    assert [(op.order, op.part_id, op.part.title, op.blocked_by_parts, op.external_blockers) for op in ordered] == [
+        (1, "part-1", "Root", (), ("EXT-1", "TOP-9")),
+        (2, "part-2", "Branch A", ("part-1",), ("EXT-1", "TOP-9")),
+        (3, "part-3", "Branch B", ("part-1",), ("EXT-1", "EXT-2", "TOP-9")),
+        (4, "part-4", "Merge", ("part-1", "part-2", "part-3"), ("EXT-1", "OWN-5", "TOP-9")),
+    ]
+    assert edges == (
+        NativeBlockerEdge(None, "EXT-1", "part-1"),
+        NativeBlockerEdge(None, "TOP-9", "part-1"),
+        NativeBlockerEdge("part-1", None, "part-2"),
+        NativeBlockerEdge(None, "EXT-1", "part-2"),
+        NativeBlockerEdge(None, "TOP-9", "part-2"),
+        NativeBlockerEdge("part-1", None, "part-3"),
+        NativeBlockerEdge(None, "EXT-1", "part-3"),
+        NativeBlockerEdge(None, "EXT-2", "part-3"),
+        NativeBlockerEdge(None, "TOP-9", "part-3"),
+        NativeBlockerEdge("part-1", None, "part-4"),
+        NativeBlockerEdge("part-2", None, "part-4"),
+        NativeBlockerEdge("part-3", None, "part-4"),
+        NativeBlockerEdge(None, "EXT-1", "part-4"),
+        NativeBlockerEdge(None, "OWN-5", "part-4"),
+        NativeBlockerEdge(None, "TOP-9", "part-4"),
+    )
+
+    for op in ordered:
+        child = LinearChildSpec(
+            order=op.order,
+            part_id=op.part_id,
+            source_part_index=op.part.source_part_index,
+            title=op.part.title,
+            body="",
+            risk="low",
+            estimate=op.part.estimate,
+            project_id=None,
+            team_id=None,
+            assignee_id=None,
+            target_branch=None,
+            blocked_by_parts=op.blocked_by_parts,
+            external_blockers=op.external_blockers,
+        )
+        body = render_linear_child_body(
+            child,
+            source_key="ENG-100",
+            goal=f"Deliver {op.part.title}.",
+            criteria=op.part.criteria,
+        )
+        assert "Depends on:" in body
+
+
+@pytest.mark.parametrize(
+    "parts, expected_message",
+    [
+        (
+            (
+                _raw_part(1, "A", depends_on_parts=(2,)),
+                _raw_part(2, "B", depends_on_parts=(1,)),
+            ),
+            "parts 1 and 2 form a dependency cycle",
+        ),
+        (
+            (
+                _raw_part(1, "Cycle A", depends_on_parts=(4,)),
+                _raw_part(2, "Independent"),
+                _raw_part(3, "Cycle B", depends_on_parts=(1,)),
+                _raw_part(4, "Cycle C", depends_on_parts=(3,)),
+                _raw_part(5, "Downstream of cycle", depends_on_parts=(4,)),
+            ),
+            "parts 1, 3 and 4 form a dependency cycle",
+        ),
+        (
+            (
+                _raw_part(1, "Upstream"),
+                _raw_part(2, "Cycle A", depends_on_parts=(1, 3)),
+                _raw_part(3, "Cycle B", depends_on_parts=(2,)),
+                _raw_part(4, "Downstream hop 1", depends_on_parts=(3,)),
+                _raw_part(5, "Downstream hop 2", depends_on_parts=(4,)),
+            ),
+            "parts 2 and 3 form a dependency cycle",
+        ),
+    ],
+    ids=[
+        "two-cycle",
+        "three-cycle-prunes-independent-and-downstream",
+        "cycle-prunes-upstream-and-multihop-downstream",
+    ],
+)
+def test_order_reports_dependency_cycle(parts, expected_message):
+    ordered, edges, defects = order_linear_split_parts(parts)
+    assert ordered == ()
+    assert edges == ()
+    assert defects == (SplitDefect("dependency-cycle", expected_message, part_id=None, field="depends_on"),)
+
+
+@pytest.mark.parametrize(
+    "parts, external_blockers, exc_type",
+    [
+        ("not-parts", (), TypeError),
+        (("not-a-part",), (), TypeError),
+        ((_raw_part(1, "A"), _raw_part(1, "B")), (), ValueError),
+        ((_raw_part(1, "A", depends_on_parts=(2,)),), (), ValueError),
+        ((_raw_part(1, "A"),), "ABC-1", TypeError),
+        ((_raw_part(1, "A"),), (123,), TypeError),
+    ],
+    ids=[
+        "parts-bare-string",
+        "non-raw-split-part-item",
+        "duplicate-source-part-index",
+        "unknown-dependency-index",
+        "external-blockers-bare-string",
+        "external-blockers-non-string-item",
+    ],
+)
+def test_order_rejects_invalid_input(parts, external_blockers, exc_type):
+    with pytest.raises(exc_type):
+        order_linear_split_parts(parts, external_blockers=external_blockers)
+
+
+@pytest.mark.parametrize("bad_key", ["", "abc-1", "ABC-0", "#12", "ABC-1 "])
+def test_order_reports_invalid_external_blocker_defect(bad_key):
+    parts = (_raw_part(1, "A"), _raw_part(2, "B", depends_on_parts=(1,)))
+    ordered, edges, defects = order_linear_split_parts(parts, external_blockers=("EXT-1", bad_key))
+    assert ordered == ()
+    assert edges == ()
+    assert [(d.code, d.field, d.part_id) for d in defects] == [
+        ("invalid-external-blocker", "external_blockers", None)
+    ]
+
+
+def test_order_sorts_part_ids_numerically_past_nine():
+    parts = tuple(
+        _raw_part(i, f"P{i:02d}", depends_on_parts=(tuple(range(1, 11)) if i == 11 else ()))
+        for i in range(1, 12)
+    )
+    ordered, edges, defects = order_linear_split_parts(parts)
+    assert defects == ()
+    assert ordered[-1].part_id == "part-11"
+    assert ordered[-1].blocked_by_parts == tuple(f"part-{i}" for i in range(1, 11))
+    assert [edge.blocker_part_id for edge in edges] == [f"part-{i}" for i in range(1, 11)]
+
+
+def test_order_deduplicates_repeated_deps_and_accepts_iterators():
+    parts = [_raw_part(1, "A"), _raw_part(2, "B", depends_on_parts=(1, 1))]
+    ordered, edges, defects = order_linear_split_parts(iter(parts), external_blockers=iter(["EXT-1", "EXT-1"]))
+    assert defects == ()
+    assert ordered[1].blocked_by_parts == ("part-1",)
+    assert ordered[1].external_blockers == ("EXT-1",)
+    assert edges == (
+        NativeBlockerEdge(None, "EXT-1", "part-1"),
+        NativeBlockerEdge("part-1", None, "part-2"),
+        NativeBlockerEdge(None, "EXT-1", "part-2"),
+    )
+
+
+def test_order_reports_both_invalid_external_blocker_and_cycle_together():
+    parts = (_raw_part(1, "A", depends_on_parts=(2,)), _raw_part(2, "B", depends_on_parts=(1,)))
+    ordered, edges, defects = order_linear_split_parts(parts, external_blockers=("#12",))
+    assert ordered == ()
+    assert edges == ()
+    assert [(d.code, d.field, d.part_id) for d in defects] == [
+        ("invalid-external-blocker", "external_blockers", None),
+        ("dependency-cycle", "depends_on", None),
+    ]
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -1750,12 +2711,25 @@ def test_module_is_pure():
         "typing",
         "lib.feeder.template",
         "lib.feeder_gates",
+        "lib.followups",
+        "lib.handoff",
         "lib.split_coverage",
     }
     allowed_symbols = {
         "dataclasses": {"asdict", "dataclass"},
         "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
-        "lib.feeder_gates": {"parse_gate_lines"},
+        "lib.feeder_gates": {"github_refs", "parse_gate_lines", "unfenced_lines"},
+        "lib.followups": {
+            "HEADING",
+            "split_bounds",
+            "split_criteria",
+            "split_design_ref_field",
+            "split_goal",
+            "split_risk",
+            "split_scope",
+            "split_touches",
+        },
+        "lib.handoff": {"plan_estimate"},
         "lib.split_coverage": {"Claim", "CoverageReport", "Deferral"},
         "types": {"MappingProxyType"},
     }

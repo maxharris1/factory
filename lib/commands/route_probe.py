@@ -38,6 +38,42 @@ Classification = Literal[
 Freshness = Literal["fresh", "stale", "unknown"]
 PollerHealth = Literal["ok", "late", "stale", "unknown", "none"]
 RemoteAvailability = Literal["available", "auth_gated", "stale", "unavailable", "unverified"]
+LocalHealth = Literal["fresh", "stale", "auth_gated", "unavailable", "unverified"]
+Diagnosis = Literal[
+    "both_vantages_healthy",
+    "remote_only_healthy",
+    "remote_503_local_auth_challenge",
+    "remote_503_local_stale_health",
+    "remote_503_local_fresh",
+    "remote_503_local_unverified",
+    "remote_timeout_local_auth_challenge",
+    "remote_tls_error_local_auth_challenge",
+    "remote_unavailable_local_auth_challenge",
+    "remote_unavailable_local_stale_health",
+    "remote_unavailable_local_fresh",
+    "remote_unavailable_local_unavailable",
+    "remote_unavailable_local_unverified",
+    "stale_health",
+    "remote_healthy_local_auth_challenge",
+    "remote_healthy_local_degraded",
+    "remote_auth_gated",
+    "remote_auth_gated_local_unavailable",
+    "local_auth_only_remote_unverified",
+    "local_only_unavailable_remote_unverified",
+    "local_only_remote_unverified",
+    "both_vantages_unverified",
+    "remote_unverified",
+]
+NextAction = Literal[
+    "none",
+    "use_authenticated_fallback",
+    "use_authenticated_fallback_and_inspect_proxy",
+    "stop_do_not_resubmit_use_authenticated_fallback",
+    "stop_do_not_resubmit_inspect_host",
+    "probe_remote_or_use_authenticated_fallback",
+    "inspect_tls_or_proxy_config",
+    "inspect_local_service",
+]
 
 STALE_AFTER_SECONDS = 180
 FUTURE_SKEW_SECONDS = 30
@@ -122,6 +158,14 @@ class ProbeResult:
     freshness: Freshness = "unknown"
     freshness_age_seconds: int | None = None
     poller_health: PollerHealth = "none"
+
+
+@dataclass(frozen=True)
+class PairDiagnosis:
+    remote_availability: RemoteAvailability
+    local_health: LocalHealth
+    diagnosis: Diagnosis
+    next_action: NextAction
 
 
 def _ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -445,6 +489,138 @@ def remote_availability(results: Sequence[ProbeResult]) -> RemoteAvailability:
     return "stale" if freshness == "stale" else "unverified"
 
 
+_NEXT_ACTIONS: dict[Diagnosis, NextAction] = {
+    "both_vantages_healthy": "none",
+    "remote_only_healthy": "none",
+    "remote_503_local_auth_challenge": "stop_do_not_resubmit_use_authenticated_fallback",
+    "remote_503_local_stale_health": "stop_do_not_resubmit_inspect_host",
+    "remote_503_local_fresh": "use_authenticated_fallback_and_inspect_proxy",
+    "remote_503_local_unverified": "stop_do_not_resubmit_use_authenticated_fallback",
+    "remote_timeout_local_auth_challenge": "stop_do_not_resubmit_use_authenticated_fallback",
+    "remote_tls_error_local_auth_challenge": "inspect_tls_or_proxy_config",
+    "remote_unavailable_local_auth_challenge": "stop_do_not_resubmit_use_authenticated_fallback",
+    "remote_unavailable_local_stale_health": "stop_do_not_resubmit_inspect_host",
+    "remote_unavailable_local_fresh": "use_authenticated_fallback_and_inspect_proxy",
+    "remote_unavailable_local_unavailable": "stop_do_not_resubmit_inspect_host",
+    "remote_unavailable_local_unverified": "stop_do_not_resubmit_use_authenticated_fallback",
+    "stale_health": "stop_do_not_resubmit_inspect_host",
+    "remote_healthy_local_auth_challenge": "use_authenticated_fallback",
+    "remote_healthy_local_degraded": "inspect_local_service",
+    "remote_auth_gated": "use_authenticated_fallback",
+    "remote_auth_gated_local_unavailable": "inspect_local_service",
+    "local_auth_only_remote_unverified": "probe_remote_or_use_authenticated_fallback",
+    "local_only_unavailable_remote_unverified": "stop_do_not_resubmit_inspect_host",
+    "local_only_remote_unverified": "probe_remote_or_use_authenticated_fallback",
+    "both_vantages_unverified": "stop_do_not_resubmit_use_authenticated_fallback",
+    "remote_unverified": "stop_do_not_resubmit_use_authenticated_fallback",
+}
+
+
+def _local_health(local: ProbeResult | None) -> LocalHealth:
+    if local is None:
+        return "unverified"
+    if local.outcome == "auth_challenge":
+        return "auth_gated"
+    if local.outcome != "valid_read":
+        return "unavailable"
+    if local.freshness == "fresh":
+        return "fresh"
+    return "stale" if local.freshness == "stale" else "unverified"
+
+
+def _pair_diagnosis(
+    availability: RemoteAvailability,
+    remote: ProbeResult | None,
+    local_health: LocalHealth,
+    local: ProbeResult | None,
+) -> Diagnosis:
+    if availability == "unavailable":
+        if local_health == "unavailable":
+            return "remote_unavailable_local_unavailable"
+        outcome = remote.outcome if remote is not None else None
+        if local_health == "auth_gated":
+            if outcome == "service_unavailable":
+                return "remote_503_local_auth_challenge"
+            if outcome == "timeout":
+                return "remote_timeout_local_auth_challenge"
+            if outcome == "tls_error":
+                return "remote_tls_error_local_auth_challenge"
+            return "remote_unavailable_local_auth_challenge"
+        if local_health == "stale":
+            return (
+                "remote_503_local_stale_health"
+                if outcome == "service_unavailable"
+                else "remote_unavailable_local_stale_health"
+            )
+        if local_health == "fresh":
+            return (
+                "remote_503_local_fresh"
+                if outcome == "service_unavailable"
+                else "remote_unavailable_local_fresh"
+            )
+        return (
+            "remote_503_local_unverified"
+            if outcome == "service_unavailable"
+            else "remote_unavailable_local_unverified"
+        )
+
+    if availability == "stale" or local_health == "stale":
+        return "stale_health"
+
+    if availability == "available":
+        if local is None:
+            return "remote_only_healthy"
+        if local_health == "fresh":
+            return "both_vantages_healthy"
+        if local_health == "auth_gated":
+            return "remote_healthy_local_auth_challenge"
+        return "remote_healthy_local_degraded"
+
+    if availability == "auth_gated":
+        if local_health == "unavailable":
+            return "remote_auth_gated_local_unavailable"
+        return "remote_auth_gated"
+
+    if local_health == "auth_gated":
+        return "local_auth_only_remote_unverified"
+    if local_health == "unavailable":
+        return "local_only_unavailable_remote_unverified"
+    if local_health == "fresh":
+        return "local_only_remote_unverified"
+    if remote is not None and local is None:
+        return "remote_unverified"
+    return "both_vantages_unverified"
+
+
+def diagnose_pair(results: Sequence[ProbeResult]) -> PairDiagnosis:
+    if isinstance(results, (str, bytes)):
+        raise ProbeRefusal("internal")
+    try:
+        items = tuple(results)
+    except TypeError:
+        raise ProbeRefusal("internal") from None
+    by_vantage: dict[Vantage, ProbeResult] = {}
+    for result in items:
+        if (
+            not isinstance(result, ProbeResult)
+            or result.vantage not in _VANTAGES
+            or result.vantage in by_vantage
+            or result.outcome not in get_args(Classification)
+            or result.freshness not in get_args(Freshness)
+        ):
+            raise ProbeRefusal("internal")
+        by_vantage[result.vantage] = result
+
+    availability = remote_availability(items)
+    if availability not in get_args(RemoteAvailability):
+        raise ProbeRefusal("internal")
+    remote = by_vantage.get("remote")
+    local = by_vantage.get("local")
+    local_health = _local_health(local)
+    diagnosis = _pair_diagnosis(availability, remote, local_health, local)
+    return PairDiagnosis(availability, local_health, diagnosis, _NEXT_ACTIONS[diagnosis])
+
+
 class _SafeParser(argparse.ArgumentParser):
     """argparse's own message would echo the argument it refuses."""
 
@@ -485,14 +661,25 @@ _FIELDS: dict[str, Callable[[object], bool]] = {
 }
 
 
-def _render(results: Sequence[ProbeResult], availability: RemoteAvailability, as_json: bool) -> str:
+_PAIR_FIELDS: dict[str, Callable[[object], bool]] = {
+    "remote_availability": lambda value: value in get_args(RemoteAvailability),
+    "local_health": lambda value: value in get_args(LocalHealth),
+    "diagnosis": lambda value: value in get_args(Diagnosis),
+    "next_action": lambda value: value in get_args(NextAction),
+}
+
+
+def _render(results: Sequence[ProbeResult], pair: PairDiagnosis, as_json: bool) -> str:
     rows = [{name: getattr(result, name) for name in _FIELDS} for result in results]
     bounded = all(_FIELDS[name](value) for row in rows for name, value in row.items())
-    if not bounded or availability not in get_args(RemoteAvailability):
+    if not bounded or not isinstance(pair, PairDiagnosis):
         raise ProbeRefusal("internal")
-    summary = {"remote_availability": availability, "stale_after_seconds": STALE_AFTER_SECONDS}
+    pair_values = {name: getattr(pair, name) for name in _PAIR_FIELDS}
+    if not all(_PAIR_FIELDS[name](value) for name, value in pair_values.items()):
+        raise ProbeRefusal("internal")
+    summary = {**pair_values, "stale_after_seconds": STALE_AFTER_SECONDS}
     if as_json:
-        return json.dumps({"schema": "factory-route-probe/v2", "probes": rows, **summary}, sort_keys=True) + "\n"
+        return json.dumps({"schema": "factory-route-probe/v3", "probes": rows, **summary}, sort_keys=True) + "\n"
     return "".join(
         " ".join(f"{name}={'none' if value is None else value}" for name, value in line.items()) + "\n"
         for line in (*rows, summary)
@@ -518,10 +705,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             args = _parser().parse_args(argv)
             origins = _origins(config=args.config, orch=args.orch, http_env=args.http_env)
             results = [classify(fetch(origin, timeout=_TIMEOUT)) for origin in origins]
-            availability = remote_availability(results)
-            _write(_render(results, availability, args.json))
+            pair = diagnose_pair(results)
+            _write(_render(results, pair, args.json))
         all_fresh = all((result.outcome, result.freshness) == ("valid_read", "fresh") for result in results)
-        return 0 if availability == "available" and all_fresh else 1
+        return 0 if pair.remote_availability == "available" and all_fresh else 1
     except ProbeRefusal as refusal:
         label = str(refusal) if str(refusal) in _LABELS else "internal"
     except KeyboardInterrupt:
