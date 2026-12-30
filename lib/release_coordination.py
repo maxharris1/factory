@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
-from typing import ClassVar, Literal, cast, get_args
+from typing import ClassVar, Literal, Protocol, cast, get_args
 
 from lib.artifact_store import scan_public_text
 from lib.contract_packet import PacketRefused, PrivateEvidenceRecord, check_binding
@@ -34,6 +34,8 @@ NativeRuleReasonCode = Literal[
 ]
 PreviewReasonCode = CoordinationReasonCode | DependencyReasonCode | BlockerReasonCode | NativeRuleReasonCode
 PREVIEW_REASON_CODES = frozenset(code for codes in get_args(PreviewReasonCode) for code in get_args(codes))
+IntakeAction = Literal["open_branch", "open_draft_pr", "post_brief", "post_go"]
+IntakeReasonCode = Literal["preview-mismatch", "preview-waits", "changed-since-preview"]
 _NOT_ATOMIC = "Each tracker is written separately; no cross-service write is atomic."
 _TICKET_KEY = {"linear": re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*"), "github": re.compile(r"[1-9][0-9]*")}
 _STALE_PIN_CODES = frozenset({"stale-read", "stale-evidence", "moved-head", "moved-base"})
@@ -142,6 +144,31 @@ class ReleasePreview:
     atomic: ClassVar[Literal[False]] = False
 
 
+@dataclass(frozen=True)
+class IntakeRequest:
+    tracker: Tracker
+    repo: str = field(repr=False)
+    key: str = field(repr=False)
+    action: IntakeAction
+    branch: str = field(repr=False)
+    body: str | None = field(repr=False)
+
+
+class IntakePort(Protocol):
+    def submit(self, request: IntakeRequest) -> None: ...
+
+
+@dataclass(frozen=True)
+class IntakeResult:
+    tracker: Tracker
+    action: IntakeAction
+    reasons: tuple[IntakeReasonCode | PreviewReasonCode, ...]
+
+    @property
+    def status(self) -> Literal["applied", "refused"]:
+        return "refused" if self.reasons else "applied"
+
+
 def side_consumer_id(ref: Ref) -> str:
     """The consumer a side's private record must name, so a record never binds the other side."""
     return f"{ref.tracker}:{_normalized(ref.repo) or ref.repo.lower()}:{ref.key}"
@@ -152,10 +179,31 @@ def preview_release(pair: ReleasePair, *, statuses: Mapping[Ref, RefStatus], now
     linear, github = (
         _preview_side(side, pair.blocker, pair.authorized, statuses, now) for side in (pair.linear, pair.github)
     )
-    return ReleasePreview(linear, github, _digest({
-        "blocker": asdict(pair.blocker), "authorized": pair.authorized,
-        "linear": linear.fingerprint, "github": github.fingerprint,
-    }))
+    return ReleasePreview(linear, github, _pair_fingerprint(pair.blocker, pair.authorized, linear, github))
+
+
+def intake_side(
+    fresh: ReleasePair, tracker: Tracker, action: IntakeAction, *,
+    preview: ReleasePreview, statuses: Mapping[Ref, RefStatus], now: float, port: IntakePort,
+) -> IntakeResult:
+    """Submit one action for one side if it still matches the authorized preview. Call again for each action."""
+    if tracker not in get_args(Tracker) or action not in get_args(IntakeAction):
+        raise ValueError("intake names a tracker or action outside its vocabulary")
+    side: ReleaseSide = getattr(fresh, tracker)
+    shown: SidePreview = getattr(preview, tracker)
+    current = _preview_side(side, fresh.blocker, fresh.authorized, statuses, now)
+
+    reasons: list[IntakeReasonCode | PreviewReasonCode] = []
+    if preview.fingerprint != _pair_fingerprint(fresh.blocker, True, preview.linear, preview.github):
+        reasons.append("preview-mismatch")
+    if shown.status == "waits":
+        reasons.append("preview-waits")
+    if shown.fingerprint != current.fingerprint:
+        reasons.append("changed-since-preview")
+    reasons.extend(current.reasons)
+    if not reasons:
+        port.submit(_intake_request(side, action))
+    return IntakeResult(tracker, action, tuple(reasons))
 
 
 def render_preview(preview: ReleasePreview) -> str:
@@ -168,6 +216,21 @@ def render_preview(preview: ReleasePreview) -> str:
     text = "\n".join((*lines, _NOT_ATOMIC, ""))
     scan_public_text(text, field_name="release preview")
     return text
+
+
+def _intake_request(side: ReleaseSide, action: IntakeAction) -> IntakeRequest:
+    consumer = side.consumer
+    ticket = f"#{consumer.key}" if consumer.tracker == "github" else consumer.key
+    bodies: dict[IntakeAction, str] = {
+        "open_draft_pr": f"Fixes {ticket}\n",
+        "post_brief": f"Brief: {ticket} is ready for work.\n",
+        "post_go": f"Go: start work on {ticket}.\n",
+    }
+    body = bodies.get(action)
+    if body is not None:
+        scan_public_text(body, field_name="intake body")
+    branch = side.receipt.branch or _github_branch(side)
+    return IntakeRequest(consumer.tracker, consumer.repo, consumer.key, action, branch, body)
 
 
 def _preview_side(
@@ -269,6 +332,13 @@ def _side_fingerprint(side: ReleaseSide, pin: VerifiedDependencyResult | None) -
             None if intake is None else [intake.label, intake.linear_state],
             None if takers is None else sorted(takers),
         ],
+    })
+
+
+def _pair_fingerprint(blocker: Ref, authorized: bool, linear: SidePreview, github: SidePreview) -> str:
+    return _digest({
+        "blocker": asdict(blocker), "authorized": authorized,
+        "linear": linear.fingerprint, "github": github.fingerprint,
     })
 
 

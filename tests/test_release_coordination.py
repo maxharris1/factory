@@ -16,8 +16,9 @@ from lib.feeder.template import IntakeIssue
 from lib.feeder_gates import Progress, Ref, RefStatus
 from lib.orch_yml import Intake, OrchConfig, Project
 from lib.release_coordination import (
-    COORDINATION_REASON_CODES, CoordinationReasonCode, CoordinationRefused, ReleasePair, ReleaseSide, SidePreview,
-    TrustedSource, check_side_source, preview_release, render_preview, side_consumer_id, trusted_source,
+    COORDINATION_REASON_CODES, CoordinationReasonCode, CoordinationRefused, IntakeAction, IntakeRequest, ReleasePair,
+    ReleaseSide, SidePreview, TrustedSource, check_side_source, intake_side, preview_release, render_preview,
+    side_consumer_id, trusted_source,
 )
 from lib.verified_dependency import evaluate_verified_dependency, verify_review_target
 from tests.test_verified_dependency import GOOD, NOW, POLICY, PR, READ, TRACKER
@@ -477,3 +478,197 @@ def test_fingerprint_changes_with_each_bound_input():
     assert unauthorized.linear.fingerprint == base.linear.fingerprint
     assert unauthorized.fingerprint != base.fingerprint
     assert base.linear.fingerprint != base.github.fingerprint
+
+
+ACTIONS = get_args(IntakeAction)
+OTHER = {"linear": "github", "github": "linear"}
+
+
+class RecordingPort:
+    def __init__(self):
+        self.requests = []
+
+    def submit(self, request):
+        self.requests.append(request)
+
+
+def run_intake(shown, tracker, actions=ACTIONS, *, authorized=True, statuses=STATUSES, **sides):
+    port = RecordingPort()
+    fresh = ReleasePair(**{**SIDES, **sides}, blocker=BLOCKER, authorized=authorized)
+    results = [
+        intake_side(fresh, tracker, action, preview=shown, statuses=statuses, now=NOW, port=port)
+        for action in actions
+    ]
+    assert [(result.tracker, result.action) for result in results] == [(tracker, action) for action in actions]
+    assert [result.action for result in results if result.status == "applied"] == [
+        request.action for request in port.requests
+    ]
+    (reasons,) = {result.reasons for result in results}
+    assert {result.status for result in results} == {"refused" if reasons else "applied"}
+    return reasons, port.requests
+
+
+APPLIED = {tracker: run_intake(preview(), tracker) for tracker in SIDES}
+
+
+def test_clean_pair_applies_each_action_once_per_side():
+    for tracker, branch in (("linear", LINEAR.receipt.branch), ("github", "factory/issue-731")):
+        consumer = SIDES[tracker].consumer
+        reasons, requests = APPLIED[tracker]
+        assert reasons == ()
+        assert [request.action for request in requests] == ["open_branch", "open_draft_pr", "post_brief", "post_go"]
+        assert {(r.tracker, r.repo, r.key, r.branch) for r in requests} == {
+            (tracker, consumer.repo, consumer.key, branch),
+        }
+
+
+def test_different_repo_identical_sha_blocks_only_that_side(caplog, capsys):
+    caplog.set_level(logging.DEBUG)
+    for tracker, own in SIDES.items():
+        changed = with_record(tracker, source_repo=OTHER_REPO)
+        assert changed.record.source_revision == own.record.source_revision == PR.head_sha
+        check_binding(
+            changed.record, PACKET, EVIDENCE, source_revision=PR.head_sha, consumer=side_consumer_id(own.consumer),
+        )
+        for shown, first in (
+            (preview(), "changed-since-preview"), (preview(**{tracker: changed}), "preview-waits"),
+        ):
+            assert run_intake(shown, tracker, **{tracker: changed}) == ((first, "source-mismatch"), [])
+            assert run_intake(shown, OTHER[tracker], **{tracker: changed}) == APPLIED[OTHER[tracker]]
+
+        fresh = ReleasePair(**{**SIDES, tracker: changed}, blocker=BLOCKER, authorized=True)
+        result = intake_side(
+            fresh, tracker, "open_branch", preview=preview(), statuses=STATUSES, now=NOW, port=RecordingPort(),
+        )
+        assert result.status == "refused"
+        for surface in (repr(result), caplog.text):
+            assert not [word for word in (OTHER_REPO, PR.repo, PR.head_sha) if word in surface]
+    assert capsys.readouterr() == ("", "")
+
+
+CHANGES_AFTER_PREVIEW = [
+    *(
+        case for tracker, own in SIDES.items() for case in (
+            (tracker, with_record(tracker, source_repo=OTHER_REPO), ("source-mismatch",)),
+            (tracker, replace(own, policy=replace(POLICY, expected_source_sha="c" * 40)), (
+                "blocker-open", "moved-head", "pin-stale",
+            )),
+            (tracker, with_receipt(tracker, title="changed"), ()),
+        )
+    ),
+    ("linear", with_receipt("linear", branch="sent-11-renamed"), ()),
+    ("github", with_receipt("github", labels=("bug",)), ("missing-intake-label",)),
+]
+
+
+@pytest.mark.parametrize("tracker,changed,fresh_reasons", CHANGES_AFTER_PREVIEW)
+def test_change_between_preview_and_intake_blocks_affected_side(tracker, changed, fresh_reasons):
+    shown, other = preview(), OTHER[tracker]
+    for name in SIDES:
+        assert run_intake(shown, name, ACTIONS[:1]) == ((), APPLIED[name][1][:1])
+
+    refused = ("changed-since-preview", *fresh_reasons)
+    assert run_intake(shown, tracker, ACTIONS[1:], **{tracker: changed}) == (refused, [])
+    assert run_intake(shown, other, ACTIONS[1:], **{tracker: changed}) == ((), APPLIED[other][1][1:])
+
+
+@pytest.mark.parametrize("tracker", SIDES)
+def test_blocker_status_is_read_again_at_intake(tracker):
+    waiting = {tracker: with_blocker(tracker, 1)}
+    blocker = Ref("github", "private-sentinel/upstream", "1")
+    done, reopened = ({**STATUSES, blocker: RefStatus(progress)} for progress in (Progress.DONE, Progress.OPEN))
+    shown = preview(**waiting, statuses=done)
+    assert run_intake(shown, tracker, statuses=done, **waiting) == APPLIED[tracker]
+    assert run_intake(shown, tracker, statuses=reopened, **waiting) == (("blocker-open",), [])
+    assert run_intake(shown, OTHER[tracker], statuses=reopened, **waiting) == APPLIED[OTHER[tracker]]
+
+    held = preview(**waiting, statuses=reopened)
+    assert run_intake(held, tracker, statuses=done, **waiting) == (("preview-waits",), [])
+
+
+@pytest.mark.parametrize("tracker,changed,native", [
+    *((name, with_receipt(name, applied_by="intruder-sentinel"), "untrusted-actor") for name in SIDES),
+    ("linear", replace(
+        with_receipt("linear", linear_project="other-project-sentinel"),
+        project=replace(LINEAR.project, intake=Intake(linear_state="Todo")),
+    ), "wrong-linear-project"),
+    *(
+        (name, with_receipt(name, assignee="other-sentinel", assignees=("other-sentinel",)), "disallowed-assignee")
+        for name in SIDES
+    ),
+    ("linear", with_receipt("linear", branch="sent-99-other"), "invalid-branch"),
+    ("github", with_receipt("github", branch="factory/issue-732"), "invalid-branch"),
+    ("github", with_receipt("github", labels=("bug",)), "missing-intake-label"),
+])
+def test_native_rules_refuse_untrusted_actor_wrong_project_assignee_branch_label(tracker, changed, native):
+    for shown, first in ((preview(), "changed-since-preview"), (preview(**{tracker: changed}), "preview-waits")):
+        assert run_intake(shown, tracker, **{tracker: changed}) == ((first, native), [])
+        assert run_intake(shown, OTHER[tracker], **{tracker: changed}) == APPLIED[OTHER[tracker]]
+
+
+def test_no_authority_delegation_across_sides():
+    shown = preview()
+    for tracker, own in SIDES.items():
+        other = OTHER[tracker]
+        for borrowed, reason in (
+            (with_receipt(tracker, applied_by=SIDES[other].receipt.applied_by), "untrusted-actor"),
+            (replace(own, record=SIDES[other].record), "binding-refused"),
+        ):
+            assert run_intake(shown, other, **{tracker: borrowed}) == APPLIED[other]
+            assert run_intake(shown, tracker, **{tracker: borrowed}) == (("changed-since-preview", reason), [])
+            assert run_intake(preview(**{tracker: borrowed}), tracker, **{tracker: borrowed}) == (
+                ("preview-waits", reason), [],
+            )
+
+        swapped = replace(getattr(shown, tracker), fingerprint=getattr(shown, other).fingerprint)
+        assert run_intake(replace(shown, **{tracker: swapped}), tracker) == (
+            ("preview-mismatch", "changed-since-preview"), [],
+        )
+        for unapproved in (False, 1):
+            assert run_intake(preview(authorized=unapproved), tracker) == (("preview-mismatch", "preview-waits"), [])
+            assert run_intake(shown, tracker, authorized=unapproved) == (("coordination-unauthorized",), [])
+
+        elsewhere = preview_release(
+            ReleasePair(LINEAR, GITHUB, replace(BLOCKER, key="TEAM-8"), True), statuses=STATUSES, now=NOW,
+        )
+        assert run_intake(elsewhere, tracker)[0][:1] == ("preview-mismatch",)
+        same_sides = replace(shown, fingerprint=elsewhere.fingerprint)
+        assert run_intake(same_sides, tracker) == (("preview-mismatch",), [])
+
+
+def test_intake_bodies_carry_no_cross_links():
+    def linked(tracker):
+        peer = SIDES[OTHER[tracker]]
+        links = f"{peer.consumer.key} {peer.receipt.url} {peer.consumer.repo} {BLOCKER.repo} {BLOCKER.key}"
+        return with_receipt(tracker, title=f"title {links}", body=f"See {links}")
+
+    sides = {tracker: linked(tracker) for tracker in SIDES}
+    shown = preview(**sides)
+    for tracker, ticket in (("linear", "SENT-11"), ("github", "#731")):
+        own, peer = sides[tracker], sides[OTHER[tracker]]
+        reasons, requests = run_intake(shown, tracker, **sides)
+        assert reasons == () and len(requests) == len(ACTIONS)
+        private = nested_text((peer.consumer, peer.receipt, peer.project, peer.record, BLOCKER)) | {
+            own.receipt.title, own.receipt.body, own.receipt.url, PR.repo, PR.head_sha,
+        }
+        private = {word.lower() for word in private if word.strip()} - WORDS_ALSO_IN_FIXED_VOCABULARY
+        assert {peer.consumer.key.lower(), peer.consumer.repo, peer.receipt.url, BLOCKER.key.lower()} <= private
+        for request in requests:
+            assert (request.tracker, request.repo, request.key) == (tracker, own.consumer.repo, own.consumer.key)
+            surface = "\n".join(nested_text(request)).lower()
+            assert not [word for word in private if word in surface]
+            assert repr(request) == f"IntakeRequest(tracker='{tracker}', action='{request.action}')"
+            if request.action == "open_branch":
+                assert request.body is None
+            else:
+                assert ticket in request.body
+                scan_public_text(request.body)
+
+
+def test_intake_refuses_values_outside_its_vocabulary():
+    port, pair = RecordingPort(), ReleasePair(LINEAR, GITHUB, BLOCKER, True)
+    for tracker, action in (("linear", "merge"), ("blocker", "open_branch"), ("both", "post_go"), ("github", None)):
+        with pytest.raises(ValueError, match="^intake names a tracker or action outside its vocabulary$"):
+            intake_side(pair, tracker, action, preview=preview(), statuses=STATUSES, now=NOW, port=port)
+    assert port.requests == []
+    assert {item.name for item in fields(IntakeRequest)} == {"tracker", "repo", "key", "action", "branch", "body"}
