@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import json
 import re
 from dataclasses import FrozenInstanceError, asdict, replace
@@ -11,7 +12,8 @@ from typing import NamedTuple
 
 import pytest
 
-from lib.factory_md import FactoryConfig, HoldConfig, QaConfig, QaLane
+from lib.dispatch.plan import PlanCoordinator
+from lib.factory_md import RECOMMENDED_MAX_DEPTH, FactoryConfig, HoldConfig, QaConfig, QaLane
 from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.followups import SplitPart, split_issue
@@ -39,9 +41,12 @@ from lib.linear_split import (
     _to_jsonable,
     canonical_target_policy,
     order_linear_split_parts,
+    over_size_summary,
     parse_linear_split_parts,
     proposal_fingerprint,
     render_linear_child_body,
+    source_revision_binding,
+    split_depths,
 )
 from lib.orch_yml import Intake, Project
 from lib.split_coverage import (
@@ -500,6 +505,11 @@ def test_collection_element_type_validation():
         _make_split_target(ancestry={"LIN-2": ("not-an-edge",)})
     with pytest.raises(TypeError):
         _make_split_target(ancestry={"LIN-2": LinearAncestryEdge("LIN-2", "LIN-1")})
+
+
+def test_ancestry_edge_must_match_key():
+    with pytest.raises(ValueError, match="LIN-9"):
+        _make_split_target(ancestry={"LIN-2": (LinearAncestryEdge("LIN-9", "LIN-1"),)})
 
 
 def test_ancestry_edge_validation():
@@ -2696,6 +2706,203 @@ def test_order_reports_both_invalid_external_blocker_and_cycle_together():
     ]
 
 
+DESCRIPTION = "## Goal\nShip café exports\n\n## Acceptance criteria\n- ac-1: Export a file\n- ac-2: Import a file\n"
+SPLIT_PARTS = "### A\n- ac-1: a\nEstimate: 40\nDeletions: 30\n### B\n- ac-1: b\nEstimate: 50\n"
+SPLIT_PLAN = f"## Plan\nEstimate: 500\nDeletions: 100\n\n## Proposed split\n{SPLIT_PARTS}"
+
+
+def _bind(description=DESCRIPTION, plan_text=SPLIT_PLAN, **kwargs):
+    return source_revision_binding(
+        _make_issue_snapshot(description=description), _make_plan_snapshot(plan_text=plan_text), **kwargs
+    )
+
+
+def _changed_fields(before, after):
+    return {name for name, value in asdict(before).items() if getattr(after, name) != value}
+
+
+def test_source_revision_binding_is_stable():
+    binding = _bind(exclusions=("No rollout",))
+    assert binding == _bind(exclusions=iter(["No rollout"]))
+    assert re.fullmatch(r"[0-9a-f]{16}", binding.intent_revision)
+    assert binding == SourceRevisionBinding(
+        repo="maxharris1/factory",
+        issue_id="issue-uuid-1",
+        identifier="LIN-10",
+        updated_at="2026-12-29T12:00:00Z",
+        description_sha256=hashlib.sha256(DESCRIPTION.encode("utf-8")).hexdigest(),
+        intent_revision=binding.intent_revision,
+        plan_comment_id="comment-1",
+        plan_sha256=hashlib.sha256(SPLIT_PLAN.encode("utf-8")).hexdigest(),
+        estimate=500,
+        deletions=100,
+    )
+
+
+@pytest.mark.parametrize(
+    "changed, fields",
+    [
+        ({"description": DESCRIPTION.replace("café", "cafe")}, {"description_sha256"}),
+        ({"description": DESCRIPTION.replace("\n", "\r\n")}, {"description_sha256"}),
+        ({"description": DESCRIPTION.replace("Import", "Delete")}, {"description_sha256", "intent_revision"}),
+        ({"plan_text": f"{SPLIT_PLAN}\n"}, {"plan_sha256"}),
+        ({"plan_text": SPLIT_PLAN.replace("500", "501")}, {"plan_sha256", "estimate"}),
+        ({"exclusions": ("No rollout",)}, {"intent_revision"}),
+    ],
+    ids=["description", "line-endings", "criteria", "plan", "plan-estimate", "exclusions"],
+)
+def test_source_revision_binding_tracks_each_input(changed, fields):
+    assert _changed_fields(_bind(), _bind(**changed)) == fields
+
+
+def test_source_revision_binding_tracks_criteria_past_the_evidence_text_limit():
+    criteria = "".join(f"- ac-{number}: {'x' * 1000}\n" for number in range(1, 31))
+    description = f"## Acceptance criteria\n{criteria}- ac-31: Export a file\n"
+    before, after = _bind(description), _bind(description.replace("Export", "Import"))
+    assert _changed_fields(before, after) == {"description_sha256", "intent_revision"}
+
+
+def test_source_revision_binding_rejects_a_bare_string_exclusion():
+    with pytest.raises(TypeError, match="exclusions"):
+        _bind(exclusions="No rollout")
+
+
+@pytest.mark.parametrize(
+    "plan_text, estimate, deletions",
+    [
+        ("Estimate: 500\nDeletions: 100\n", 500, 100),
+        (SPLIT_PLAN, 500, 100),
+        (f"## Proposed split\n{SPLIT_PARTS}", None, None),
+        (f"## Proposed split\n{SPLIT_PARTS}\n## Size\nEstimate: 500\n", None, None),
+        (f"```\nEstimate: 9\nDeletions: 8\n```\n{SPLIT_PLAN}", 500, 100),
+        (f"```\nEstimate: 9\nDeletions: 8\n```\n## Proposed split\n{SPLIT_PARTS}", None, None),
+        (f"```\n## Proposed split\n```\n{SPLIT_PLAN}", 500, 100),
+    ],
+    ids=["no-split", "parent", "parts-only", "after-split", "fenced-first", "fenced-only", "fenced-split"],
+)
+def test_source_revision_binding_sizes_only_the_unfenced_text_before_the_split(plan_text, estimate, deletions):
+    binding = _bind(plan_text=plan_text)
+    assert (binding.estimate, binding.deletions) == (estimate, deletions)
+
+
+@pytest.mark.parametrize(
+    "estimate, deletions, criteria_count, reason, over",
+    [
+        (188, None, 7, "estimate=188 x1.6=301 (line 300), criteria=7 (line 6)", True),
+        (188, None, 6, "estimate=188 x1.6=301 (line 300), criteria=6 (line 6)", True),
+        (187, None, 7, "estimate=187 x1.6=300 (line 300), criteria=7 (line 6)", True),
+        (187, None, 6, "estimate=187 x1.6=300 (line 300), criteria=6 (line 6)", False),
+        (300, 200, 6, "estimate=300 deletions=200 effective=120 x1.6=192 (line 300), criteria=6 (line 6)", False),
+        (500, 100, 6, "estimate=500 deletions=100 effective=410 x1.6=656 (line 300), criteria=6 (line 6)", True),
+        (188, 0, 0, "estimate=188 x1.6=301 (line 300), criteria=0 (line 6)", True),
+        (0, 5, 0, "estimate=0 x1.6=0 (line 300), criteria=0 (line 6)", False),
+    ],
+    ids=["both", "lines", "criteria", "fits", "deletions-fit", "deletions-over", "no-deletions", "zero"],
+)
+def test_over_size_summary_matches_the_dispatcher(monkeypatch, estimate, deletions, criteria_count, reason, over):
+    factory = _policy_factory()
+    monkeypatch.setattr("lib.dispatch.plan._criteria_texts", lambda ticket: ["criterion"] * criteria_count)
+    size = PlanCoordinator._plan_size(None, SimpleNamespace(factory=factory), estimate, deletions)
+    assert (size.reason, bool(size.stop)) == (reason, over)
+
+    result = over_size_summary(_make_revision_binding(estimate=estimate, deletions=deletions), criteria_count, factory)
+
+    if over:
+        assert result == (reason, ())
+    else:
+        assert result == (None, (SplitDefect("not-oversized", f"the plan fits: {reason}", field="estimate"),))
+
+
+def test_over_size_summary_needs_a_parent_estimate():
+    binding = _bind(plan_text=f"## Proposed split\n{SPLIT_PARTS}")
+    summary, defects = over_size_summary(binding, 99, _policy_factory())
+    assert summary is None
+    assert [(defect.code, defect.field) for defect in defects] == [("missing-estimate", "estimate")]
+
+
+@pytest.mark.parametrize("criteria_count, error", [(True, TypeError), ("7", TypeError), (-1, ValueError)])
+def test_over_size_summary_rejects_an_invalid_criteria_count(criteria_count, error):
+    with pytest.raises(error, match="criteria_count"):
+        over_size_summary(_make_revision_binding(estimate=500), criteria_count, _policy_factory())
+
+
+def _depth_target(*edges, split_max_depth=5):
+    ancestry = {}
+    for child, parent, kind in edges:
+        ancestry.setdefault(child, []).append(LinearAncestryEdge(child, parent, kind))
+    return _policy_target(factory=_policy_factory(split_max_depth=split_max_depth), ancestry=ancestry)
+
+
+@pytest.mark.parametrize("ancestry", [{}, {"LIN-3": ()}, {"LIN-2": (LinearAncestryEdge("LIN-2", "LIN-1"),)}])
+def test_split_depths_source_with_no_ancestry(ancestry):
+    assert split_depths("LIN-3", _policy_target(ancestry=ancestry)) == ((0, 1, 2), ())
+
+
+def test_split_depths_chain():
+    target = _depth_target(("LIN-3", "LIN-2", "split"), ("LIN-2", "LIN-1", "split"))
+    assert split_depths("LIN-3", target) == ((2, 3, 5), ())
+    assert split_depths("LIN-2", target) == ((1, 2, 5), ())
+
+
+def test_split_depths_diamond_longest_path_wins():
+    short, long = ("LIN-4", "LIN-1", "split"), ("LIN-4", "LIN-3", "split")
+    above = (("LIN-3", "LIN-2", "split"), ("LIN-2", "LIN-1", "split"))
+    assert split_depths("LIN-4", _depth_target(short, long, *above)) == ((3, 4, 5), ())
+    assert split_depths("LIN-4", _depth_target(long, short, *above)) == ((3, 4, 5), ())
+
+
+def test_split_depths_walks_followups_without_counting_them():
+    mixed = _depth_target(
+        ("LIN-4", "LIN-3", "split"), ("LIN-3", "LIN-2", "followup"), ("LIN-2", "LIN-1", "split")
+    )
+    assert split_depths("LIN-4", mixed) == ((2, 3, 5), ())
+    followups = _depth_target(("LIN-3", "LIN-2", "followup"), ("LIN-2", "LIN-1", "followup"))
+    assert split_depths("LIN-3", followups) == ((0, 1, 5), ())
+
+
+@pytest.mark.parametrize("configured, limit", [(None, RECOMMENDED_MAX_DEPTH), (3, 3), (0, 0)])
+def test_split_depths_max_depth_default_and_explicit(configured, limit):
+    target = _depth_target(("LIN-2", "LIN-1", "split"), split_max_depth=configured)
+    assert split_depths("LIN-2", target) == ((1, 2, limit), ())
+
+
+@pytest.mark.parametrize(
+    "source_key, target, exc_type",
+    [
+        ("LIN-2", _depth_target(split_max_depth="1"), TypeError),
+        ("LIN-2", _depth_target(split_max_depth=-1), ValueError),
+        ("LIN-2", object(), TypeError),
+        (" ", _depth_target(), ValueError),
+    ],
+    ids=["text-limit", "negative-limit", "not-a-target", "blank-source"],
+)
+def test_split_depths_rejects_invalid_input(source_key, target, exc_type):
+    with pytest.raises(exc_type):
+        split_depths(source_key, target)
+
+
+@pytest.mark.parametrize(
+    "edges, cycle",
+    [
+        ([("LIN-3", "LIN-2", "split"), ("LIN-2", "LIN-1", "split"), ("LIN-1", "LIN-2", "split")], {"LIN-1", "LIN-2"}),
+        ([("LIN-3", "LIN-3", "split")], {"LIN-3"}),
+        ([("LIN-3", "LIN-3", "followup")], {"LIN-3"}),
+    ],
+    ids=["cycle", "split-self-edge", "followup-self-edge"],
+)
+def test_split_depths_reports_an_ancestry_cycle(edges, cycle):
+    depths, defects = split_depths("LIN-3", _depth_target(*edges))
+    assert depths is None
+    assert [(defect.code, defect.field) for defect in defects] == [("ancestry-cycle", "ancestry")]
+    assert set(re.findall(r"LIN-\d+", defects[0].message)) == cycle
+    assert split_depths("LIN-3", _depth_target(*reversed(edges))) == (None, defects)
+
+
+def test_split_depths_ignores_a_cycle_the_source_cannot_reach():
+    target = _depth_target(("LIN-3", "LIN-2", "split"), ("LIN-8", "LIN-9", "split"), ("LIN-9", "LIN-8", "split"))
+    assert split_depths("LIN-3", target) == ((1, 2, 5), ())
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -2704,19 +2911,26 @@ def test_module_is_pure():
         "__future__",
         "collections.abc",
         "dataclasses",
+        "graphlib",
         "hashlib",
         "json",
         "re",
         "types",
         "typing",
+        "lib.evidence.criteria",
+        "lib.factory_md",
         "lib.feeder.template",
         "lib.feeder_gates",
         "lib.followups",
         "lib.handoff",
+        "lib.intent_snapshot",
         "lib.split_coverage",
     }
     allowed_symbols = {
         "dataclasses": {"asdict", "dataclass"},
+        "graphlib": {"CycleError", "TopologicalSorter"},
+        "lib.evidence.criteria": {"criteria_evidence"},
+        "lib.factory_md": {"RECOMMENDED_MAX_DEPTH", "effective_estimate", "padded_estimate", "padding_text"},
         "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
         "lib.feeder_gates": {"github_refs", "parse_gate_lines", "unfenced_lines"},
         "lib.followups": {
@@ -2729,7 +2943,8 @@ def test_module_is_pure():
             "split_scope",
             "split_touches",
         },
-        "lib.handoff": {"plan_estimate"},
+        "lib.handoff": {"plan_deletions", "plan_estimate"},
+        "lib.intent_snapshot": {"freeze"},
         "lib.split_coverage": {"Claim", "CoverageReport", "Deferral"},
         "types": {"MappingProxyType"},
     }
