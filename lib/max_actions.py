@@ -21,8 +21,8 @@ import re
 import secrets
 import sqlite3
 import stat
-from collections.abc import Collection, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, get_args
@@ -513,26 +513,32 @@ def _read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
 def ticket_action_context(
     connection: sqlite3.Connection, repo: str, ticket_id: str,
 ) -> TicketActionContext | None:
+    try:
+        return _read_action_context(connection, repo, ticket_id)
+    except sqlite3.Error:
+        return None
+
+
+def _read_action_context(
+    connection: sqlite3.Connection, repo: str, ticket_id: str,
+) -> TicketActionContext | None:
     from lib.write_gate import recorded_refusal
 
     key = (repo.casefold(), str(ticket_id))
-    try:
-        with _read_snapshot(connection):
-            rows = connection.execute(
-                "SELECT tracker FROM tracked_tickets WHERE repo = ? COLLATE NOCASE AND ticket_id = ?", key,
-            ).fetchall()
-            if len(rows) != 1 or recorded_refusal(connection, *key) is not None:
-                return None
-            tracker = rows[0][0]
-            default_pr = key[1] if tracker == "github" else None
-            source, pr = read_sources(connection).get(key, ("", default_pr))
-            channel = _action_channel(tracker, key[1], source, pr)
-            if channel is None:
-                return None
-            facts = wait_facts(connection)
-            found = _ticket_waits(connection, {key}, facts).get(key)
-    except sqlite3.Error:
-        return None
+    with _read_snapshot(connection):
+        rows = connection.execute(
+            "SELECT tracker FROM tracked_tickets WHERE repo = ? COLLATE NOCASE AND ticket_id = ?", key,
+        ).fetchall()
+        if len(rows) != 1 or recorded_refusal(connection, *key) is not None:
+            return None
+        tracker = rows[0][0]
+        default_pr = key[1] if tracker == "github" else None
+        source, pr = read_sources(connection).get(key, ("", default_pr))
+        channel = _action_channel(tracker, key[1], source, pr)
+        if channel is None:
+            return None
+        facts = wait_facts(connection)
+        found = _ticket_waits(connection, {key}, facts).get(key)
     if found is None:
         return None
     head_field = _ASKED_HEAD.get(found.wait.why) if found.wait else None
@@ -540,6 +546,213 @@ def ticket_action_context(
     if channel != "pr-backed" or not _HEAD.fullmatch(head or ""):
         head = None
     return TicketActionContext(*key, tracker, pr, channel, head, found)
+
+
+Submitted = Literal["submitted", "spooled", "not_submitted", "unknown"]
+Handled = Literal["handled", "not_handled", "unknown"]
+Pickup = Literal["queued", "picked_up", "finished", "not_applicable", "unknown"]
+WaitStatus = Literal["current", "stale", "unknown"]
+RetryDecision = Literal[
+    "allow_submit", "suppress_duplicate", "suppress_ambiguous", "refuse_stale_wait", "refuse_unauthorized",
+]
+_MAX_AUDIT_BYTES = 4 * 1024 * 1024
+_AUDIT_PRECEDENCE = (None, "refused", "failed", "applied-missing-id")
+_JOB_OUTCOMES = ("resumed-", "queued-", "answered-", "deduped-", "overruled-finding")
+
+
+@dataclass(frozen=True)
+class ReceiptReport:
+    binding_key: str
+    evidence: str
+    decision: RetryDecision
+    submitted: Submitted = "unknown"
+    comment_id: CommentId | None = None
+    handled: Handled = "unknown"
+    outcome: str | None = None
+    handled_at: float | None = None
+    job_pickup: Pickup = "unknown"
+    job_id: str | None = None
+    job_state: str | None = None
+    device: str | None = None
+    job_event: str | None = None
+    wait: WaitStatus = "unknown"
+
+
+def reconcile_receipt(
+    binding: ActionBinding,
+    *,
+    actor: str,
+    approver: str | None,
+    approvals: Approvals | None,
+    db: str | os.PathLike[str],
+    store: PrivateReceiptStore,
+    audit_path: str | os.PathLike[str] | None = None,
+    tracker_lookup: Callable[[OperatorActionReceipt], str | None] | None = None,
+) -> ReceiptReport:
+    key = binding.binding_key
+    if not is_authorized_actor(actor, approver=approver, approvals=approvals):
+        return ReceiptReport(key, "unauthorized", "refuse_unauthorized")
+    try:
+        receipt = store.read(key)
+    except ReceiptStoreError:
+        return ReceiptReport(key, "receipt-store-error", "suppress_ambiguous")
+    submitted, comment_id, evidence = _submission(receipt, audit_path, tracker_lookup)
+    try:
+        with closing(sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True)) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            with _read_snapshot(connection):
+                wait = _wait_status(connection, binding)
+                progress = _progress(connection, binding, comment_id)
+    except (sqlite3.Error, OSError):
+        wait, progress = "unknown", {}
+    decision = _retry_decision(submitted, progress.get("handled"), wait)
+    return ReceiptReport(key, evidence, decision, submitted, comment_id, wait=wait, **progress)
+
+
+def _retry_decision(submitted: Submitted, handled: Handled | None, wait: WaitStatus) -> RetryDecision:
+    if submitted in ("submitted", "spooled") or handled == "handled":
+        return "suppress_duplicate"
+    if submitted == "unknown" or wait == "unknown":
+        return "suppress_ambiguous"
+    return "allow_submit" if wait == "current" else "refuse_stale_wait"
+
+
+def _submission(
+    receipt: OperatorActionReceipt | None,
+    audit_path: str | os.PathLike[str] | None,
+    tracker_lookup: Callable[[OperatorActionReceipt], str | None] | None,
+) -> tuple[Submitted, CommentId | None, str]:
+    if receipt is None:
+        return "not_submitted", None, "no-receipt"
+    if comment_id := public_comment_id(receipt.comment_id):
+        return "submitted", comment_id, "receipt"
+    audited = None
+    if audit_path is not None and receipt.binding.channel == "pre-pr-linear":
+        audited, comment_id = _audit_result(receipt, audit_path)
+        if comment_id:
+            return "submitted", comment_id, "audit"
+    if tracker_lookup is not None:
+        try:
+            comment_id = public_comment_id(tracker_lookup(receipt))
+        except Exception:
+            return "unknown", None, "tracker-lookup-error"
+        if comment_id:
+            return "submitted", comment_id, "tracker"
+    if audited is not None:
+        return "not_submitted" if audited == "refused" else "unknown", None, f"audit-{audited}"
+    state, status = receipt.submission_state, receipt.http_status
+    if state == "spooled":
+        return "spooled", None, "receipt-spooled"
+    if state == "refused":
+        return "not_submitted", None, "receipt-refused"
+    if state == "submitted" or (status is not None and 200 <= status < 300):
+        return "unknown", None, "http-status-insufficient"
+    return "unknown", None, f"receipt-{state}"
+
+
+def _audit_result(
+    receipt: OperatorActionReceipt, path: str | os.PathLike[str],
+) -> tuple[str | None, CommentId | None]:
+    try:
+        fd = os.open(path, _READ_FLAGS)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return "unreadable", None
+            skipped = max(0, info.st_size - _MAX_AUDIT_BYTES)
+            with open(fd, "rb", closefd=False) as file:
+                file.seek(skipped)
+                lines = file.read(_MAX_AUDIT_BYTES).splitlines()
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return "unreadable", None
+    strongest = None
+    for line in reversed(lines[1:] if skipped else lines):
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(entry, dict) or entry.get("id") != receipt.request_id:
+            continue
+        result = entry.get("result")
+        subject = tuple(entry.get(key) for key in ("target", "field", "device"))
+        # settings_apply.run_pass refuses a file it cannot trust or parse without naming its target.
+        if subject[:2] != ("linear-act", receipt.binding.action) and (subject, result) != ((None,) * 3, "refused"):
+            continue
+        if result == "applied":
+            if comment_id := public_comment_id(entry.get("new")):
+                return "applied", comment_id
+            result = "applied-missing-id"
+        elif result != "refused":
+            result = "failed"
+        strongest = max(strongest, result, key=_AUDIT_PRECEDENCE.index)
+    return strongest, None
+
+
+def _wait_status(connection: sqlite3.Connection, binding: ActionBinding) -> WaitStatus:
+    try:
+        if not {"tracked_tickets", "ticket_state"} <= _tables(connection):
+            return "unknown"
+        context = _read_action_context(connection, binding.project, binding.ticket_id)
+    except sqlite3.Error:
+        return "unknown"
+    if context is None:
+        return "stale"
+    try:
+        current = binding_for(context, binding.action)
+    except ValueError:
+        return "stale"
+    return "current" if current.binding_key == binding.binding_key else "stale"
+
+
+def _progress(connection: sqlite3.Connection, binding: ActionBinding, comment_id: CommentId | None) -> dict:
+    tables = _tables(connection)
+    if comment_id is None or "handled_comments" not in tables:
+        return {}
+    scope = (binding.project.lower(), binding.ticket_id, comment_id)
+    where = "WHERE lower(repo) = ? AND ticket_id = ?"
+    handled = connection.execute(
+        f"SELECT outcome FROM handled_comments {where} AND comment_id = ?", scope,
+    ).fetchone()
+    if handled is None:
+        return {"handled": "not_handled"}
+    outcome = str(handled[0])
+    found: dict = {"handled": "handled", "outcome": outcome}
+    if "handled_times" in tables:
+        row = connection.execute(f"SELECT handled_at FROM handled_times {where} AND comment_id = ?", scope).fetchone()
+        found["handled_at"] = row and row[0]
+    if not outcome.startswith(_JOB_OUTCOMES):
+        return {**found, "job_pickup": "not_applicable"}
+    if "jobs" not in tables:
+        return found
+    linked = "LIKE 't5:%'" if outcome.startswith("resumed-") else "NOT LIKE 't7:%'"
+    job = connection.execute(
+        f"SELECT id, state FROM jobs {where} AND source_comment_id = ? AND dedupe_key {linked} "
+        "ORDER BY created_at, rowid LIMIT 1", scope,
+    ).fetchone()
+    if job is None:
+        return found
+    job_id, state = job
+    device = event = None
+    if SLOTS_TABLE in tables:
+        device = connection.execute(f"SELECT device FROM {SLOTS_TABLE} WHERE job_id = ?", (job_id,)).fetchone()
+    if "job_events" in tables:
+        event = connection.execute(
+            "SELECT event FROM job_events WHERE job_id = ? ORDER BY id DESC LIMIT 1", (job_id,),
+        ).fetchone()
+    if state in ("done", "failed", "cancelled"):
+        pickup = "finished"
+    elif state == "running" or device is not None:
+        pickup = "picked_up"
+    else:
+        pickup = "queued" if state == "queued" else "unknown"
+    return {
+        **found, "job_pickup": pickup, "job_id": job_id, "job_state": state,
+        "device": device and device[0], "job_event": event and event[0],
+    }
 
 
 def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
