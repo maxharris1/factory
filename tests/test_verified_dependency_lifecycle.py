@@ -1756,6 +1756,121 @@ def test_lock_timeout_entering_the_merge_queue_leaves_the_approve_unhandled(tmp_
     assert run.handled() == "merge-queue"
 
 
+def recheck_fails(run):
+    run.intake.change = failed_ci
+    run.poll()
+    assert run.pin()[1][-1] == ("recheck", "stale", "unsuccessful-required-check")
+
+
+def pin_expires(run):
+    run.intake.now[0] = run.pin()[0]["fresh_until"]
+
+
+def ship_after_the_gate(tmp_path, monkeypatch, *, ship, finish_line, reads, raised, lapse):
+    """A run whose first call of `reads`, the last step before the ship is recorded, runs lapse(run)."""
+    run = PinnedConsumer(tmp_path, ship=ship)
+    run.factory = replace(run.factory, finish_line=finish_line)
+    owner = {"is_merged": run.actions, "_owner_drafted": run.dispatcher, "record": run.dispatcher.followups}[reads]
+    original = getattr(owner, reads)
+    lapses = [lapse]
+
+    def read(*args, **kwargs):
+        if lapses:
+            lapses.pop()(run)
+            if raised is not None:
+                raise raised
+        return original(*args, **kwargs) if reads != "_owner_drafted" else True
+
+    monkeypatch.setattr(owner, reads, read)
+    return run
+
+
+UNSENT = pytest.mark.parametrize("ship, finish_line, reads, raised, outcome", [
+    ("merge", "merge", "is_merged", None, "merge-queue"),
+    ("handoff", "merge", "_owner_drafted", None, "merge-queue"),
+    ("merge", "merge", "is_merged", ShipError("unread"), "merge-queue"),
+    ("merge", "ready-for-review", "is_merged", ShipError("unread"), "merged"),
+    ("after:grok-bot", "ready-for-review", "record", None, "waiting-external"),
+    ("after:grok-bot", "merge", "record", None, "waiting-external"),
+], ids=["merge-to-queue", "drafted-handoff-to-queue", "queue-read-fails", "merge-read-fails", "approver",
+        "watched-approver"])
+
+
+def approval_of_10(run):
+    with run.intake.queue.connect() as db:
+        return db.execute("SELECT approve_comment_id FROM ticket_state WHERE ticket_id = 'TEAM-10'").fetchone()[0]
+
+
+@pytest.mark.parametrize("lapse", [recheck_fails, pin_expires])
+@UNSENT
+def test_pin_that_lapses_before_an_unsent_ship_is_recorded_leaves_the_approve_unhandled(
+    tmp_path, monkeypatch, ship, finish_line, reads, raised, outcome, lapse,
+):
+    run = ship_after_the_gate(
+        tmp_path, monkeypatch, ship=ship, finish_line=finish_line, reads=reads, raised=raised, lapse=lapse,
+    )
+    with pytest.raises(VerifiedPinStaleError):
+        run.process(run.approve)
+    run.process(run.approve)
+    with run.intake.queue.connect() as db:
+        assert queue.pinned_blocked(db, run.intake.now[0]) == {EDGE_10[:2]}
+    assert (run.handled(), approval_of_10(run)) == (None, None)
+    assert ship_records(run) == [[], [], [("review",)]]
+    assert run.actions.approvals == run.actions.handoffs == run.actions.merges == []
+
+    run.intake.change = lambda evidence: evidence
+    with run.intake.queue.connect() as db:
+        stamp_10(db, at=run.intake.now[0])
+    run.process(run.approve)
+    assert run.handled() == outcome
+
+
+@UNSENT
+def test_pin_that_stays_fresh_until_an_unsent_ship_is_recorded_ships(
+    tmp_path, monkeypatch, ship, finish_line, reads, raised, outcome,
+):
+    run = ship_after_the_gate(
+        tmp_path, monkeypatch, ship=ship, finish_line=finish_line, reads=reads, raised=raised, lapse=PinnedConsumer.poll,
+    )
+    run.process(run.approve)
+    assert run.handled() == ("failed-verdict-ShipError" if raised else outcome)
+
+
+@pytest.mark.parametrize("lapse", [recheck_fails, pin_expires])
+@pytest.mark.parametrize("ship", ["merge", "handoff"])
+def test_pin_that_lapses_before_a_retry_enters_the_merge_queue_keeps_the_retry(tmp_path, monkeypatch, ship, lapse):
+    run = PinnedConsumer(tmp_path, ship=ship)
+    run.factory = replace(run.factory, finish_line="merge")
+    error = ShipError("not sent")
+    error.write_confirmed, error.retryable = False, True
+    with monkeypatch.context() as patch:
+        patch.setattr(run.actions, {"merge": "is_merged"}.get(ship, ship), raises(error))
+        run.process(run.approve)
+    monkeypatch.setattr(run.dispatcher, "_owner_drafted", lambda ticket: True)
+    lapses = [lapse]
+
+    def unmet(ticket, head):
+        if lapses:
+            lapses.pop()(run)
+        return False
+
+    monkeypatch.setattr(run.dispatcher, "_pre_ready_unmet", unmet)
+    with pytest.raises(VerifiedPinStaleError):
+        run.process(run.approve)
+    run.process(run.approve)
+    with run.intake.queue.connect() as db:
+        rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()
+    assert [tuple(row) for row in rows] == [("failed", "eligible")]
+    assert approval_of_10(run) is None
+
+    run.intake.change = lambda evidence: evidence
+    with run.intake.queue.connect() as db:
+        stamp_10(db, at=run.intake.now[0])
+    run.process(run.approve)
+    assert (ship_records(run)[0], approval_of_10(run)) == ([("completed",)], "approve-1")
+    assert run.actions.merges == run.actions.handoffs == []
+
+
 @pytest.mark.parametrize("ship, finish_line", [("handoff", "merge"), ("handoff", "ready-for-review"),
                                               ("merge", "ready-for-review")])
 def test_crash_during_the_send_is_never_sent_again(tmp_path, ship, finish_line):

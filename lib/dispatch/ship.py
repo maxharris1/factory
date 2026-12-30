@@ -280,10 +280,9 @@ class ShipCoordinator:
         head: str,
         policy: str,
     ) -> None:
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            self.claim_intent(connection, ticket, comment_id, head, policy)
-            connection.commit()
+        self.port.holds.require_fresh_pins(
+            ticket, lambda connection: self.claim_intent(connection, ticket, comment_id, head, policy)
+        )
 
     def claim_intent(
         self,
@@ -350,9 +349,10 @@ class ShipCoordinator:
         approval: tuple[str, Comment] | None = None,
         handoff_approval: tuple[str, str, int] | None = None,
     ) -> None:
-        """Record the ship done. One with nothing to send was never claimed, so its intent is made here."""
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        """Record the ship done. One with nothing to send was never claimed, so its intent is
+        made here, once the verified pins are fresh. A merge already made is recorded regardless."""
+
+        def record(connection: sqlite3.Connection) -> None:
             if not self._has_intent(connection, ticket, comment_id):
                 assert ticket.current_head is not None
                 self.claim_intent(connection, ticket, comment_id, ticket.current_head, ticket.factory.ship)
@@ -377,6 +377,13 @@ class ShipCoordinator:
             self.port.clear_attention(
                 ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
             )
+
+        if state != "merged" and self.intent(ticket, comment_id) is None:
+            self.port.holds.require_fresh_pins(ticket, record)
+            return
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record(connection)
             connection.commit()
 
     def mark_intent_failed(
@@ -573,7 +580,7 @@ class ShipCoordinator:
             if to_queue:
                 # #130: a watched ticket merges only through the queue.
                 self._complete_redrive(
-                    ticket, comment_id, "merge-queue", approval=(head, comment)
+                    ticket, comment_id, "merge-queue", approval=(head, comment), sent=False
                 )
                 continue
             claim = partial(self._claim_redrive, ticket=ticket, comment_id=comment_id)
@@ -751,10 +758,12 @@ class ShipCoordinator:
         *,
         approval: tuple[str, Comment] | None = None,
         handoff_approval: tuple[str, str, int] | None = None,
+        sent: bool = True,
     ) -> None:
+        """Record the re-drive done. One with nothing to send is recorded only once the pins are fresh."""
         scope = (ticket.repo.lower(), ticket.ticket_id)
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+
+        def record(connection: sqlite3.Connection) -> None:
             shipped_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
@@ -795,6 +804,13 @@ class ShipCoordinator:
             self.port.clear_attention(
                 ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
             )
+
+        if not sent:
+            self.port.holds.require_fresh_pins(ticket, record)
+            return
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record(connection)
             connection.commit()
 
     @staticmethod

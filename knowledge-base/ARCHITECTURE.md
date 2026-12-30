@@ -235,7 +235,8 @@ whether or not the repo has a hold. After those reads it checks every pin's stat
 once more, so a pin that changed or expired meanwhile refuses too. The APPROVE stays unhandled.
 Right before a merge, handoff or fast-forward, that last check and the record that the write may
 have been sent share one transaction. If the pins refuse or the database is locked, nothing is
-recorded and a later poll tries again. Once recorded, the write is never sent twice.
+recorded and a later poll tries again. Once recorded, the write is never sent twice. Entering
+the merge queue without a handoff sends nothing, but its approval is recorded under the same check.
 A pin that goes stale later also stops the merge, the handoff and its retry, the
 reconciliation of an earlier handoff and the approver's ship, while PRs behind it in the
 merge queue can still merge. A stale pin never recovers, even if a new policy matches the new
