@@ -338,6 +338,37 @@ def test_ac1_original_completing_natively_never_releases(reason, change):
     assert decisions[C].reasons == (reason,)
 
 
+def _all_done(gated):
+    refs = gated.keys() | {ref for lines in gated.values() for ref in lines.blocked_by}
+    return {ref: RefStatus(Progress.DONE) for ref in refs}
+
+
+@pytest.mark.parametrize(
+    "reason,pairings,gated,consumers,kwargs",
+    [case for case in MISSING + CIRCULAR + STALE + CONFLICTING if "results" not in case[-1]],
+)
+def test_ac1_invalid_relationships_hold_past_native_completion(reason, pairings, gated, consumers, kwargs):
+    statuses = _all_done(gated)
+    assert not blocker_waits(gated, statuses)
+    waits, _, decisions = gate(gated=gated, statuses=statuses, evidence={}, pairings=pairings, **kwargs)
+    assert all(reason in decisions[consumer].reasons for consumer in consumers)
+    assert set(consumers) <= waits.keys() <= decisions.keys()
+
+
+@pytest.mark.parametrize("reason,statuses,change", [
+    ("correction-conflict", A_DONE, {"gated": blocked(C, A) | blocked(TWIN, B), "evidence": ONLY_A}),
+    ("correction-cycle", A_DONE, {
+        "gated": blocked(C, A), "evidence": {}, "pairings": [pair(correction=A, branch="factory/team-7-fix")],
+    }),
+    ("correction-stale", _all_done(GATED), {"policies": POLICIES | {(C, A): replace(POLICY, expected_source_sha=MOVED)}}),
+    ("correction-stale", _all_done(GATED), {"policies": POLICIES | {(C, B): replace(POLICY_B, expected_base_sha=MOVED)}}),
+])
+def test_ac1_invalid_relationship_holds_a_natively_clear_consumer(reason, statuses, change):
+    waits, results, decisions = gate(statuses=statuses, **change)
+    assert decisions[C].reasons == (reason,)
+    assert C in waits and not any(consumer == C for consumer, _ in results)
+
+
 def test_ac1_native_completion_of_both_still_releases():
     done = A_DONE | {B: RefStatus(Progress.DONE)}
     assert C not in gate(statuses=done, evidence={})[0]

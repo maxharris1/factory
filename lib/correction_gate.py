@@ -21,7 +21,7 @@ CORRECTION_GATE_REASONS = frozenset(get_args(CorrectionGateReason))
 Files = tuple[tuple[str, str], ...]
 _TICKET_KEY = {"github": re.compile(r"[1-9][0-9]*"), "linear": re.compile(r"[A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*")}
 _STALE_RESULT_CODES = frozenset({"moved-head", "moved-base", "stale-read", "stale-evidence", "contract-digest-mismatch"})
-_HELD_PAST_NATIVE_COMPLETION = frozenset({"correction-unpaired", "correction-blocker-missing"})
+_NATIVE_COMPLETION_RELEASES = frozenset({"correction-disabled", "correction-unverified"})
 
 
 class CorrectionRefused(ValueError):
@@ -345,13 +345,16 @@ def correction_blocker_waits(
     known_corrections: Collection[Ref] = (),
     enabled: bool = False,
 ) -> tuple[dict[Ref, Wait], Mapping[tuple[Ref, Ref], VerifiedDependencyResult], Mapping[Ref, CorrectionDecision]]:
-    """`evaluate_blocker_waits`, with each paired consumer's results gated first."""
+    """`evaluate_blocker_waits`, with each paired consumer's results gated first.
+
+    An invalid relationship holds its consumer even when the native blockers have all completed.
+    """
     _, results = evaluate_blocker_waits(gated, statuses, policies, evidence, now=now)
     kept, decisions = gate_verified_results(
         gated, results, pairings, known_corrections=known_corrections, enabled=enabled,
     )
     waits = blocker_waits(gated, statuses, verified_review_heads=kept)
     for ref, decision in decisions.items():
-        if not _HELD_PAST_NATIVE_COMPLETION.isdisjoint(decision.reasons):
+        if not _NATIVE_COMPLETION_RELEASES.issuperset(decision.reasons):
             waits.setdefault(ref, Wait("waiting on its paired correction"))
     return waits, kept, decisions

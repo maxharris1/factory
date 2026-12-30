@@ -281,11 +281,11 @@ The default-off [correction gate](../lib/correction_gate.py) covers a consumer t
 on both an original and its correction. It is offline and nothing live calls it. The
 original alone never releases that consumer: each of the two native blockers needs its
 own exact verified result, and the correction's must come from the correction's PR, head
-and digest. A missing, circular, stale or conflicting relationship drops every verified
-result of that consumer, so its native blockers still hold it. If the pairing is missing
-or malformed, or either ticket is not a native blocker, an enabled gate holds the consumer
-even after the original completes. Ordinary consumers keep their results and waits. The
-gate never closes or completes the original.
+and digest. A missing, unauthorized, circular, stale or conflicting relationship drops
+every verified result of that consumer, and an enabled gate holds the consumer even after
+its native blockers complete. A valid pairing that only lacks proof waits on its native
+blockers. Ordinary consumers keep their results and waits. The gate never closes or
+completes the original.
 Passing it makes the consumer eligible for work and does not mean both PRs can merge: a
 human must reconcile them first ([gate tests](../tests/test_correction_gate.py)).
 
