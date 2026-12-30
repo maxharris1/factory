@@ -22,8 +22,8 @@ import pytest
 
 from lib.commands import route_probe
 from lib.commands.route_probe import (
-    CONFIG_CAP, Origin, Probe, ProbeRefusal, ProbeResult, approved_origin, fetch, load_config, load_http_env, load_orch,
-    remote_availability,
+    CONFIG_CAP, Origin, PairDiagnosis, Probe, ProbeRefusal, ProbeResult, approved_origin, diagnose_pair, fetch,
+    load_config, load_http_env, load_orch, remote_availability,
 )
 from tests.loopback import port_of, reserved_port
 
@@ -538,6 +538,152 @@ def test_remote_availability_matrix() -> None:
             remote_availability(rows)
 
 
+def _expected_local_health(local: ProbeResult | None) -> str:
+    if local is None:
+        return "unverified"
+    if local.outcome == "auth_challenge":
+        return "auth_gated"
+    if local.outcome != "valid_read":
+        return "unavailable"
+    return {"fresh": "fresh", "stale": "stale", "unknown": "unverified"}[local.freshness]
+
+
+def _expected_pair(remote: ProbeResult | None, local: ProbeResult | None) -> PairDiagnosis:
+    avail = _verdict(remote.outcome, remote.freshness) if remote is not None else "unverified"
+    local_health = _expected_local_health(local)
+    if avail == "unavailable":
+        assert remote is not None
+        if local_health == "unavailable":
+            diagnosis = "remote_unavailable_local_unavailable"
+        elif local_health == "auth_gated":
+            diagnosis = {
+                "service_unavailable": "remote_503_local_auth_challenge",
+                "timeout": "remote_timeout_local_auth_challenge",
+                "tls_error": "remote_tls_error_local_auth_challenge",
+            }.get(remote.outcome, "remote_unavailable_local_auth_challenge")
+        elif local_health == "stale":
+            diagnosis = (
+                "remote_503_local_stale_health"
+                if remote.outcome == "service_unavailable"
+                else "remote_unavailable_local_stale_health"
+            )
+        elif local_health == "fresh":
+            diagnosis = (
+                "remote_503_local_fresh"
+                if remote.outcome == "service_unavailable"
+                else "remote_unavailable_local_fresh"
+            )
+        else:
+            diagnosis = (
+                "remote_503_local_unverified"
+                if remote.outcome == "service_unavailable"
+                else "remote_unavailable_local_unverified"
+            )
+    elif avail == "stale" or local_health == "stale":
+        diagnosis = "stale_health"
+    elif avail == "available":
+        if local is None:
+            diagnosis = "remote_only_healthy"
+        elif local_health == "fresh":
+            diagnosis = "both_vantages_healthy"
+        elif local_health == "auth_gated":
+            diagnosis = "remote_healthy_local_auth_challenge"
+        else:
+            diagnosis = "remote_healthy_local_degraded"
+    elif avail == "auth_gated":
+        diagnosis = "remote_auth_gated_local_unavailable" if local_health == "unavailable" else "remote_auth_gated"
+    elif local_health == "auth_gated":
+        diagnosis = "local_auth_only_remote_unverified"
+    elif local_health == "unavailable":
+        diagnosis = "local_only_unavailable_remote_unverified"
+    elif local_health == "fresh":
+        diagnosis = "local_only_remote_unverified"
+    elif remote is not None and local is None:
+        diagnosis = "remote_unverified"
+    else:
+        diagnosis = "both_vantages_unverified"
+
+    actions = {
+        "both_vantages_healthy": "none",
+        "remote_only_healthy": "none",
+        "remote_503_local_auth_challenge": "stop_do_not_resubmit_use_authenticated_fallback",
+        "remote_503_local_stale_health": "stop_do_not_resubmit_inspect_host",
+        "remote_503_local_fresh": "use_authenticated_fallback_and_inspect_proxy",
+        "remote_503_local_unverified": "stop_do_not_resubmit_use_authenticated_fallback",
+        "remote_timeout_local_auth_challenge": "stop_do_not_resubmit_use_authenticated_fallback",
+        "remote_tls_error_local_auth_challenge": "inspect_tls_or_proxy_config",
+        "remote_unavailable_local_auth_challenge": "stop_do_not_resubmit_use_authenticated_fallback",
+        "remote_unavailable_local_stale_health": "stop_do_not_resubmit_inspect_host",
+        "remote_unavailable_local_fresh": "use_authenticated_fallback_and_inspect_proxy",
+        "remote_unavailable_local_unavailable": "stop_do_not_resubmit_inspect_host",
+        "remote_unavailable_local_unverified": "stop_do_not_resubmit_use_authenticated_fallback",
+        "stale_health": "stop_do_not_resubmit_inspect_host",
+        "remote_healthy_local_auth_challenge": "use_authenticated_fallback",
+        "remote_healthy_local_degraded": "inspect_local_service",
+        "remote_auth_gated": "use_authenticated_fallback",
+        "remote_auth_gated_local_unavailable": "inspect_local_service",
+        "local_auth_only_remote_unverified": "probe_remote_or_use_authenticated_fallback",
+        "local_only_unavailable_remote_unverified": "stop_do_not_resubmit_inspect_host",
+        "local_only_remote_unverified": "probe_remote_or_use_authenticated_fallback",
+        "both_vantages_unverified": "stop_do_not_resubmit_use_authenticated_fallback",
+        "remote_unverified": "stop_do_not_resubmit_use_authenticated_fallback",
+    }
+    return PairDiagnosis(avail, local_health, diagnosis, actions[diagnosis])
+
+
+def test_diagnose_pair_matrix() -> None:
+    def result(vantage: str, outcome: str, freshness: str) -> ProbeResult:
+        return ProbeResult(vantage, outcome, "none", "none", GENERATED, freshness=freshness)
+
+    remotes: list[ProbeResult | None] = [
+        None,
+        *(result("remote", outcome, freshness)
+          for outcome in get_args(route_probe.Classification)
+          for freshness in get_args(route_probe.Freshness)),
+    ]
+    locals_: list[ProbeResult | None] = [
+        None,
+        *(result("local", outcome, freshness)
+          for outcome in get_args(route_probe.Classification)
+          for freshness in get_args(route_probe.Freshness)),
+    ]
+    diagnoses, actions = set(), set()
+    for remote in remotes:
+        for local in locals_:
+            rows = [item for item in (remote, local) if item is not None]
+            expected = _expected_pair(remote, local)
+            pair = diagnose_pair(rows)
+            assert pair == expected, rows
+            assert pair.remote_availability == remote_availability(rows)
+            if remote is not None and local is not None:
+                assert diagnose_pair([local, remote]) == pair
+            diagnoses.add(pair.diagnosis)
+            actions.add(pair.next_action)
+
+    assert diagnoses == set(get_args(route_probe.Diagnosis))
+    assert actions == set(get_args(route_probe.NextAction))
+    assert diagnose_pair([]) == PairDiagnosis(
+        "unverified", "unverified", "both_vantages_unverified", "stop_do_not_resubmit_use_authenticated_fallback",
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        diagnose_pair([]).diagnosis = "stale_health"
+
+    fresh_remote = result("remote", "valid_read", "fresh")
+    fresh_local = result("local", "valid_read", "fresh")
+    for bad in (
+        [None],
+        ["remote"],
+        "remote",
+        [fresh_remote, fresh_remote],
+        [fresh_local, fresh_local],
+        [dataclasses.replace(fresh_remote, vantage="canary")],
+        [dataclasses.replace(fresh_remote, outcome="canary")],
+        [dataclasses.replace(fresh_local, freshness="canary")],
+    ):
+        with pytest.raises(ProbeRefusal, match="^internal$"):
+            diagnose_pair(bad)
+
+
 REMOTE = approved_origin("remote", "https://canary.example")
 LOCAL = approved_origin("local", "http://100.64.0.9:8787")
 LOOPBACK = approved_origin("local", "http://127.0.0.1:8787")
@@ -831,10 +977,16 @@ def _row(vantage: str, outcome: str, http_class: str, signal: str = "none", **re
     }
 
 
-def _assert_report(out: str, as_json: bool, rows: list[dict[str, object]], verdict: str) -> None:
-    summary = {"remote_availability": verdict, "stale_after_seconds": 180}
+def _assert_report(out: str, as_json: bool, rows: list[dict[str, object]], pair: PairDiagnosis) -> None:
+    summary = {
+        "remote_availability": pair.remote_availability,
+        "local_health": pair.local_health,
+        "diagnosis": pair.diagnosis,
+        "next_action": pair.next_action,
+        "stale_after_seconds": 180,
+    }
     if as_json:
-        assert json.loads(out) == {"schema": "factory-route-probe/v2", "probes": rows, **summary}
+        assert json.loads(out) == {"schema": "factory-route-probe/v3", "probes": rows, **summary}
         assert out.count("\n") == 1 and out.endswith("\n")
     else:
         assert out == "".join(
@@ -922,13 +1074,16 @@ def test_output_grammar_text_and_json(
     assert err == ""
     if as_json:
         rows = [_row(vantage, "valid_read", "http_200", "proxy_or_other", **FRESH) for vantage in ("remote", "local")]
-        _assert_report(out, True, rows, "available")
+        _assert_report(out, True, rows, PairDiagnosis("available", "fresh", "both_vantages_healthy", "none"))
     else:
         read = (
             "outcome=valid_read http_class=http_200 server_signal=proxy_or_other observed_at=2026-01-02T03:04:05Z "
             "snapshot_at=2026-01-02T03:04:02Z freshness=fresh freshness_age_seconds=3 poller_health=ok\n"
         )
-        summary = "remote_availability=available stale_after_seconds=180\n"
+        summary = (
+            "remote_availability=available local_health=fresh diagnosis=both_vantages_healthy "
+            "next_action=none stale_after_seconds=180\n"
+        )
         assert out == f"vantage=remote {read}vantage=local {read}{summary}"
     for leak in ("canary", "127.0.0.1", str(tmp_path)):
         assert leak not in out
@@ -944,7 +1099,15 @@ def test_local_401_alone_cli_exits_nonzero_and_unverified(
         assert route_probe.main(["--config", str(config), *["--json"] * as_json]) == 1
     out, err = capsys.readouterr()
     assert err == ""
-    _assert_report(out, as_json, [_row("local", "auth_challenge", "http_401", "dashboard_server")], "unverified")
+    _assert_report(
+        out,
+        as_json,
+        [_row("local", "auth_challenge", "http_401", "dashboard_server")],
+        PairDiagnosis(
+            "unverified", "auth_gated", "local_auth_only_remote_unverified",
+            "probe_remote_or_use_authenticated_fallback",
+        ),
+    )
 
 
 def test_local_fresh_read_alone_is_unverified(
@@ -954,44 +1117,73 @@ def test_local_fresh_read_alone_is_unverified(
     with _server(_snapshot_reply()) as (port, _):
         assert route_probe.main(["--config", str(_config(tmp_path, local=f"http://127.0.0.1:{port}"))]) == 1
     rows = [_row("local", "valid_read", "http_200", "dashboard_server", **FRESH)]
-    _assert_report(capsys.readouterr().out, False, rows, "unverified")
+    _assert_report(
+        capsys.readouterr().out,
+        False,
+        rows,
+        PairDiagnosis(
+            "unverified", "fresh", "local_only_remote_unverified", "probe_remote_or_use_authenticated_fallback",
+        ),
+    )
 
 
 DASHBOARD_READ = ("valid_read", "http_200", "dashboard_server")
 LOCAL_READ = _row("local", *DASHBOARD_READ, **FRESH)
 SILENT = b""
+UNTRUSTED_TLS = object()
 
 
 @as_text_and_json
-@pytest.mark.parametrize(("reply", "remote", "verdict"), [
-    (_snapshot_reply(), _row("remote", *DASHBOARD_READ, **FRESH), "available"),
-    (_status_reply(401), _row("remote", "auth_challenge", "http_401", "dashboard_server"), "auth_gated"),
-    (_status_reply(403), _row("remote", "auth_challenge", "http_403", "dashboard_server"), "auth_gated"),
-    (_status_reply(503), _row("remote", "service_unavailable", "http_503", "dashboard_server"), "unavailable"),
-    (_status_reply(503, "canary"), _row("remote", "service_unavailable", "http_503", "proxy_or_other"), "unavailable"),
+@pytest.mark.parametrize(("reply", "remote", "pair"), [
+    (_snapshot_reply(), _row("remote", *DASHBOARD_READ, **FRESH),
+     PairDiagnosis("available", "fresh", "both_vantages_healthy", "none")),
+    (_status_reply(401), _row("remote", "auth_challenge", "http_401", "dashboard_server"),
+     PairDiagnosis("auth_gated", "fresh", "remote_auth_gated", "use_authenticated_fallback")),
+    (_status_reply(403), _row("remote", "auth_challenge", "http_403", "dashboard_server"),
+     PairDiagnosis("auth_gated", "fresh", "remote_auth_gated", "use_authenticated_fallback")),
+    (_status_reply(503), _row("remote", "service_unavailable", "http_503", "dashboard_server"),
+     PairDiagnosis("unavailable", "fresh", "remote_503_local_fresh", "use_authenticated_fallback_and_inspect_proxy")),
+    (_status_reply(503, "canary"), _row("remote", "service_unavailable", "http_503", "proxy_or_other"),
+     PairDiagnosis("unavailable", "fresh", "remote_503_local_fresh", "use_authenticated_fallback_and_inspect_proxy")),
     (_snapshot_reply(181), _row(
         "remote", *DASHBOARD_READ, snapshot_at="2026-01-02T03:01:04Z", freshness="stale", freshness_age_seconds=181,
         poller_health="ok",
-    ), "stale"),
+    ), PairDiagnosis("stale", "fresh", "stale_health", "stop_do_not_resubmit_inspect_host")),
     (_snapshot_reply(state="stale"), _row(
         "remote", *DASHBOARD_READ, **{**FRESH, "freshness": "stale", "poller_health": "stale"},
-    ), "stale"),
+    ), PairDiagnosis("stale", "fresh", "stale_health", "stop_do_not_resubmit_inspect_host")),
     (_snapshot_reply(-31), _row(
         "remote", *DASHBOARD_READ, snapshot_at="2026-01-02T03:04:36Z", freshness_age_seconds=-31, poller_health="ok",
-    ), "unverified"),
-    (_snapshot_reply(), _row("remote", "tls_error", "none"), "unavailable"),
-    (SILENT, _row("remote", "timeout", "none"), "unavailable"),
-    (b"canary\r\n", _row("remote", "transport_error", "none"), "unavailable"),
-    (b"HTTP/1.0 204 X\r\n\r\n", _row("remote", "unexpected_http", "http_2xx"), "unavailable"),
-    (OK, _row("remote", "invalid_payload", "http_200"), "unavailable"),
-    (_status_reply(302), _row("remote", "redirect_refused", "http_3xx", "dashboard_server"), "unavailable"),
-    (OK + b"x" * route_probe.BODY_CAP, _row("remote", "oversize_body", "http_200"), "unavailable"),
+    ), PairDiagnosis(
+        "unverified", "fresh", "local_only_remote_unverified", "probe_remote_or_use_authenticated_fallback",
+    )),
+    (_snapshot_reply(), _row("remote", "tls_error", "none"),
+     PairDiagnosis("unavailable", "fresh", "remote_unavailable_local_fresh",
+                   "use_authenticated_fallback_and_inspect_proxy")),
+    (SILENT, _row("remote", "timeout", "none"),
+     PairDiagnosis("unavailable", "fresh", "remote_unavailable_local_fresh",
+                   "use_authenticated_fallback_and_inspect_proxy")),
+    (b"canary\r\n", _row("remote", "transport_error", "none"),
+     PairDiagnosis("unavailable", "fresh", "remote_unavailable_local_fresh",
+                   "use_authenticated_fallback_and_inspect_proxy")),
+    (b"HTTP/1.0 204 X\r\n\r\n", _row("remote", "unexpected_http", "http_2xx"),
+     PairDiagnosis("unavailable", "fresh", "remote_unavailable_local_fresh",
+                   "use_authenticated_fallback_and_inspect_proxy")),
+    (OK, _row("remote", "invalid_payload", "http_200"),
+     PairDiagnosis("unavailable", "fresh", "remote_unavailable_local_fresh",
+                   "use_authenticated_fallback_and_inspect_proxy")),
+    (_status_reply(302), _row("remote", "redirect_refused", "http_3xx", "dashboard_server"),
+     PairDiagnosis("unavailable", "fresh", "remote_unavailable_local_fresh",
+                   "use_authenticated_fallback_and_inspect_proxy")),
+    (OK + b"x" * route_probe.BODY_CAP, _row("remote", "oversize_body", "http_200"),
+     PairDiagnosis("unavailable", "fresh", "remote_unavailable_local_fresh",
+                   "use_authenticated_fallback_and_inspect_proxy")),
 ], ids=[
     "fresh", "401", "403", "dashboard-503", "proxy-503", "old-snapshot", "stale-poller", "future-snapshot",
     "untrusted-cert", "silent", "non-http", "204", "invalid-payload", "redirect", "oversize",
 ])
 def test_cli_end_to_end_classifications_and_freshness(
-    reply: bytes, remote: dict[str, object], verdict: str, as_json: bool, certs: dict[str, Path], tmp_path: Path,
+    reply: bytes, remote: dict[str, object], pair: PairDiagnosis, as_json: bool, certs: dict[str, Path], tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     if remote["outcome"] == "tls_error":
@@ -1010,8 +1202,8 @@ def test_cli_end_to_end_classifications_and_freshness(
         config = _config(tmp_path, local=f"http://127.0.0.1:{local_port}", remote=f"https://127.0.0.1:{remote_port}")
         code = route_probe.main(["--config", str(config), *["--json"] * as_json])
     out, err = capsys.readouterr()
-    assert (code, err) == (0 if verdict == "available" else 1, "")
-    _assert_report(out, as_json, [remote, LOCAL_READ], verdict)
+    assert (code, err) == (0 if pair.remote_availability == "available" else 1, "")
+    _assert_report(out, as_json, [remote, LOCAL_READ], pair)
 
 
 def test_available_remote_with_local_401_still_fails_the_run(
@@ -1025,7 +1217,224 @@ def test_available_remote_with_local_401_still_fails_the_run(
     rows = [
         _row("remote", *DASHBOARD_READ, **FRESH), _row("local", "auth_challenge", "http_401", "dashboard_server"),
     ]
-    _assert_report(capsys.readouterr().out, False, rows, "available")
+    _assert_report(
+        capsys.readouterr().out,
+        False,
+        rows,
+        PairDiagnosis("available", "auth_gated", "remote_healthy_local_auth_challenge", "use_authenticated_fallback"),
+    )
+
+
+STALE_AGE = {
+    "snapshot_at": "2026-01-02T03:01:04Z", "freshness": "stale", "freshness_age_seconds": 181, "poller_health": "ok",
+}
+STALE_POLLER = {**FRESH, "freshness": "stale", "poller_health": "stale"}
+
+
+@as_text_and_json
+@pytest.mark.parametrize(("remote_reply", "local_reply", "expected_rows", "pair", "expected_code"), [
+    (
+        _status_reply(503, "canary"),
+        _status_reply(401),
+        [
+            _row("remote", "service_unavailable", "http_503", "proxy_or_other"),
+            _row("local", "auth_challenge", "http_401", "dashboard_server"),
+        ],
+        PairDiagnosis(
+            "unavailable", "auth_gated", "remote_503_local_auth_challenge",
+            "stop_do_not_resubmit_use_authenticated_fallback",
+        ),
+        1,
+    ),
+    (
+        _status_reply(503),
+        _status_reply(401),
+        [
+            _row("remote", "service_unavailable", "http_503", "dashboard_server"),
+            _row("local", "auth_challenge", "http_401", "dashboard_server"),
+        ],
+        PairDiagnosis(
+            "unavailable", "auth_gated", "remote_503_local_auth_challenge",
+            "stop_do_not_resubmit_use_authenticated_fallback",
+        ),
+        1,
+    ),
+    (
+        _status_reply(503, "canary"),
+        _snapshot_reply(181),
+        [
+            _row("remote", "service_unavailable", "http_503", "proxy_or_other"),
+            _row("local", *DASHBOARD_READ, **STALE_AGE),
+        ],
+        PairDiagnosis("unavailable", "stale", "remote_503_local_stale_health", "stop_do_not_resubmit_inspect_host"),
+        1,
+    ),
+    (
+        _status_reply(503),
+        _snapshot_reply(state="stale"),
+        [
+            _row("remote", "service_unavailable", "http_503", "dashboard_server"),
+            _row("local", *DASHBOARD_READ, **STALE_POLLER),
+        ],
+        PairDiagnosis("unavailable", "stale", "remote_503_local_stale_health", "stop_do_not_resubmit_inspect_host"),
+        1,
+    ),
+    (
+        _status_reply(503, "canary"),
+        _snapshot_reply(),
+        [
+            _row("remote", "service_unavailable", "http_503", "proxy_or_other"),
+            LOCAL_READ,
+        ],
+        PairDiagnosis(
+            "unavailable", "fresh", "remote_503_local_fresh", "use_authenticated_fallback_and_inspect_proxy",
+        ),
+        1,
+    ),
+    (
+        SILENT,
+        _status_reply(401),
+        [
+            _row("remote", "timeout", "none"),
+            _row("local", "auth_challenge", "http_401", "dashboard_server"),
+        ],
+        PairDiagnosis(
+            "unavailable", "auth_gated", "remote_timeout_local_auth_challenge",
+            "stop_do_not_resubmit_use_authenticated_fallback",
+        ),
+        1,
+    ),
+    (
+        UNTRUSTED_TLS,
+        _status_reply(401),
+        [
+            _row("remote", "tls_error", "none"),
+            _row("local", "auth_challenge", "http_401", "dashboard_server"),
+        ],
+        PairDiagnosis(
+            "unavailable", "auth_gated", "remote_tls_error_local_auth_challenge", "inspect_tls_or_proxy_config",
+        ),
+        1,
+    ),
+    (
+        None,
+        _status_reply(401),
+        [_row("local", "auth_challenge", "http_401", "dashboard_server")],
+        PairDiagnosis(
+            "unverified", "auth_gated", "local_auth_only_remote_unverified",
+            "probe_remote_or_use_authenticated_fallback",
+        ),
+        1,
+    ),
+    (
+        _snapshot_reply(),
+        _snapshot_reply(181),
+        [
+            _row("remote", *DASHBOARD_READ, **FRESH),
+            _row("local", *DASHBOARD_READ, **STALE_AGE),
+        ],
+        PairDiagnosis("available", "stale", "stale_health", "stop_do_not_resubmit_inspect_host"),
+        1,
+    ),
+    (
+        _snapshot_reply(181),
+        _snapshot_reply(state="stale"),
+        [
+            _row("remote", *DASHBOARD_READ, **STALE_AGE),
+            _row("local", *DASHBOARD_READ, **STALE_POLLER),
+        ],
+        PairDiagnosis("stale", "stale", "stale_health", "stop_do_not_resubmit_inspect_host"),
+        1,
+    ),
+    (
+        _snapshot_reply(state="stale"),
+        _status_reply(401),
+        [
+            _row("remote", *DASHBOARD_READ, **STALE_POLLER),
+            _row("local", "auth_challenge", "http_401", "dashboard_server"),
+        ],
+        PairDiagnosis("stale", "auth_gated", "stale_health", "stop_do_not_resubmit_inspect_host"),
+        1,
+    ),
+    (
+        None,
+        _snapshot_reply(181),
+        [_row("local", *DASHBOARD_READ, **STALE_AGE)],
+        PairDiagnosis("unverified", "stale", "stale_health", "stop_do_not_resubmit_inspect_host"),
+        1,
+    ),
+    (
+        _snapshot_reply(),
+        _snapshot_reply(),
+        [_row("remote", *DASHBOARD_READ, **FRESH), LOCAL_READ],
+        PairDiagnosis("available", "fresh", "both_vantages_healthy", "none"),
+        0,
+    ),
+    (
+        _snapshot_reply(),
+        None,
+        [_row("remote", *DASHBOARD_READ, **FRESH)],
+        PairDiagnosis("available", "unverified", "remote_only_healthy", "none"),
+        0,
+    ),
+], ids=[
+    "remote-503-proxy-local-401",
+    "remote-503-dashboard-local-401",
+    "remote-503-local-stale-age",
+    "remote-503-local-stale-poller",
+    "remote-503-local-fresh",
+    "remote-timeout-local-401",
+    "remote-tls-local-401",
+    "remote-unprobed-local-401",
+    "remote-fresh-local-stale",
+    "both-stale",
+    "remote-stale-local-401",
+    "local-stale-alone",
+    "healthy-pair",
+    "remote-only-healthy",
+])
+def test_cli_synthetic_route_pairs(
+    remote_reply: bytes | object | None,
+    local_reply: bytes | None,
+    expected_rows: list[dict[str, object]],
+    pair: PairDiagnosis,
+    expected_code: int,
+    as_json: bool,
+    certs: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if remote_reply is UNTRUSTED_TLS:
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    else:
+        monkeypatch.setenv("SSL_CERT_FILE", str(certs["loopback"]))
+    if remote_reply == SILENT:
+        monkeypatch.setattr(route_probe, "_TIMEOUT", 0.3)
+    monkeypatch.setattr(route_probe, "_now", lambda: CLOCK)
+
+    urls: dict[str, str] = {}
+    with contextlib.ExitStack() as stack:
+        if remote_reply is SILENT:
+            remote_port = port_of(stack.enter_context(_canary()))
+            urls["remote"] = f"https://127.0.0.1:{remote_port}"
+        elif remote_reply is UNTRUSTED_TLS:
+            remote_port, _ = stack.enter_context(_server(_snapshot_reply(), _tls(certs["loopback"])))
+            urls["remote"] = f"https://127.0.0.1:{remote_port}"
+        elif isinstance(remote_reply, bytes):
+            remote_port, _ = stack.enter_context(_server(remote_reply, _tls(certs["loopback"])))
+            urls["remote"] = f"https://127.0.0.1:{remote_port}"
+        if local_reply is not None:
+            local_port, _ = stack.enter_context(_server(local_reply))
+            urls["local"] = f"http://127.0.0.1:{local_port}"
+        config = _config(tmp_path, **urls)
+        code = route_probe.main(["--config", str(config), *["--json"] * as_json])
+
+    out, err = capsys.readouterr()
+    assert (code, err) == (expected_code, "")
+    _assert_report(out, as_json, expected_rows, pair)
+    for leak in ("canary", "127.0.0.1", str(tmp_path)):
+        assert leak not in out
 
 
 GOOD = Probe("remote", "http_response", "http_200", "2026-01-02T03:04:05Z", b"canary")
@@ -1083,6 +1492,11 @@ def test_failures_are_bounded(
     ("freshness_age_seconds", "1"),
     ("freshness_age_seconds", True),
     ("remote_availability", "canary"),
+    ("pair:remote_availability", "canary"),
+    ("pair:local_health", "canary"),
+    ("pair:diagnosis", "canary"),
+    ("pair:next_action", "canary"),
+    ("pair:object", "canary"),
 ])
 def test_unbounded_results_are_not_printed(
     field: str, value: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -1090,6 +1504,12 @@ def test_unbounded_results_are_not_printed(
     result = ProbeResult(**_row("local", *DASHBOARD_READ, **FRESH))
     if field == "remote_availability":
         monkeypatch.setattr(route_probe, "remote_availability", lambda _results: value)
+    elif field == "pair:object":
+        monkeypatch.setattr(route_probe, "diagnose_pair", lambda _results: value)
+    elif field.startswith("pair:"):
+        base = PairDiagnosis("available", "fresh", "both_vantages_healthy", "none")
+        bad_pair = dataclasses.replace(base, **{field.removeprefix("pair:"): value})
+        monkeypatch.setattr(route_probe, "diagnose_pair", lambda _results: bad_pair)
     else:
         result = dataclasses.replace(result, **{field: value})
     monkeypatch.setattr(route_probe, "fetch", lambda *_args, **_kwargs: GOOD)
