@@ -40,6 +40,7 @@ import weakref
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal, Protocol
 
@@ -1145,18 +1146,28 @@ class SQLiteJobQueue:
         with self._connect() as connection:
             from lib.qa_proof_placement import no_qualification_hold, no_submitted_attempt_for_job
 
+            params = [now, now, job.id, expected]
             predicate += no_submitted_attempt_for_job(connection)
             if job.state == "running":
                 predicate += _no_remote_start(connection) + _not_claimed(connection)
             elif job.request.recipient in HARNESSES:
                 predicate += no_qualification_hold(connection)
+            if job.state == "queued" and job.request.recipient != "grok" and _has_table(connection, "verified_pins"):
+                predicate += f"""
+                    AND NOT EXISTS (
+                        SELECT 1 FROM verified_pins
+                        WHERE repo = lower(jobs.repo) AND ticket_id = jobs.ticket_id
+                          AND ({_BLOCKING_PIN})
+                    )
+                """
+                params.append(now)
             changed = connection.execute(
                 f"""
                 UPDATE jobs
                 SET state = 'failed', finished_at = ?, last_activity_at = ?
                 WHERE id = ? AND {predicate}
                 """,
-                (now, now, job.id, expected),
+                params,
             ).rowcount
             if changed:
                 _ensure_job_events(connection)
@@ -1258,8 +1269,136 @@ class SQLiteJobQueue:
                 exposure.ensure_table(connection)
                 ensure_verify_upkeep_tables(connection)
                 ensure_deploy_events_table(connection)
+                ensure_verified_pin_tables(connection)
         except sqlite3.DatabaseError as exc:
             raise QueueError("database file is not valid SQLite") from exc
+
+
+@dataclass(frozen=True)
+class VerifiedPin:
+    repo: str
+    ticket_id: str
+    blocker: str
+    consumer: str
+    pr_repo: str
+    pr_number: int
+    source_sha: str
+    base_sha: str
+    artifact_digest: str
+    decided_at: float
+    checked_at: float
+    fresh_until: float
+
+
+_PIN_STAGES = ("intake", "recheck", "claim", "handoff")
+_BLOCKING_PIN = "state = 'stale' OR fresh_until <= ?"
+
+
+def ensure_verified_pin_tables(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS verified_pins (
+            repo TEXT NOT NULL, ticket_id TEXT NOT NULL, blocker TEXT NOT NULL,
+            consumer TEXT NOT NULL, pr_repo TEXT NOT NULL, pr_number INTEGER NOT NULL,
+            source_sha TEXT NOT NULL, base_sha TEXT NOT NULL, artifact_digest TEXT NOT NULL,
+            decided_at REAL NOT NULL, checked_at REAL NOT NULL, fresh_until REAL NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('fresh', 'stale')),
+            PRIMARY KEY (repo, ticket_id, blocker)
+        )"""
+    )
+    connection.execute(
+        f"""CREATE TABLE IF NOT EXISTS verified_pin_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo TEXT NOT NULL, ticket_id TEXT NOT NULL, blocker TEXT NOT NULL, at REAL NOT NULL,
+            stage TEXT NOT NULL CHECK (stage IN {_PIN_STAGES}),
+            outcome TEXT NOT NULL CHECK (outcome IN ('fresh', 'refreshed', 'stale')),
+            reason_code TEXT
+        )"""
+    )
+
+
+def _check_pin_times(*times: float) -> None:
+    if not all(isfinite(t) for t in times):
+        raise QueueError("pin times must be finite")
+
+
+def _check_pin_window(checked_at: float, fresh_until: float) -> None:
+    _check_pin_times(checked_at, fresh_until)
+    if fresh_until <= checked_at:
+        raise QueueError("fresh_until must be after checked_at")
+
+
+def stamp_pin(connection: sqlite3.Connection, pin: VerifiedPin, *, at: float) -> None:
+    _check_pin_times(pin.decided_at, at)
+    _check_pin_window(pin.checked_at, pin.fresh_until)
+    key = (pin.repo.lower(), pin.ticket_id, pin.blocker)
+    connection.execute(
+        """INSERT INTO verified_pins (
+            repo, ticket_id, blocker, consumer, pr_repo, pr_number, source_sha, base_sha,
+            artifact_digest, decided_at, checked_at, fresh_until, state
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fresh')
+        ON CONFLICT(repo, ticket_id, blocker) DO UPDATE SET
+            consumer = excluded.consumer, pr_repo = excluded.pr_repo, pr_number = excluded.pr_number,
+            source_sha = excluded.source_sha, base_sha = excluded.base_sha,
+            artifact_digest = excluded.artifact_digest, decided_at = excluded.decided_at,
+            checked_at = excluded.checked_at, fresh_until = excluded.fresh_until, state = 'fresh'""",
+        (*key, pin.consumer, pin.pr_repo, pin.pr_number, pin.source_sha, pin.base_sha,
+         pin.artifact_digest, pin.decided_at, pin.checked_at, pin.fresh_until),
+    )
+    connection.execute(
+        """INSERT INTO verified_pin_events (repo, ticket_id, blocker, at, stage, outcome)
+           VALUES (?, ?, ?, ?, 'intake', 'fresh')""", (*key, at),
+    )
+
+
+def refresh_pin(
+    connection: sqlite3.Connection, repo: str, ticket_id: str, blocker: str, *,
+    checked_at: float, fresh_until: float,
+) -> bool:
+    _check_pin_window(checked_at, fresh_until)
+    key = (repo.lower(), ticket_id, blocker)
+    changed = connection.execute(
+        """UPDATE verified_pins SET checked_at = ?, fresh_until = ?
+           WHERE repo = ? AND ticket_id = ? AND blocker = ? AND state = 'fresh'""",
+        (checked_at, fresh_until, *key),
+    ).rowcount
+    if changed:
+        connection.execute(
+            """INSERT INTO verified_pin_events (repo, ticket_id, blocker, at, stage, outcome)
+               VALUES (?, ?, ?, ?, 'recheck', 'refreshed')""", (*key, checked_at),
+        )
+    return bool(changed)
+
+
+def mark_pin_stale(
+    connection: sqlite3.Connection, repo: str, ticket_id: str, blocker: str, *,
+    at: float, stage: str, reason_code: str,
+) -> None:
+    _check_pin_times(at)
+    if stage not in _PIN_STAGES:
+        raise QueueError("invalid pin stage")
+    if not isinstance(reason_code, str) or not re.fullmatch("[a-z][a-z-]*", reason_code):
+        raise QueueError("invalid pin reason code")
+    key = (repo.lower(), ticket_id, blocker)
+    if connection.execute(
+        """UPDATE verified_pins SET state = 'stale'
+           WHERE repo = ? AND ticket_id = ? AND blocker = ?""", key,
+    ).rowcount:
+        connection.execute(
+            """INSERT INTO verified_pin_events (repo, ticket_id, blocker, at, stage, outcome, reason_code)
+               VALUES (?, ?, ?, ?, ?, 'stale', ?)""", (*key, at, stage, reason_code),
+        )
+
+
+def pinned_blocked(connection: sqlite3.Connection, now: float) -> frozenset[tuple[str, str]]:
+    _check_pin_times(now)
+    if not _has_table(connection, "verified_pins"):
+        return frozenset()
+    return frozenset(
+        (repo, ticket_id) for repo, ticket_id in connection.execute(
+            f"SELECT repo, ticket_id FROM verified_pins WHERE {_BLOCKING_PIN}",
+            (now,),
+        )
+    )
 
 
 def ensure_deploy_events_table(connection: sqlite3.Connection) -> None:
@@ -1555,6 +1694,7 @@ def claim_order(
     )
     held = held_repos(connection)
     blocked = ownership.Blocked(connection)
+    blocked_by_pins = frozenset() if recipient == "grok" else pinned_blocked(connection, now)
     candidates = [
         Candidate(
             str(job_id), str(repo), str(ticket_id), str(action), float(created_at), is_resume(detail)
@@ -1568,6 +1708,7 @@ def claim_order(
             (recipient,),
         )
         if not venue_held(detail) and (venue is None or job_venue(detail) == venue)
+        and (str(repo).lower(), str(ticket_id)) not in blocked_by_pins
         and str(repo).lower() not in held and not blocked(str(repo), str(ticket_id))
     ]
     marks = priority_marks(connection) if candidates else {}
