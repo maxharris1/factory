@@ -4,6 +4,12 @@ from dataclasses import replace
 import pytest
 
 from lib.dispatcher import LINEAR_HANDOFF_QUERY, TicketRef
+from lib.intake_live import (
+    LINEAR_ASSIGNED_INTAKE_QUERY,
+    LINEAR_INTAKE_MAX_PAGES,
+    LINEAR_INTAKE_QUERY,
+    LinearIntakeClient,
+)
 from lib.orch_yml import LINEAR_POLL_SECONDS
 from lib.poll_source import (
     LINEAR_COMPLEXITY_PER_HOUR,
@@ -45,12 +51,19 @@ class Linear:
             return linear_states_page(request["variables"])
         if request["query"].startswith("query FactoryPoll"):
             return linear_search_page([])
+        if intake_read(request):
+            page = {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+            return HTTPResult(200, json.dumps({"data": {"issues": page}}))
         found = self.by_key.get(request["variables"]["id"])
         return HTTPResult(200, json.dumps({"data": {"issue": found}}))
 
     def take(self) -> list[dict]:
         taken, self.requests = self.requests, []
         return taken
+
+
+def intake_read(request: dict) -> bool:
+    return request["query"] in (LINEAR_INTAKE_QUERY, LINEAR_ASSIGNED_INTAKE_QUERY)
 
 
 def tracked_read(request: dict) -> bool:
@@ -143,3 +156,65 @@ def test_window_total_never_exceeds_share(seconds: int, order: str) -> None:
             <= COMPLEXITY_LIMIT
         )
     assert max(len(requests) for requests in grouped) >= REQUEST_LIMIT - 2
+
+
+@pytest.mark.parametrize(
+    ("fresh_reads", "intake_first"), [(3, True), (4, False)], ids=["intake-first", "fresh-first"]
+)
+def test_identical_allowlists_leave_room_for_dirty_discovery(
+    fresh_reads: int, intake_first: bool
+) -> None:
+    assert (REQUEST_LIMIT, COMPLEXITY_LIMIT, LINEAR_INTAKE_MAX_PAGES) == (20, 25_000, 40)
+    pending, *others = DIRTY
+    linear = Linear()
+    clock = Clock()
+    source, _gh = source_for(replace(webhook_config(), poll_seconds=30), linear, clock=clock)
+    dirty = FakeDirty()
+    dirty.add(f"id-{pending}", pending, 0.0)
+    source.linear_dirty = dirty
+    source.active_tickets = lambda: frozenset((REPO, ticket) for ticket in TRACKED)
+    refs = tuple(TicketRef(REPO, ticket, "linear") for ticket in TRACKED)
+    projects = [f"proj-{number}" for number in range(7)]
+    allowlists = {project: frozenset({"user-1", "user-2"}) for project in projects[1:]}
+    client = LinearIntakeClient(source, dict.fromkeys(projects, REPO))
+
+    def intake() -> None:
+        assert client.linear_intake(frozenset(projects), "In Progress", allowlists) == []
+
+    def fresh() -> None:
+        for identifier in others[:fresh_reads]:
+            assert source.fresh_ticket(TicketRef(REPO, identifier, "linear")) is not None
+
+    windows_read = []
+    for _ in range(10):
+        source.begin_cycle()
+        if source._linear_due:
+            source.linear_states(refs)
+            with source.discovery():
+                source.reserve_tracked_linear(len(refs))
+                for step in (intake, fresh) if intake_first else (fresh, intake):
+                    step()
+            source.linear_candidates(
+                LINEAR_HANDOFF_QUERY, exclude=frozenset(TRACKED), reserve=len(refs)
+            )
+            source.tracked_tickets(refs)
+            windows_read.append(linear.take())
+        source.end_cycle()
+        clock.now += 30
+
+        assert dirty.acked[:1] == [[f"id-{pending}"]]
+
+    assert len(windows_read) == 5
+    dirty_reads = [
+        sum(request["variables"].get("id") == f"id-{pending}" for request in requests)
+        for requests in windows_read
+    ]
+    assert dirty_reads == [1, 0, 0, 0, 0]
+    for requests in windows_read:
+        assert sum(map(intake_read, requests)) == 2
+        assert any(request["variables"].get("id") in TRACKED for request in requests)
+        assert len(requests) <= REQUEST_LIMIT
+        assert (
+            sum(_linear_request_complexity(request["query"]) for request in requests)
+            <= COMPLEXITY_LIMIT
+        )
