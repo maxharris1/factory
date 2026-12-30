@@ -1,20 +1,25 @@
+import base64
+import json
 import logging
 import socket
 import subprocess
+import sys
+import time
 import traceback
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 from typing import get_args
 
 import pytest
 
 from lib import release_coordination
 from lib.artifact_store import scan_public_text
+from lib.commands import ops
 from lib.contract_packet import (
     VERSIONS, bind_private_record, check_binding, export_packet, generate_synthetic_example, verify_packet,
 )
 from lib.feeder.template import IntakeIssue
 from lib.feeder_gates import Progress, Ref, RefStatus
-from lib.orch_yml import Intake, OrchConfig, Project
+from lib.orch_yml import Intake, OrchConfig, Project, load_orch_yml
 from lib.release_coordination import (
     COORDINATION_REASON_CODES, CoordinationReasonCode, CoordinationRefused, ReleasePair, ReleaseSide, SidePreview,
     TrustedSource, check_side_source, preview_release, render_preview, side_consumer_id, trusted_source,
@@ -477,3 +482,183 @@ def test_fingerprint_changes_with_each_bound_input():
     assert unauthorized.linear.fingerprint == base.linear.fingerprint
     assert unauthorized.fingerprint != base.fingerprint
     assert base.linear.fingerprint != base.github.fingerprint
+
+
+APPROVER = "approver-sentinel"
+LINEAR_USER_ID = "00000000-0000-4000-8000-000000000011"
+ORCH_PROJECTS = f"""\
+poll_seconds: 60
+projects:
+  - repo: {LINEAR_REPO}
+    linear_project_id: {LINEAR_PROJECT}
+    intake:
+      linear_state: Todo
+      linear_assignees: {{{LINEAR_PROJECT}: [{LINEAR_USER_ID}]}}
+  - repo: {GITHUB_REPO}
+    intake: {{label: "factory:ready", github_assignees: [github-taker-sentinel]}}
+linear: {{api_key_env: TEST_LINEAR_KEY}}
+trusted_logins: {{{GITHUB_ACTOR}: [claude-bot]}}
+trusted_linear_users: {{{LINEAR_ACTOR}: [claude-bot]}}
+"""
+ORCH_SETTINGS = f"""\
+dashboard:
+  settings: {{spool: /srv/spool, spool_owner: dash, approver: {APPROVER}}}
+"""
+CLI_LINEAR = with_receipt("linear", assignee=LINEAR_USER_ID)
+UNREADABLE = "release preview: pair or receipt fixture is unreadable\n"
+
+
+def as_json(value):
+    if isinstance(value, dict):
+        return {key: as_json(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list, frozenset)):
+        return [as_json(item) for item in value]
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode()
+    return value.value if isinstance(value, Progress) else value
+
+
+def side_json(own):
+    return {
+        item.name: as_json(asdict(value) if hasattr(value, "__dataclass_fields__") else value)
+        for item in fields(own) if item.name not in ("project", "config", "receipt")
+        for value in [getattr(own, item.name)]
+    }
+
+
+@pytest.fixture
+def release_cli(tmp_path, monkeypatch, capsys):
+    orch, pair_path, receipts = tmp_path / "orch.yml", tmp_path / "pair.json", tmp_path / "receipts"
+    orch.write_text(ORCH_PROJECTS + ORCH_SETTINGS, encoding="utf-8")
+    receipts.mkdir()
+
+    def write(linear=CLI_LINEAR, github=GITHUB, *, statuses=STATUSES, **top):
+        data = {
+            "schema": "factory-release-pair/v1", "authorized": True, "blocker": asdict(BLOCKER),
+            "statuses": [as_json([asdict(ref), asdict(status)]) for ref, status in statuses.items()],
+            "linear": side_json(linear), "github": side_json(github), **top,
+        }
+        pair_path.write_text(json.dumps(data), encoding="utf-8")
+        for own in (linear, github):
+            path = receipts / f"{own.consumer.tracker}.json"
+            path.write_text(json.dumps(as_json(asdict(own.receipt))), encoding="utf-8")
+        return data
+
+    def run(actor=APPROVER, pair=pair_path):
+        with monkeypatch.context() as patch:
+            patch.setattr(time, "time", lambda: NOW)
+            for owner, name in ((subprocess, "run"), (subprocess, "Popen"), (socket, "socket")):
+                patch.setattr(owner, name, lambda *a, **kw: pytest.fail("the preview must stay offline"))
+            code = ops.release_preview_command([
+                "--actor", actor, "--pair", str(pair), "--receipts", str(receipts), "--orch", str(orch),
+            ])
+        out, err = capsys.readouterr()
+        return code, out, err
+
+    run.write, run.orch, run.pair, run.receipts = write, orch, pair_path, receipts
+    return run
+
+
+def test_release_preview_cli_default_off_and_unauthorized(release_cli, capsys, tmp_path):
+    assert ops.release_preview_command([]) == 2
+    assert ops.release_preview_command(["--help"]) == 0
+    assert "--receipts" in capsys.readouterr().out
+    module = subprocess.run(
+        [sys.executable, "-W", "error", "-m", "lib.commands.ops", "release-preview", "--help"],
+        cwd=ops.ROOT, capture_output=True, text=True, timeout=60,
+    )
+    assert (module.returncode, module.stderr) == (0, "") and "--receipts" in module.stdout
+
+    unauthorized = (1, "", "release preview: unauthorized\n")
+    data = release_cli.write()
+    assert release_cli(actor="intruder-sentinel") == unauthorized
+    assert release_cli(actor="intruder-sentinel", pair=tmp_path / "missing.json") == unauthorized
+    configured = release_cli.orch.read_text(encoding="utf-8")
+    release_cli.orch.write_text(ORCH_PROJECTS, encoding="utf-8")
+    assert release_cli() == unauthorized
+    release_cli.orch.unlink()
+    assert release_cli() == unauthorized
+    release_cli.orch.write_text(configured, encoding="utf-8")
+
+    waiting = render_preview(preview(authorized=False))
+    assert waiting.count("waits (coordination-unauthorized)") == 2
+    release_cli.write(authorized=False)
+    assert release_cli() == (3, waiting, "")
+    release_cli.pair.write_text(
+        json.dumps({key: value for key, value in data.items() if key != "authorized"}), encoding="utf-8",
+    )
+    assert release_cli() == (3, waiting, "")
+
+    linear = data["linear"]
+    status = data["statuses"][0]
+    for changed in (
+        {"schema": "factory-release-pair/v2"},
+        {"extra-sentinel": "value-sentinel"},
+        {"authorized": 1},
+        {"statuses": [status, status]},
+        {"statuses": [[status[0], {"progress": "sentinel"}]]},
+        {"linear": None},
+        {"linear": {**linear, "project": {"repo": LINEAR_REPO}}},
+        {"linear": {**linear, "config": {}}},
+        {"linear": {**linear, "evidence": "sentinel not base64"}},
+        {"linear": {**linear, "consumer": {**linear["consumer"], "tracker": "sentinel"}}},
+        {"linear": {**linear, "consumer": {**linear["consumer"], "repo": OTHER_REPO}}},
+        {"linear": {**linear, "consumer": {**linear["consumer"], "repo": MALFORMED_REPO}}},
+        {"linear": {**linear, "policy": {**linear["policy"], "max_read_age_seconds": float("nan")}}},
+        {"linear": {**linear, "policy": {**linear["policy"], "max_read_age_seconds": 10**400}}},
+        {"linear": {key: value for key, value in linear.items() if key != "record"}},
+        {"linear": data["github"], "github": linear},
+    ):
+        release_cli.pair.write_text(json.dumps({**data, **changed}), encoding="utf-8")
+        assert release_cli() == (2, "", UNREADABLE), changed
+
+    whole = json.dumps(data)
+    for text in (
+        "{sentinel", "[" * 100_000, "[]",
+        whole.replace('"authorized": true', '"authorized": false, "authorized": true', 1),
+    ):
+        release_cli.pair.write_text(text, encoding="utf-8")
+        assert release_cli() == (2, "", UNREADABLE)
+    release_cli.pair.write_text(whole, encoding="utf-8")
+    assert release_cli()[0] == 0
+    (release_cli.receipts / "github.json").unlink()
+    assert release_cli() == (2, "", UNREADABLE)
+
+
+def test_release_preview_cli_reports_both_sides(release_cli):
+    release_cli.write()
+    config, findings = load_orch_yml(release_cli.orch)
+    assert findings == []
+    projects = {project.repo: project for project in config.projects}
+
+    def trusted(own):
+        return replace(own, project=projects[own.consumer.repo], config=config)
+
+    mismatch = {"source_repo": OTHER_REPO}
+    cases = [
+        ({}, "ready", "ready"),
+        ({"linear": replace(CLI_LINEAR, receipt=replace(
+            CLI_LINEAR.receipt, body="Blocked by private-sentinel/upstream#1",
+        ))}, "waits (blocker-open)", "ready"),
+        ({"github": with_blocker("github", 1)}, "ready", "waits (blocker-open)"),
+        ({"linear": replace(CLI_LINEAR, record=replace(CLI_LINEAR.record, **mismatch))},
+         "waits (source-mismatch)", "ready"),
+        ({"github": with_record("github", **mismatch)}, "ready", "waits (source-mismatch)"),
+        ({"linear": with_receipt("linear")}, "waits (disallowed-assignee)", "ready"),
+    ]
+    for changed, linear_line, github_line in cases:
+        sides = {"linear": CLI_LINEAR, "github": GITHUB, **changed}
+        release_cli.write(**sides, statuses=BLOCKED_STATUSES)
+        code, out, err = release_cli()
+        assert (code, err) == (0, "")
+        assert out == render_preview(preview(
+            trusted(sides["linear"]), trusted(sides["github"]), statuses=BLOCKED_STATUSES,
+        ))
+        assert out.splitlines()[1:3] == [f"- linear: {linear_line}", f"- github: {github_line}"]
+        assert out.endswith("Each tracker is written separately; no cross-service write is atomic.\n")
+        private = nested_text(ReleasePair(sides["linear"], sides["github"], BLOCKER))
+        private |= {"sentinel", str(release_cli.pair)}
+        assert not [
+            word for word in private
+            if word.strip() and word.lower() not in WORDS_ALSO_IN_FIXED_VOCABULARY and word.lower() in out.lower()
+        ]
