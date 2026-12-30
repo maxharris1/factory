@@ -11,6 +11,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import NamedTuple
 
 import pytest
+from markdown_it import MarkdownIt
 
 from lib.dispatch.plan import PlanCoordinator
 from lib.factory_md import RECOMMENDED_MAX_DEPTH, FactoryConfig, HoldConfig, QaConfig, QaLane
@@ -18,7 +19,7 @@ from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.followups import SplitPart, split_issue
 from lib.handoff import plan_estimate
-from lib.initiative_requirements import Exclusion, Initiative
+from lib.initiative_requirements import Exclusion, Initiative, Outcome, ProofMethod, Slice
 from lib.journeys import Journey
 from lib.linear_split import (
     DECISION_STATE,
@@ -46,8 +47,10 @@ from lib.linear_split import (
     over_size_summary,
     parent_constraints,
     parse_linear_split_parts,
+    preview_linear_split,
     proposal_fingerprint,
     render_linear_child_body,
+    render_private_preview,
     source_revision_binding,
     split_depths,
 )
@@ -3580,6 +3583,801 @@ def test_build_linear_child_specs_rejects_invalid_input(kwargs, match):
         build_linear_child_specs(**defaults)
 
 
+E2E_SOURCE_BODY = """\
+Risk: high
+Plan first: no
+Depends on: none
+Touches: lib/export.py, tests/test_export.py, docs/export.md
+Features: replay, new:upload-file
+
+## Goal
+
+Export replays.
+
+## Out of scope
+
+- Rollout
+
+## Acceptance criteria
+
+- ac-1: Write the export file (req: export) proof: unit
+- ac-2: Document the format (req: guide) proof: docs
+- ac-3: qa(upload-file): Upload an export (req: upload) proof: journey
+"""
+E2E_PLAN = """\
+## Plan
+
+Estimate: 500
+
+## Proposed split
+
+### Document exports
+
+- ac-1: Document the format (req: guide) proof: docs
+
+Touches: docs/export.md
+Depends on: part 2
+Estimate: 60
+
+### Build the exporter
+
+- ac-1: Write the export file (req: export) proof: unit
+
+Touches: lib/export.py, tests/test_export.py, lib/other.py
+Depends on: none
+Estimate: 240
+
+### Upload exports
+
+- ac-1: qa(upload-file): Upload an export (req: upload) proof: journey
+
+Requires: docker
+Depends on: part 2, LIN-7
+Estimate: 200
+"""
+
+
+def _e2e_inputs():
+    source = _make_issue_snapshot(
+        description=E2E_SOURCE_BODY,
+        project_id="proj-a",
+        team_id="team-1",
+        assignee_id="user-1",
+        labels=("backend", "api"),
+        target_branch="stack/parent",
+    )
+    plan = _make_plan_snapshot(plan_text=E2E_PLAN, plan_url="https://linear.app/team/issue/LIN-10#comment-1")
+    target = _policy_target(initiative=Initiative("init-1", 2, (), (), (), (Exclusion("ex-1", "New secrets", ISSUE),)))
+    return source, plan, target
+
+
+def test_build_linear_child_specs_end_to_end_on_an_oversized_plan():
+    source, plan, target = _e2e_inputs()
+
+    binding = source_revision_binding(source, plan, exclusions=("New secrets",))
+    assert (binding.identifier, binding.issue_id, binding.plan_comment_id) == ("LIN-10", "issue-uuid-1", "comment-1")
+    assert (binding.estimate, binding.deletions) == (500, None)
+    assert binding.description_sha256 == hashlib.sha256(E2E_SOURCE_BODY.encode()).hexdigest()
+    assert binding.plan_sha256 == hashlib.sha256(E2E_PLAN.encode()).hexdigest()
+    assert re.fullmatch(r"[0-9a-f]{16}", binding.intent_revision)
+
+    criteria_count = len(parse_intake(source.description, source.labels).criteria)
+    summary, size_defects = over_size_summary(binding, criteria_count, target.factory)
+    assert (summary, size_defects) == ("estimate=500 x1.6=800 (line 300), criteria=3 (line 6)", ())
+    depths, depth_defects = split_depths(source.identifier, target)
+    assert (depths, depth_defects) == ((1, 2, 2), ())
+
+    parts, parse_defects = parse_linear_split_parts(plan.plan_text)
+    ordered, edges, order_defects = order_linear_split_parts(parts)
+    children, build_defects = build_linear_child_specs(
+        source, plan, target, ordered, parent_constraints(source, target)
+    )
+    assert (parse_defects, order_defects, build_defects) == ((), (), ())
+    assert edges == (
+        NativeBlockerEdge("part-1", None, "part-2"),
+        NativeBlockerEdge("part-1", None, "part-3"),
+        NativeBlockerEdge(None, "LIN-7", "part-3"),
+    )
+
+    assert [(child.part_id, child.title, child.source_part_index, child.estimate) for child in children] == [
+        ("part-1", "Build the exporter", 2, 240),
+        ("part-2", "Document exports", 1, 60),
+        ("part-3", "Upload exports", 3, 200),
+    ]
+    for child in children:
+        assert (child.project_id, child.team_id, child.assignee_id) == ("proj-a", "team-1", "user-1")
+        assert child.target_branch == "stack/parent"
+        assert child.labels == ("api", "backend")
+        assert child.out_of_scope == ("Rollout", "New secrets")
+    assert [(child.touches, child.risk) for child in children] == [
+        (("lib/export.py", "tests/test_export.py"), "high"),
+        (("docs/export.md",), "low"),
+        (("docs/export.md", "lib/export.py", "tests/test_export.py"), "high"),
+    ]
+    assert [(child.requires, child.journeys) for child in children] == [
+        ((), ()),
+        ((), ()),
+        (("docker",), (Journey("upload-file", new=True),)),
+    ]
+    assert [(child.requirement_ids, child.proofs) for child in children] == [
+        (("export",), ("unit",)),
+        (("guide",), ("docs",)),
+        (("upload",), ("journey",)),
+    ]
+
+    _assert_clean_bodies(children)
+    for child in children:
+        assert claims_from_child(child.part_id, child.body) == child.claims
+    coverage = check_split_claims(
+        claims_from_child("parent", source.description), [claim for child in children for claim in child.claims]
+    )
+    assert coverage == CoverageReport()
+
+    source_depth, child_depth, max_depth = depths
+    proposal = LinearSplitProposal(
+        binding=binding,
+        children=children,
+        blocker_edges=edges,
+        coverage=coverage,
+        fingerprint=proposal_fingerprint(
+            binding=binding,
+            children=children,
+            blocker_edges=edges,
+            coverage=coverage,
+            target=target,
+            source_split_depth=source_depth,
+            child_split_depth=child_depth,
+            split_max_depth=max_depth,
+        ),
+        over_size_summary=summary,
+        source_split_depth=source_depth,
+        child_split_depth=child_depth,
+        split_max_depth=max_depth,
+    )
+    assert (proposal.decision_state, proposal.auto_create) == ("waiting-max-size", False)
+    assert json.loads(json.dumps(proposal.to_dict())) == proposal.to_dict()
+
+
+def test_build_linear_child_specs_is_deterministic_across_part_permutations():
+    source, plan, target = _e2e_inputs()
+    constraints = parent_constraints(source, target)
+    parts, _ = parse_linear_split_parts(plan.plan_text)
+
+    def build(raw_parts):
+        ordered, edges, order_defects = order_linear_split_parts(raw_parts)
+        children, build_defects = build_linear_child_specs(source, plan, target, ordered, constraints)
+        assert (order_defects, build_defects) == ((), ())
+        return edges, [replace(child, source_part_index=1) for child in children]
+
+    expected = build(parts)
+    assert len(expected[1]) == 3
+    for order in permutations(range(3)):
+        assert build(_permute_raw_parts(parts, order)) == expected
+
+
+PREVIEW_HEADER = f"""\
+# Private Linear split preview: LIN-10
+
+Private, read-only preview. Nothing was written to Linear.
+Decision state: `waiting-max-size`. Max decides; no child issue is created automatically.
+
+## Source binding
+- Repo: maxharris1/factory
+- Issue: LIN-10 (`issue-uuid-1`), updated 2026-12-29T12:00:00Z
+- Description sha256: `{"a" * 64}`
+- Intent revision: `3f9a10ca27495083`
+- Plan comment: `comment-1`, sha256 `{"b" * 64}`
+- Plan estimate: 640, deletions: 12
+"""
+
+
+def test_render_private_preview_valid_proposal():
+    assert render_private_preview(_make_preview_result()) == f"""\
+{PREVIEW_HEADER}
+## Proposal
+- Fingerprint: `{"f" * 64}`
+- Over size: Estimate 640 exceeds max\\_size 300
+- Split depth: source 1, children 2, limit 3
+- Coverage: passes; deferred: `later`
+
+### Native blocker edges
+- `part-1` blocks `part-2`
+- `LIN-9` blocks `part-2`
+
+### Children
+
+#### 1. part-1: Add proposal model
+- Risk: low; estimate: 120
+- Project: `project-uuid-1`; team: `team-uuid-1`; assignee: `user-uuid-1`; target branch: `main`
+- Labels: `backend`
+- Touches: `lib/linear_split.py`
+- Journeys: `replay`, `new:upload-file`
+
+```markdown
+## Goal
+```
+
+#### 2. part-2: Wire preview result
+- Risk: high; estimate: 140
+- Project: `project-uuid-1`; team: `team-uuid-1`; assignee: `user-uuid-1`; target branch: `main`
+- Blocked by parts: `part-1`
+- External blockers: `LIN-9`
+
+```markdown
+## Goal
+```
+"""
+
+
+def test_render_private_preview_optional_child_fields():
+    child = _make_child_spec(
+        project_id=None,
+        team_id=None,
+        assignee_id=None,
+        target_branch=None,
+        touches=("lib/**/*.py", "tests/*.py"),
+        out_of_scope=("No rollout", "No holds, ever"),
+        requires=("staging",),
+        design_refs=("docs/a.md",),
+        requirement_ids=("progress", "seek"),
+        proofs=("header", "scrub"),
+    )
+    proposal = _make_proposal(
+        binding=_make_revision_binding(), children=(child,), blocker_edges=(), coverage=CoverageReport()
+    )
+    text = render_private_preview(
+        _make_preview_result(proposal=proposal, binding=proposal.binding, coverage=proposal.coverage)
+    )
+
+    assert "- Plan estimate: none, deletions: none\n" in text
+    assert "- Coverage: passes\n" in text
+    assert "### Native blocker edges\n- none\n" in text
+    assert """
+- Project: none; team: none; assignee: none; target branch: none
+- Touches: `lib/**/*.py`, `tests/*.py`
+- Out of scope: `No rollout`, `No holds, ever`
+- Requires: `staging`
+- Design refs: `docs/a.md`
+- Requirement IDs: `progress`, `seek`
+- Proofs: `header`, `scrub`
+
+""" in text
+
+
+def _rejected_with_every_gap():
+    return _make_failed_preview_result(
+        defects=(
+            SplitDefect("coverage-gap", "Outcome seek is not covered"),
+            SplitDefect("touches-outside-parent", "part-2 names no paths", part_id="part-2", field="touches"),
+        ),
+        coverage=CoverageReport(
+            missing=("seek",),
+            downgraded=(("progress", ("header", "segments")), ("replay", ("scrub",))),
+            unassigned=("alpha",),
+            unknown=("ghost", "zulu"),
+            invalid_deferrals=("nowhere",),
+            deferred=("later",),
+        ),
+    )
+
+
+def test_render_private_preview_rejected_result():
+    assert render_private_preview(_rejected_with_every_gap()) == f"""\
+{PREVIEW_HEADER}
+## Rejected
+
+### Defects
+- `coverage-gap`: Outcome seek is not covered
+- `touches-outside-parent` (part `part-2`, field `touches`): part-2 names no paths
+
+### Coverage gaps
+- Missing: `seek`
+- Downgraded: `progress` (dropped: `header`, `segments`); `replay` (dropped: `scrub`)
+- Unassigned: `alpha`
+- Unknown: `ghost`, `zulu`
+- Invalid deferrals: `nowhere`
+- Deferred: `later`
+"""
+
+
+@pytest.mark.parametrize(
+    "coverage, expected",
+    [
+        (None, "Coverage was not checked.\n"),
+        (CoverageReport(), "- none\n"),
+        (CoverageReport(deferred=("later",)), "- none\n- Deferred: `later`\n"),
+    ],
+    ids=["unchecked", "passes", "passes-with-deferral"],
+)
+def test_render_private_preview_reports_coverage_without_gaps(coverage, expected):
+    text = render_private_preview(_make_failed_preview_result(coverage=coverage))
+    assert text.endswith(f"### Coverage gaps\n{expected}")
+
+
+@pytest.mark.parametrize("ending", ["", "\n"])
+def test_render_private_preview_fences_bodies_with_backticks(ending):
+    body = "## Goal\n\n```\n# Private Linear split preview: LIN-99\n```"
+    proposal = _make_proposal(children=(_make_child_spec(body=body + ending),))
+    assert render_private_preview(_make_preview_result(proposal=proposal)).endswith(f"\n\n````markdown\n{body}\n````\n")
+
+
+def _displayed_blocks(markdown):
+    """Each heading, list item and fence as the reader sees it, with the text of its code spans."""
+    blocks = []
+    kind = ""
+    for token in MarkdownIt("commonmark").parse(markdown):
+        assert token.type != "html_block", token.content
+        if token.type == "fence":
+            blocks.append(("fence", token.content, []))
+        elif token.type in ("heading_open", "list_item_open"):
+            kind = token.tag
+        elif token.type == "inline":
+            assert {child.type for child in token.children} <= {"text", "code_inline", "softbreak"}, token.content
+            text = "".join(child.content or " " for child in token.children)
+            blocks.append((kind, text, [child.content for child in token.children if child.type == "code_inline"]))
+    return blocks
+
+
+def _displayed_codes(markdown, label):
+    blocks = _displayed_blocks(markdown)
+    return [codes for kind, text, codes in blocks if kind == "li" and text.startswith(f"{label}: ")]
+
+
+def test_render_private_preview_keeps_every_child_visible_after_an_html_title():
+    source, plan, target = _e2e_inputs()
+    plan = replace(plan, plan_text=plan.plan_text.replace("Build the exporter", "Support <textarea> in exports"))
+    parts, _ = parse_linear_split_parts(plan.plan_text)
+    ordered, edges, _ = order_linear_split_parts(parts)
+    children, defects = build_linear_child_specs(source, plan, target, ordered, parent_constraints(source, target))
+    assert defects == ()
+    proposal = _make_proposal(children=children, blocker_edges=edges)
+
+    blocks = _displayed_blocks(render_private_preview(_make_preview_result(proposal=proposal)))
+
+    assert [text for kind, text, _ in blocks if kind == "h4"] == [
+        "1. part-1: Support <textarea> in exports",
+        "2. part-2: Document exports",
+        "3. part-3: Upload exports",
+    ]
+    assert [text for kind, text, _ in blocks if kind == "fence"] == [child.body for child in children]
+
+
+HOSTILE_TEXT = r"<!-- <b> __init__ *a* ~~b~~ [x](y) `c` &amp; C:\_d #"
+
+
+def test_render_private_preview_displays_prose_literally():
+    title = _make_proposal(children=(_make_child_spec(title=HOSTILE_TEXT),), over_size_summary=HOSTILE_TEXT)
+    valid = _displayed_blocks(render_private_preview(_make_preview_result(proposal=title)))
+    assert ("h4", f"1. part-1: {HOSTILE_TEXT}", []) in valid
+    assert ("li", f"Over size: {HOSTILE_TEXT}", []) in valid
+
+    defects = (SplitDefect("child-body-invalid", f"{HOSTILE_TEXT}\n\n# {HOSTILE_TEXT}"),)
+    rejected = _displayed_blocks(render_private_preview(_make_failed_preview_result(defects=defects)))
+    assert ("li", f"child-body-invalid: {HOSTILE_TEXT} # {HOSTILE_TEXT}", ["child-body-invalid"]) in rejected
+
+
+@pytest.mark.parametrize(
+    "tag, expected",
+    [
+        ("`__init__.py`", ["__init__.py"]),
+        ("`alpha, beta`", ["alpha, beta"]),
+        ("alpha, beta", ["alpha", "beta"]),
+        ("``a`b``, `<textarea>`", ["<textarea>", "a`b"]),
+        ("`` `a` ``", ["`a`"]),
+    ],
+)
+def test_render_private_preview_displays_each_coverage_id(tag, expected):
+    def render(required, carried):
+        coverage = check_split_claims(
+            claims_from_criteria("parent", [required]), claims_from_criteria("part-1", carried)
+        )
+        return render_private_preview(_make_failed_preview_result(coverage=coverage))
+
+    assert _displayed_codes(render(f"ac-1: Include file (req: {tag})", []), "Missing") == [expected]
+    assert _displayed_codes(
+        render(f"ac-1: Include file (req: seek) proof: {tag}", ["ac-1: Include file (req: seek)"]), "Downgraded"
+    ) == [["seek", *expected]]
+
+
+ODD_VALUES = ("__init__.py", "a, b", "a", "`tick`", " padded ", "<textarea>", "[x](y)", "&amp;", "C:\\")
+
+
+@pytest.mark.parametrize(
+    "label, field",
+    [
+        ("Unassigned", "unassigned"),
+        ("Unknown", "unknown"),
+        ("Invalid deferrals", "invalid_deferrals"),
+        ("Deferred", "deferred"),
+    ],
+)
+def test_render_private_preview_quotes_each_other_coverage_value(label, field):
+    text = render_private_preview(_make_failed_preview_result(coverage=CoverageReport(**{field: ODD_VALUES})))
+    assert _displayed_codes(text, label) == [list(ODD_VALUES)]
+
+
+@pytest.mark.parametrize(
+    "label, field",
+    [
+        ("Labels", "labels"),
+        ("Touches", "touches"),
+        ("Out of scope", "out_of_scope"),
+        ("Requires", "requires"),
+        ("Design refs", "design_refs"),
+        ("Requirement IDs", "requirement_ids"),
+        ("Proofs", "proofs"),
+    ],
+)
+def test_render_private_preview_quotes_each_child_value(label, field):
+    proposal = _make_proposal(children=(_make_child_spec(**{field: ODD_VALUES}),))
+    text = render_private_preview(_make_preview_result(proposal=proposal))
+    assert _displayed_codes(text, label) == [list(ODD_VALUES)]
+
+
+@pytest.mark.parametrize("build", [_make_preview_result, _rejected_with_every_gap], ids=["valid", "rejected"])
+def test_render_private_preview_is_deterministic(build):
+    result = build()
+    assert render_private_preview(result) == render_private_preview(result) == render_private_preview(build())
+
+
+@pytest.mark.parametrize("value", [_make_proposal(), _make_preview_result().to_dict(), None])
+def test_render_private_preview_rejects_non_result(value):
+    with pytest.raises(TypeError, match="LinearSplitPreviewResult"):
+        render_private_preview(value)
+
+
+def _preview_inputs(*, source=None, plan=None, target=None):
+    base_source, base_plan, base_target = _e2e_inputs()
+    return (
+        replace(base_source, **(source or {})),
+        replace(base_plan, **(plan or {})),
+        replace(base_target, **({"deferrals": ()} | (target or {}))),
+    )
+
+
+def _edited_plan(*edits):
+    text = E2E_PLAN
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return {"plan_text": text}
+
+
+def test_preview_linear_split_end_to_end_on_an_oversized_plan():
+    source, plan, target = _preview_inputs()
+
+    result = preview_linear_split(source, plan, target)
+
+    assert (result.ok, result.defects, result.coverage) == (True, (), CoverageReport())
+    assert result.binding == source_revision_binding(source, plan, exclusions=("New secrets",))
+    proposal = result.proposal
+    assert (proposal.binding, proposal.coverage) == (result.binding, result.coverage)
+    assert proposal.over_size_summary == "estimate=500 x1.6=800 (line 300), criteria=3 (line 6)"
+    assert (proposal.source_split_depth, proposal.child_split_depth, proposal.split_max_depth) == (1, 2, 2)
+    assert (result.decision_state, proposal.decision_state) == ("waiting-max-size", "waiting-max-size")
+    assert (proposal.operator_decision_required, proposal.auto_create) == (True, False)
+
+    children = proposal.children
+    assert [(child.order, child.part_id, child.title, child.estimate) for child in children] == [
+        (1, "part-1", "Build the exporter", 240),
+        (2, "part-2", "Document exports", 60),
+        (3, "part-3", "Upload exports", 200),
+    ]
+    for child in children:
+        assert (child.project_id, child.team_id, child.assignee_id) == ("proj-a", "team-1", "user-1")
+        assert (child.target_branch, child.labels) == ("stack/parent", ("api", "backend"))
+        assert child.out_of_scope == ("Rollout", "New secrets")
+    assert [(child.touches, child.risk, child.requires, child.journeys) for child in children] == [
+        (("lib/export.py", "tests/test_export.py"), "high", (), ()),
+        (("docs/export.md",), "low", (), ()),
+        (
+            ("docs/export.md", "lib/export.py", "tests/test_export.py"),
+            "high",
+            ("docker",),
+            (Journey("upload-file", new=True),),
+        ),
+    ]
+    assert [(child.requirement_ids, child.proofs) for child in children] == [
+        (("export",), ("unit",)),
+        (("guide",), ("docs",)),
+        (("upload",), ("journey",)),
+    ]
+    assert proposal.blocker_edges == (
+        NativeBlockerEdge("part-1", None, "part-2"),
+        NativeBlockerEdge("part-1", None, "part-3"),
+        NativeBlockerEdge(None, "LIN-7", "part-3"),
+    )
+    _assert_clean_bodies(children)
+
+    assert proposal.fingerprint == proposal_fingerprint(
+        binding=result.binding,
+        children=children,
+        blocker_edges=proposal.blocker_edges,
+        coverage=result.coverage,
+        source_split_depth=1,
+        child_split_depth=2,
+        split_max_depth=2,
+        target=target,
+    )
+    assert json.loads(json.dumps(result.to_dict())) == result.to_dict()
+
+    preview = render_private_preview(result)
+    for expected in (
+        "Decision state: `waiting-max-size`.",
+        f"- Description sha256: `{result.binding.description_sha256}`",
+        f"- Intent revision: `{result.binding.intent_revision}`",
+        f"- Plan comment: `comment-1`, sha256 `{result.binding.plan_sha256}`",
+        f"- Fingerprint: `{proposal.fingerprint}`",
+        "- `part-1` blocks `part-2`\n- `part-1` blocks `part-3`\n- `LIN-7` blocks `part-3`\n",
+    ):
+        assert expected in preview
+    children_text = preview.partition("### Children")[2]
+    positions = [children_text.index(child.title) for child in children]
+    assert positions == sorted(positions)
+
+
+def test_preview_linear_split_is_deterministic_across_part_and_dag_reorderings():
+    head, *blocks = E2E_PLAN.split("### ")
+
+    def preview(order):
+        renumbered = f"Depends on: part {order.index(1) + 1}"
+        body = [blocks[index].strip().replace("Depends on: part 2", renumbered) for index in order]
+        plan_text = head + "\n\n".join(f"### {block}" for block in body) + "\n"
+        inputs = _preview_inputs(plan={"plan_text": plan_text})
+        result = preview_linear_split(*inputs)
+        assert result.ok, result.defects
+        assert preview_linear_split(*inputs) == result
+        assert [child.source_part_index for child in result.proposal.children] == [
+            order.index(index) + 1 for index in (1, 0, 2)
+        ]
+        return (
+            [replace(child, source_part_index=1) for child in result.proposal.children],
+            result.proposal.blocker_edges,
+            result.coverage,
+        )
+
+    expected = preview((0, 1, 2))
+    for order in permutations(range(3)):
+        assert preview(order) == expected
+
+
+@pytest.mark.parametrize(
+    "changed, fields",
+    [
+        ({"source": {"description": E2E_SOURCE_BODY + "\nMore context.\n"}}, {"description_sha256"}),
+        ({"source": {"updated_at": "2026-12-30T00:00:00Z"}}, {"updated_at"}),
+        ({"plan": {"plan_text": E2E_PLAN + "\n"}}, {"plan_sha256"}),
+        ({"plan": {"comment_id": "comment-2"}}, {"plan_comment_id"}),
+    ],
+    ids=["description", "updated-at", "plan-text", "plan-comment"],
+)
+def test_preview_linear_split_binds_source_revision_and_plan(changed, fields):
+    before = preview_linear_split(*_preview_inputs())
+    after = preview_linear_split(*_preview_inputs(**changed))
+
+    assert fields <= _changed_fields(before.binding, after.binding)
+    assert after.proposal.binding == after.binding
+    assert after.proposal.fingerprint != before.proposal.fingerprint
+
+
+def test_preview_linear_split_inherits_source_blockers():
+    proposal = preview_linear_split(*_preview_inputs(source={"blocked_by": ("LIN-3",)})).proposal
+
+    assert [child.external_blockers for child in proposal.children] == [("LIN-3",), ("LIN-3",), ("LIN-3", "LIN-7")]
+    inherited = [edge for edge in proposal.blocker_edges if edge.blocker_issue_key == "LIN-3"]
+    assert inherited == [NativeBlockerEdge(None, "LIN-3", f"part-{order}") for order in (1, 2, 3)]
+
+
+def test_preview_linear_split_accepts_a_deferred_outcome():
+    result = preview_linear_split(
+        *_preview_inputs(
+            plan=_edited_plan((" (req: guide) proof: docs", "")),
+            target={"deferrals": (Deferral("guide", DECISION_URL, FOLLOW_UP),)},
+        )
+    )
+    assert (result.ok, result.coverage) == (True, CoverageReport(deferred=("guide",)))
+
+
+GUIDE_CRITERION = "ac-1: Document the format (req: guide) proof: docs"
+OPERATOR_STEP = "- ac-2: The operator runs the documentation check"
+
+
+@pytest.mark.parametrize(
+    "criteria",
+    [
+        f"{GUIDE_CRITERION}\n{OPERATOR_STEP} (req: guide) proof: docs",
+        f"{GUIDE_CRITERION}\n{OPERATOR_STEP} (req: ghost) proof: review",
+        f"{GUIDE_CRITERION}\n- ac-2: Run the documentation check (req: guide) proof: docs",
+    ],
+    ids=["repeated-by-operator", "operator-only-extra", "builder-step"],
+)
+def test_preview_linear_split_maps_only_the_claims_intake_gives_the_builder(criteria):
+    source, plan, target = _preview_inputs(plan=_edited_plan((GUIDE_CRITERION, criteria)))
+
+    result = preview_linear_split(source, plan, target)
+
+    assert (result.ok, result.coverage) == (True, CoverageReport())
+    for child in result.proposal.children:
+        assert child.claims == claims_from_child(child.part_id, child.body)
+    guide = result.proposal.children[1]
+    assert (guide.requirement_ids, guide.proofs) == (("guide",), ("docs",))
+    assert f"- {criteria}\n" in guide.body
+
+
+ANCESTRY_CYCLE = {
+    "LIN-10": (LinearAncestryEdge("LIN-10", "LIN-1"),),
+    "LIN-1": (LinearAncestryEdge("LIN-1", "LIN-10"),),
+}
+
+
+@pytest.mark.parametrize(
+    "changed, codes, coverage",
+    [
+        ({"plan": _edited_plan(("Estimate: 500", "Estimate: 100"))}, ["not-oversized"], CoverageReport()),
+        ({"plan": _edited_plan(("Estimate: 500", ""))}, ["missing-estimate"], CoverageReport()),
+        ({"plan": {"plan_text": "Estimate: 500\n"}}, ["no-proposed-split"], None),
+        ({"plan": _edited_plan(("Depends on: none", "Depends on: part 1"))}, ["dependency-cycle"], None),
+        ({"target": {"ancestry": ANCESTRY_CYCLE}}, ["ancestry-cycle"], CoverageReport()),
+        ({"target": {"factory": _policy_factory(split_max_depth=1)}}, ["split-depth-exceeded"], CoverageReport()),
+        ({"target": {"factory": _policy_factory(split_max_depth=None)}}, ["split-depth-exceeded"], CoverageReport()),
+        (
+            {"target": {"factory": _policy_factory(split_max_depth=0), "ancestry": {}}},
+            ["split-depth-exceeded"],
+            CoverageReport(),
+        ),
+        (
+            {"plan": _edited_plan(("Touches: docs/export.md", "Touches: docs/other.md"))},
+            ["touches-outside-parent"],
+            None,
+        ),
+        ({"source": {"blocked_by": ("#12",)}}, ["invalid-external-blocker"], None),
+        ({"plan": _edited_plan((" (req: guide)", ""))}, ["coverage-gap"], CoverageReport(missing=("guide",))),
+        (
+            {"plan": _edited_plan((" proof: docs", ""))},
+            ["coverage-gap"],
+            CoverageReport(downgraded=(("guide", ("docs",)),)),
+        ),
+        (
+            {
+                "plan": _edited_plan(
+                    (GUIDE_CRITERION, f"ac-1: Document the format (req: guide)\n{OPERATOR_STEP} (req: guide) proof: docs")
+                )
+            },
+            ["coverage-gap"],
+            CoverageReport(downgraded=(("guide", ("docs",)),)),
+        ),
+        (
+            {
+                "plan": _edited_plan(
+                    (GUIDE_CRITERION, f"ac-1: Document the format\n{OPERATOR_STEP} (req: guide) proof: docs")
+                )
+            },
+            ["coverage-gap"],
+            CoverageReport(missing=("guide",)),
+        ),
+        (
+            {"plan": _edited_plan(("req: guide", "req: guide, ghost"))},
+            ["coverage-gap"],
+            CoverageReport(unknown=("ghost",)),
+        ),
+        (
+            {"target": {"deferrals": (Deferral("later", DECISION_URL, FOLLOW_UP),)}},
+            ["coverage-gap"],
+            CoverageReport(invalid_deferrals=("later",)),
+        ),
+        (
+            {
+                "plan": _edited_plan(("Estimate: 500", "Estimate: 100"), (" (req: guide)", "")),
+                "target": {"factory": _policy_factory(split_max_depth=1)},
+            },
+            ["not-oversized", "split-depth-exceeded", "coverage-gap"],
+            CoverageReport(missing=("guide",)),
+        ),
+    ],
+    ids=[
+        "not-oversized",
+        "missing-estimate",
+        "no-proposed-split",
+        "dependency-cycle",
+        "ancestry-cycle",
+        "at-depth-limit",
+        "at-default-depth-limit",
+        "splitting-off",
+        "touches-outside-parent",
+        "invalid-external-blocker",
+        "missing-outcome",
+        "downgraded-proof",
+        "proof-only-on-operator-step",
+        "outcome-only-on-operator-step",
+        "unknown-outcome",
+        "invalid-deferral",
+        "every-stage",
+    ],
+)
+def test_preview_linear_split_fails_closed(changed, codes, coverage):
+    source, plan, target = _preview_inputs(**changed)
+
+    result = preview_linear_split(source, plan, target)
+
+    assert (result.ok, result.proposal, result.decision_state) == (False, None, "waiting-max-size")
+    assert [defect.code for defect in result.defects] == codes
+    assert result.coverage == coverage
+    assert result.binding == source_revision_binding(source, plan, exclusions=("New secrets",))
+    assert preview_linear_split(source, plan, target) == result
+    preview = render_private_preview(result)
+    assert "## Rejected\n" in preview
+    assert "`waiting-max-size`" in preview
+
+
+def _sliced_initiative(slice_ids=("part-1", "part-2", "part-3"), *, guide_owner="part-2", guide_proofs=("docs",)):
+    return Initiative(
+        "init-1",
+        2,
+        tuple(Slice(slice_id, f"LIN-{number}") for number, slice_id in enumerate(slice_ids, 20)),
+        (
+            Outcome("export", "Export", ISSUE, slice_ids[0], ("unit",)),
+            Outcome("guide", "Guide", ISSUE, guide_owner, guide_proofs),
+            Outcome("upload", "Upload", ISSUE, slice_ids[2], ("journey",)),
+        ),
+        tuple(ProofMethod(proof_id, "test") for proof_id in ("unit", "docs", "journey", "review")),
+        (Exclusion("ex-1", "New secrets", ISSUE),),
+    )
+
+
+@pytest.mark.parametrize(
+    "initiative, plan, coverage, message",
+    [
+        (_sliced_initiative(), {}, CoverageReport(), None),
+        (
+            _sliced_initiative(guide_owner="part-1", guide_proofs=("docs", "review")),
+            _edited_plan((" proof: docs", ""), (" (req: upload)", "")),
+            CoverageReport(missing=("upload",), downgraded=(("guide", ("docs", "review")),), unassigned=("guide",)),
+            "the split does not cover its requirements: missing upload; downgraded guide (dropped docs, review); "
+            "unassigned guide",
+        ),
+        (_sliced_initiative(("a", "b", "c"), guide_owner="a", guide_proofs=("review",)), {}, CoverageReport(), None),
+    ],
+    ids=["covered", "gaps-merged", "other-slice-ids"],
+)
+def test_preview_linear_split_checks_initiative_coverage_when_slices_match(initiative, plan, coverage, message):
+    result = preview_linear_split(*_preview_inputs(plan=plan, target={"initiative": initiative}))
+
+    assert result.coverage == coverage
+    assert [(defect.code, defect.message) for defect in result.defects] == (
+        [] if message is None else [("coverage-gap", message)]
+    )
+    if result.ok:
+        assert all(child.out_of_scope == ("Rollout", "New secrets") for child in result.proposal.children)
+
+
+def test_preview_linear_split_rejects_a_deferral_the_initiative_does_not_know():
+    initiative = _sliced_initiative()
+    initiative = replace(initiative, outcomes=tuple(item for item in initiative.outcomes if item.id != "guide"))
+    result = preview_linear_split(
+        *_preview_inputs(
+            plan=_edited_plan((" (req: guide) proof: docs", "")),
+            target={"initiative": initiative, "deferrals": (Deferral("guide", DECISION_URL, FOLLOW_UP),)},
+        )
+    )
+    assert (result.ok, result.coverage) == (False, CoverageReport(invalid_deferrals=("guide",)))
+
+
+@pytest.mark.parametrize(
+    "position, match",
+    [
+        (0, "source must be a LinearIssueSnapshot"),
+        (1, "plan must be a LinearPlanSnapshot"),
+        (2, "target must be a LinearSplitTarget"),
+    ],
+    ids=["source", "plan", "target"],
+)
+def test_preview_linear_split_rejects_invalid_input(position, match):
+    inputs = list(_preview_inputs())
+    inputs[position] = object()
+    with pytest.raises(TypeError, match=match):
+        preview_linear_split(*inputs)
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -3626,7 +4424,15 @@ def test_module_is_pure():
         "lib.handoff": {"plan_deletions", "plan_estimate"},
         "lib.intent_snapshot": {"freeze"},
         "lib.journeys": {"qa_tag"},
-        "lib.split_coverage": {"Claim", "CoverageReport", "Deferral", "claims_from_criteria"},
+        "lib.split_coverage": {
+            "Claim",
+            "CoverageReport",
+            "Deferral",
+            "check_coverage",
+            "check_split_claims",
+            "claims_from_child",
+            "claims_from_criteria",
+        },
         "types": {"MappingProxyType"},
     }
     allowed_type_checking = {
