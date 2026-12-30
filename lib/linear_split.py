@@ -1144,6 +1144,122 @@ def render_linear_child_body(
     return body
 
 
+def _code_or_none(value: str | None) -> str:
+    return "none" if value is None else f"`{value}`"
+
+
+def _field_lines(fields: Iterable[tuple[str, Iterable[str]]], separator: str = ", ") -> list[str]:
+    return [f"- {label}: {text}" for label, values in fields if (text := separator.join(values))]
+
+
+def _preview_child_lines(child: LinearChildSpec) -> list[str]:
+    fence = "`" * max(3, 1 + max(map(len, re.findall("`+", child.body)), default=0))
+    return [
+        "",
+        f"#### {child.order}. {child.part_id}: {child.title}",
+        f"- Risk: {child.risk}; estimate: {child.estimate}",
+        f"- Project: {_code_or_none(child.project_id)}; team: {_code_or_none(child.team_id)}; "
+        f"assignee: {_code_or_none(child.assignee_id)}; target branch: {child.target_branch or 'none'}",
+        *_field_lines((("Labels", child.labels), ("Touches", (f"`{path}`" for path in child.touches)))),
+        *_field_lines((("Out of scope", child.out_of_scope),), "; "),
+        *_field_lines(
+            (
+                ("Requires", child.requires),
+                ("Design refs", child.design_refs),
+                ("Journeys", map(_journey_token, child.journeys)),
+                ("Requirement IDs", child.requirement_ids),
+                ("Proofs", child.proofs),
+                ("Blocked by parts", child.blocked_by_parts),
+                ("External blockers", child.external_blockers),
+            )
+        ),
+        "",
+        f"{fence}markdown",
+        child.body.removesuffix("\n"),
+        fence,
+    ]
+
+
+def _preview_proposal_lines(proposal: LinearSplitProposal) -> list[str]:
+    deferred = ", ".join(proposal.coverage.deferred)
+    lines = [
+        "## Proposal",
+        f"- Fingerprint: `{proposal.fingerprint}`",
+        f"- Over size: {proposal.over_size_summary}",
+        f"- Split depth: source {proposal.source_split_depth}, children {proposal.child_split_depth}, "
+        f"limit {proposal.split_max_depth}",
+        f"- Coverage: passes; deferred: {deferred}" if deferred else "- Coverage: passes",
+        "",
+        "### Native blocker edges",
+        *(
+            f"- {edge.blocker_part_id or edge.blocker_issue_key} blocks {edge.blocked_part_id}"
+            for edge in proposal.blocker_edges
+        ),
+    ]
+    if not proposal.blocker_edges:
+        lines.append("- none")
+    lines += ["", "### Children"]
+    for child in proposal.children:
+        lines += _preview_child_lines(child)
+    return lines
+
+
+def _preview_rejection_lines(defects: Iterable[SplitDefect], coverage: CoverageReport | None) -> list[str]:
+    lines = ["## Rejected", "", "### Defects"]
+    for defect in defects:
+        where = ", ".join(
+            f"{name} {value}" for name, value in (("part", defect.part_id), ("field", defect.field)) if value
+        )
+        lines.append(f"- `{defect.code}`{f' ({where})' if where else ''}: {defect.message}")
+    lines += ["", "### Coverage gaps"]
+    if coverage is None:
+        return [*lines, "Coverage was not checked."]
+    if coverage.ok:
+        lines.append("- none")
+    downgraded = (f"{outcome} (dropped: {', '.join(proofs)})" for outcome, proofs in coverage.downgraded)
+    return [
+        *lines,
+        *_field_lines((("Missing", coverage.missing),)),
+        *_field_lines((("Downgraded", downgraded),), "; "),
+        *_field_lines(
+            (
+                ("Unassigned", coverage.unassigned),
+                ("Unknown", coverage.unknown),
+                ("Invalid deferrals", coverage.invalid_deferrals),
+                ("Deferred", coverage.deferred),
+            )
+        ),
+    ]
+
+
+def render_private_preview(result: LinearSplitPreviewResult) -> str:
+    if not isinstance(result, LinearSplitPreviewResult):
+        raise TypeError(f"result must be a LinearSplitPreviewResult, got {type(result).__name__}")
+    binding = result.binding
+    estimate, deletions = ("none" if count is None else count for count in (binding.estimate, binding.deletions))
+    lines = [
+        f"# Private Linear split preview: {binding.identifier}",
+        "",
+        "Private, read-only preview. Nothing was written to Linear.",
+        f"Decision state: `{result.decision_state}`. Max decides; no child issue is created automatically.",
+        "",
+        "## Source binding",
+        f"- Repo: {binding.repo}",
+        f"- Issue: {binding.identifier} (`{binding.issue_id}`), updated {binding.updated_at}",
+        f"- Description sha256: `{binding.description_sha256}`",
+        f"- Intent revision: `{binding.intent_revision}`",
+        f"- Plan comment: `{binding.plan_comment_id}`, sha256 `{binding.plan_sha256}`",
+        f"- Plan estimate: {estimate}, deletions: {deletions}",
+        "",
+        *(
+            _preview_rejection_lines(result.defects, result.coverage)
+            if result.proposal is None
+            else _preview_proposal_lines(result.proposal)
+        ),
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def _checked_attr(owner: object, name: str, check: Callable[[Any, str], _T]) -> _T:
     try:
         value = getattr(owner, name)

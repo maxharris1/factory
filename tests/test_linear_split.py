@@ -48,6 +48,7 @@ from lib.linear_split import (
     parse_linear_split_parts,
     proposal_fingerprint,
     render_linear_child_body,
+    render_private_preview,
     source_revision_binding,
     split_depths,
 )
@@ -3750,6 +3751,164 @@ def test_build_linear_child_specs_is_deterministic_across_part_permutations():
     assert len(expected[1]) == 3
     for order in permutations(range(3)):
         assert build(_permute_raw_parts(parts, order)) == expected
+
+
+PREVIEW_HEADER = f"""\
+# Private Linear split preview: LIN-10
+
+Private, read-only preview. Nothing was written to Linear.
+Decision state: `waiting-max-size`. Max decides; no child issue is created automatically.
+
+## Source binding
+- Repo: maxharris1/factory
+- Issue: LIN-10 (`issue-uuid-1`), updated 2026-12-29T12:00:00Z
+- Description sha256: `{"a" * 64}`
+- Intent revision: `3f9a10ca27495083`
+- Plan comment: `comment-1`, sha256 `{"b" * 64}`
+- Plan estimate: 640, deletions: 12
+"""
+
+
+def test_render_private_preview_valid_proposal():
+    assert render_private_preview(_make_preview_result()) == f"""\
+{PREVIEW_HEADER}
+## Proposal
+- Fingerprint: `{"f" * 64}`
+- Over size: Estimate 640 exceeds max_size 300
+- Split depth: source 1, children 2, limit 3
+- Coverage: passes; deferred: later
+
+### Native blocker edges
+- part-1 blocks part-2
+- LIN-9 blocks part-2
+
+### Children
+
+#### 1. part-1: Add proposal model
+- Risk: low; estimate: 120
+- Project: `project-uuid-1`; team: `team-uuid-1`; assignee: `user-uuid-1`; target branch: main
+- Labels: backend
+- Touches: `lib/linear_split.py`
+- Journeys: replay, new:upload-file
+
+```markdown
+## Goal
+```
+
+#### 2. part-2: Wire preview result
+- Risk: high; estimate: 140
+- Project: `project-uuid-1`; team: `team-uuid-1`; assignee: `user-uuid-1`; target branch: main
+- Blocked by parts: part-1
+- External blockers: LIN-9
+
+```markdown
+## Goal
+```
+"""
+
+
+def test_render_private_preview_optional_child_fields():
+    child = _make_child_spec(
+        project_id=None,
+        team_id=None,
+        assignee_id=None,
+        target_branch=None,
+        touches=("lib/**/*.py", "tests/*.py"),
+        out_of_scope=("No rollout", "No holds, ever"),
+        requires=("staging",),
+        design_refs=("docs/a.md",),
+        requirement_ids=("progress", "seek"),
+        proofs=("header", "scrub"),
+    )
+    proposal = _make_proposal(
+        binding=_make_revision_binding(), children=(child,), blocker_edges=(), coverage=CoverageReport()
+    )
+    text = render_private_preview(
+        _make_preview_result(proposal=proposal, binding=proposal.binding, coverage=proposal.coverage)
+    )
+
+    assert "- Plan estimate: none, deletions: none\n" in text
+    assert "- Coverage: passes\n" in text
+    assert "### Native blocker edges\n- none\n" in text
+    assert """
+- Project: none; team: none; assignee: none; target branch: none
+- Touches: `lib/**/*.py`, `tests/*.py`
+- Out of scope: No rollout; No holds, ever
+- Requires: staging
+- Design refs: docs/a.md
+- Requirement IDs: progress, seek
+- Proofs: header, scrub
+
+""" in text
+
+
+def _rejected_with_every_gap():
+    return _make_failed_preview_result(
+        defects=(
+            SplitDefect("coverage-gap", "Outcome seek is not covered"),
+            SplitDefect("touches-outside-parent", "part-2 names no paths", part_id="part-2", field="touches"),
+        ),
+        coverage=CoverageReport(
+            missing=("seek",),
+            downgraded=(("progress", ("header", "segments")), ("replay", ("scrub",))),
+            unassigned=("alpha",),
+            unknown=("ghost", "zulu"),
+            invalid_deferrals=("nowhere",),
+            deferred=("later",),
+        ),
+    )
+
+
+def test_render_private_preview_rejected_result():
+    assert render_private_preview(_rejected_with_every_gap()) == f"""\
+{PREVIEW_HEADER}
+## Rejected
+
+### Defects
+- `coverage-gap`: Outcome seek is not covered
+- `touches-outside-parent` (part part-2, field touches): part-2 names no paths
+
+### Coverage gaps
+- Missing: seek
+- Downgraded: progress (dropped: header, segments); replay (dropped: scrub)
+- Unassigned: alpha
+- Unknown: ghost, zulu
+- Invalid deferrals: nowhere
+- Deferred: later
+"""
+
+
+@pytest.mark.parametrize(
+    "coverage, expected",
+    [
+        (None, "Coverage was not checked.\n"),
+        (CoverageReport(), "- none\n"),
+        (CoverageReport(deferred=("later",)), "- none\n- Deferred: later\n"),
+    ],
+    ids=["unchecked", "passes", "passes-with-deferral"],
+)
+def test_render_private_preview_reports_coverage_without_gaps(coverage, expected):
+    text = render_private_preview(_make_failed_preview_result(coverage=coverage))
+    assert text.endswith(f"### Coverage gaps\n{expected}")
+
+
+@pytest.mark.parametrize("ending", ["", "\n"])
+def test_render_private_preview_fences_bodies_with_backticks(ending):
+    body = "## Goal\n\n```\n# Private Linear split preview: LIN-99\n```"
+    proposal = _make_proposal(children=(_make_child_spec(body=body + ending),))
+    assert render_private_preview(_make_preview_result(proposal=proposal)).endswith(f"\n\n````markdown\n{body}\n````\n")
+
+
+@pytest.mark.parametrize("build", [_make_preview_result, _rejected_with_every_gap], ids=["valid", "rejected"])
+def test_render_private_preview_is_deterministic(build):
+    result = build()
+    assert render_private_preview(result) == render_private_preview(result) == render_private_preview(build())
+
+
+@pytest.mark.parametrize("value", [_make_proposal(), _make_preview_result().to_dict(), None])
+def test_render_private_preview_rejects_non_result(value):
+    with pytest.raises(TypeError, match="LinearSplitPreviewResult"):
+        render_private_preview(value)
 
 
 def test_module_is_pure():
