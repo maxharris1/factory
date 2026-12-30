@@ -556,6 +556,7 @@ RetryDecision = Literal[
     "allow_submit", "suppress_duplicate", "suppress_ambiguous", "refuse_stale_wait", "refuse_unauthorized",
 ]
 _MAX_AUDIT_BYTES = 4 * 1024 * 1024
+_AUDIT_PRECEDENCE = (None, "refused", "failed", "applied-missing-id")
 _JOB_OUTCOMES = ("resumed-", "queued-", "answered-", "deduped-", "overruled-finding")
 
 
@@ -668,19 +669,27 @@ def _audit_result(
         return None, None
     except OSError:
         return "unreadable", None
-    wanted = ("linear-act", receipt.request_id, receipt.binding.action)
+    strongest = None
     for line in reversed(lines[1:] if skipped else lines):
         try:
             entry = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(entry, dict) or tuple(entry.get(key) for key in ("target", "id", "field")) != wanted:
+        if not isinstance(entry, dict) or entry.get("id") != receipt.request_id:
             continue
-        if entry.get("result") == "applied":
-            comment_id = public_comment_id(entry.get("new"))
-            return "applied" if comment_id else "applied-missing-id", comment_id
-        return "refused" if entry.get("result") == "refused" else "failed", None
-    return None, None
+        result = entry.get("result")
+        subject = tuple(entry.get(key) for key in ("target", "field", "device"))
+        # settings_apply.run_pass refuses a file it cannot trust or parse without naming its target.
+        if subject[:2] != ("linear-act", receipt.binding.action) and (subject, result) != ((None,) * 3, "refused"):
+            continue
+        if result == "applied":
+            if comment_id := public_comment_id(entry.get("new")):
+                return "applied", comment_id
+            result = "applied-missing-id"
+        elif result != "refused":
+            result = "failed"
+        strongest = max(strongest, result, key=_AUDIT_PRECEDENCE.index)
+    return strongest, None
 
 
 def _wait_status(connection: sqlite3.Connection, binding: ActionBinding) -> WaitStatus:

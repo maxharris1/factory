@@ -14,6 +14,7 @@ from lib.settings_apply import AuditEntry, append_audit
 from tests.test_dashboard import add_job, add_ticket, make_db
 from tests.test_max_actions import body
 from tests.test_plan_size import MAX, SLASH_GO, parked
+from tests.test_settings_apply import Box
 
 REPO = "owner/repo"
 HEAD = "a" * 40
@@ -706,6 +707,80 @@ def test_reconcile_spooled_linear_confirms_from_audit(
     found = reconcile(spooled.binding, store, tmp_path / "orch.db", **options)
     assert (found.submitted, found.evidence) == (submitted, evidence)
     assert found.comment_id == (UUID if submitted == "submitted" else None)
+
+
+def park_plan_size(db):
+    add_ticket(db, REPO, "ENG-7", tracker="linear", state="waiting-max")
+    db.execute("UPDATE ticket_state SET paused_question_id = '123' WHERE ticket_id = 'ENG-7'")
+    db.execute(
+        "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, 'ENG-7', '123', 'waiting-max-size')",
+        (REPO,),
+    )
+    db.commit()
+
+
+@pytest.mark.parametrize("mode,omit,error", [(0o666, (), "untrusted-mode"), (0o644, ("body",), "bad-keys")])
+def test_reconcile_reads_a_refusal_made_before_the_request_was_parsed(
+    db, tmp_path, store, spooled, mode, omit, error,
+):
+    park_plan_size(db)
+    box = Box(tmp_path)
+    request_id = box.linear_act(action="approve-plan", omit=omit)
+    (box.spool / f"{request_id}.json").chmod(mode)
+    store.write(replace(spooled, request_id=request_id))
+
+    def report():
+        return reconcile(spooled.binding, store, tmp_path / "orch.db", audit_path=box.applier.audit_path)
+
+    assert (report().evidence, report().decision) == ("receipt-spooled", "suppress_duplicate")
+    (entry,) = box.run()
+    assert (entry.result, entry.error, entry.target, entry.field) == ("refused", error, None, None)
+    assert box.run() == []
+    found = report()
+    assert (found.submitted, found.evidence, found.wait, found.decision) == (
+        "not_submitted", "audit-refused", "current", "allow_submit")
+    db.execute("UPDATE ticket_state SET paused_question_id = '124'")
+    db.commit()
+    assert report().decision == "refuse_stale_wait"
+
+
+@pytest.mark.parametrize("changes", [
+    {"id": "another_request_1"}, {"device": "pc"}, {"field": "slot_max"}, {"target": "job"}, {"result": "pending"},
+])
+def test_reconcile_ignores_untargeted_lines_that_are_not_its_refusal(db, tmp_path, store, spooled, changes):
+    audit = tmp_path / "settings-audit.jsonl"
+    audit_line(audit, spooled, **{"result": "refused", "target": None, "field": None, **changes})
+    found = reconcile(spooled.binding, store, tmp_path / "orch.db", audit_path=audit)
+    assert (found.evidence, found.decision) == ("receipt-spooled", "suppress_duplicate")
+
+
+APPLIED, MISSING_ID, FAILED = ("applied", UUID), ("applied", "not an id"), ("failed", None)
+REFUSED, UNPARSED = ("refused", None), ("refused", None, {"target": None, "field": None})
+
+
+@pytest.mark.parametrize("lines,submitted,evidence,decision", [
+    ((APPLIED, REFUSED), "submitted", "audit", "suppress_duplicate"),
+    ((APPLIED, UNPARSED), "submitted", "audit", "suppress_duplicate"),
+    ((APPLIED, FAILED), "submitted", "audit", "suppress_duplicate"),
+    ((APPLIED, MISSING_ID), "submitted", "audit", "suppress_duplicate"),
+    ((MISSING_ID, REFUSED), "unknown", "audit-applied-missing-id", "suppress_ambiguous"),
+    ((MISSING_ID, FAILED), "unknown", "audit-applied-missing-id", "suppress_ambiguous"),
+    ((FAILED, REFUSED), "unknown", "audit-failed", "suppress_ambiguous"),
+    ((FAILED, UNPARSED), "unknown", "audit-failed", "suppress_ambiguous"),
+    ((REFUSED, UNPARSED), "not_submitted", "audit-refused", "allow_submit"),
+])
+def test_reconcile_audit_keeps_the_strongest_evidence_in_any_order(
+    db, tmp_path, store, spooled, lines, submitted, evidence, decision,
+):
+    park_plan_size(db)
+    for name, ordered in (("forward", lines), ("backward", lines[::-1])):
+        audit = tmp_path / name
+        for result, new, *changes in ordered:
+            audit_line(audit, spooled, result, new, **(changes[0] if changes else {}))
+        found = reconcile(spooled.binding, store, tmp_path / "orch.db", audit_path=audit)
+        assert (found.submitted, found.evidence, found.wait, found.decision) == (
+            submitted, evidence, "current", decision)
+        assert found.comment_id == (UUID if submitted == "submitted" else None)
 
 
 def test_reconcile_reads_only_a_bounded_regular_audit_file(db, tmp_path, store, spooled, monkeypatch):
