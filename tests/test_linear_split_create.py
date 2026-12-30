@@ -4,11 +4,15 @@ import copy
 import fcntl
 import json
 import os
+import re
 import signal
+import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import FrozenInstanceError, asdict, replace
 from pathlib import Path
@@ -3262,10 +3266,13 @@ def _blocker_run(
 
 
 def _fixture_run(
-    fixture: tuple[Any, ...], client_type: type[LinearIntakeClient] = LinearIntakeClient, **hooks: Any
+    fixture: tuple[Any, ...],
+    client_type: type[LinearIntakeClient] = LinearIntakeClient,
+    store_type: type[_SharedLinearSplitStore] = _SharedLinearSplitStore,
+    **hooks: Any,
 ) -> tuple[_SharedLinearSplitStore, Callable[[], LinearSplitCreateResult]]:
     source_reply, scope_reply, target, proposal, decision, approvals = fixture
-    store = _SharedLinearSplitStore(source_reply, scope_reply, **hooks)
+    store = store_type(source_reply, scope_reply, **hooks)
 
     def run() -> LinearSplitCreateResult:
         store.queries.clear()
@@ -3817,3 +3824,222 @@ def test_ambiguous_results_stop_privately(case: str, expected_code: str | None, 
         assert store.queries[-1] == LINEAR_SPLIT_SOURCE_QUERY
         assert store.queries.count(LINEAR_ISSUE_RELATION_CREATE_MUTATION) == 1
         assert result.relations_added == ("relation-1",) and store.relations == [["child-10", "child-11"]]
+
+
+_Fault = Callable[[Callable[[], Any]], Any]
+SPLIT_WRITES = [
+    ("issueCreate", "part-1"),
+    ("issueCreate", "part-2"),
+    ("issueRelationCreate", "child-41", "child-42"),
+    ("issueRelationCreate", "ext-5", "child-42"),
+]
+EACH_WRITE = pytest.mark.parametrize("nth", range(1, len(SPLIT_WRITES) + 1))
+
+
+class _ProcessCrash(BaseException):
+    pass
+
+
+class _FaultyLinear(_SharedLinearSplitStore):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._next_number = 41
+        self.source_before = copy.deepcopy(self.source_reply)
+        self.faults: dict[int, _Fault] = {}
+        self.crash_after_writes: int | None = None
+        self.writes: list[tuple[str, ...]] = []
+        self.child_states: dict[str, str] = {}
+
+    def _linear_request(self, document: dict[str, Any]) -> Any:
+        if self.crash_after_writes == len(self.writes):
+            self.crash_after_writes = None
+            raise _ProcessCrash
+        mutation = re.match(r"\s*mutation\b[^{]*\{\s*(\w+)", document["query"])
+        if mutation is None:
+            return super()._linear_request(document)
+        variables = document["variables"]
+        if mutation[1] == "issueCreate":
+            markers, _ = find_child_markers(variables["input"]["description"])
+            self.writes.append(("issueCreate", *(marker.part_id for marker in markers)))
+        else:
+            self.writes.append((mutation[1], *variables.values()))
+
+        def apply() -> Any:
+            reply = super(_FaultyLinear, self)._linear_request(document)
+            if mutation[1] == "issueCreate":
+                names = {state["id"]: state["name"] for state in self.scope_reply["team"]["states"]["nodes"]}
+                child_id = reply["data"]["issueCreate"]["issue"]["id"]
+                self.child_states[child_id] = names[variables["input"]["stateId"]]
+            return reply
+
+        fault = self.faults.pop(len(self.writes), None)
+        return apply() if fault is None else fault(apply)
+
+
+def _lose_ack(apply: Callable[[], Any]) -> Any:
+    apply()
+    raise TimeoutError("secret-echo-ack")
+
+
+def _crash_before_ack(apply: Callable[[], Any]) -> Any:
+    apply()
+    raise _ProcessCrash
+
+
+def _return_graphql_error(apply: Callable[[], Any]) -> Any:
+    return {"data": None, "errors": [{"message": "secret-echo-permission"}]}
+
+
+def _raise_foreign_ticket(apply: Callable[[], Any]) -> Any:
+    raise ForeignTicketError("not written to AUT-10: foreign")
+
+
+@pytest.fixture
+def faulty_run(monkeypatch: pytest.MonkeyPatch) -> tuple[_FaultyLinear, Callable[[], LinearSplitCreateResult]]:
+    store, run = _blocker_run(store_type=_FaultyLinear)
+    assert isinstance(store, _FaultyLinear)
+
+    def forbidden(*_: Any, **__: Any) -> None:
+        pytest.fail("split creation left the Linear client")
+
+    for owner, name in (
+        (subprocess, "Popen"), (os, "system"), (os, "posix_spawn"), (os, "fork"),
+        (sqlite3, "connect"), (socket, "socket"),
+    ):
+        monkeypatch.setattr(owner, name, forbidden)
+    return store, run
+
+
+def _assert_contained(store: _FaultyLinear, result: LinearSplitCreateResult) -> None:
+    markers = [marker.part_id for issue in store.issues for marker in find_child_markers(issue["description"])[0]]
+    assert len(markers) == len(store.issues) == len(set(markers))
+    returned = {issue["id"]: issue["gitBranchName"] for issue in store.issues}
+    assert all(child.branch == returned[child.linear_id] for child in result.children)
+    assert {write[0] for write in store.writes} <= {"issueCreate", "issueRelationCreate"}
+    assert store.source_reply == store.source_before
+    assert not any(ISSUE_ID in write for write in store.writes)
+    assert store.child_states == dict.fromkeys(returned, "Backlog")
+    assert result.stopped is None or "secret-echo" not in result.stopped.message
+
+
+def _assert_complete(store: _FaultyLinear, result: LinearSplitCreateResult) -> None:
+    _assert_contained(store, result)
+    assert result.ok is True
+    assert [(child.part_id, child.linear_id) for child in result.children] == [
+        ("part-1", "child-41"), ("part-2", "child-42"),
+    ]
+    assert len(store.issues) == 2
+    assert store.relations == [["child-41", "child-42"], ["ext-5", "child-42"]]
+
+
+@EACH_WRITE
+def test_recovery_from_a_lost_ack_writes_nothing_twice(nth: int, faulty_run: Any) -> None:
+    store, run = faulty_run
+    store.faults[nth] = _lose_ack
+
+    _assert_complete(store, run())
+
+    assert store.faults == {} and store.writes == SPLIT_WRITES
+
+
+@EACH_WRITE
+@pytest.mark.parametrize("acknowledged", [True, False], ids=["acknowledged", "unacknowledged"])
+def test_recovery_from_a_crash_mid_batch_writes_only_what_is_missing(
+    nth: int, acknowledged: bool, faulty_run: Any
+) -> None:
+    store, run = faulty_run
+    written = nth - 1 if acknowledged else nth
+    if acknowledged:
+        store.crash_after_writes = written
+    else:
+        store.faults[nth] = _crash_before_ack
+
+    with pytest.raises(_ProcessCrash):
+        run()
+    assert store.writes == SPLIT_WRITES[:written]
+
+    result = run()
+
+    _assert_complete(store, result)
+    assert store.writes == SPLIT_WRITES
+    assert [child.adopted for child in result.children] == [written >= 1, written >= 2]
+
+
+def test_duplicate_decision_after_completion_writes_nothing(faulty_run: Any) -> None:
+    store, run = faulty_run
+    first, second = run(), run()
+
+    _assert_complete(store, first)
+    _assert_complete(store, second)
+    assert store.writes == SPLIT_WRITES
+    assert second.relations_added == () and all(child.adopted for child in second.children)
+
+
+@EACH_WRITE
+@pytest.mark.parametrize("applied", [False, True], ids=["before-apply", "after-apply"])
+def test_duplicate_decision_during_a_write_writes_nothing_twice(nth: int, applied: bool, faulty_run: Any) -> None:
+    store, run = faulty_run
+    duplicates: list[LinearSplitCreateResult] = []
+
+    def redeliver(apply: Callable[[], Any]) -> Any:
+        if applied:
+            reply = apply()
+            duplicates.append(run())
+            return reply
+        duplicates.append(run())
+        return apply()
+
+    store.faults[nth] = redeliver
+    _assert_complete(store, run())
+
+    [duplicate] = duplicates
+    _assert_contained(store, duplicate)
+    assert Counter(store.writes) == Counter(SPLIT_WRITES)
+    if not applied:
+        assert duplicate.stopped is not None
+        assert duplicate.stopped.code == ("concurrent-child-create" if nth <= 2 else "concurrent-blocker-create")
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+@pytest.mark.parametrize("branch", ["Max/AUT-{n} Export", "Max/AUT-{n}..Export", "Max/AUT-10-Export"])
+def test_an_invalid_returned_branch_stops_every_run_without_a_guess(nth: int, branch: str, faulty_run: Any) -> None:
+    store, run = faulty_run
+    invalid = branch.format(n=40 + nth)
+
+    def return_invalid_branch(apply: Callable[[], Any]) -> Any:
+        reply = apply()
+        reply["data"]["issueCreate"]["issue"]["gitBranchName"] = invalid
+        return reply
+
+    store.faults[nth] = return_invalid_branch
+    for result in (run(), run()):
+        _assert_contained(store, result)
+        assert result.stopped is not None
+        assert (result.stopped.code, result.stopped.part_id) == ("invalid-child-branch", f"part-{nth}")
+        assert f"part-{nth}" not in [child.part_id for child in result.children]
+        assert store.issues[-1]["gitBranchName"] == invalid
+        assert store.writes == SPLIT_WRITES[:nth]
+
+
+@EACH_WRITE
+@pytest.mark.parametrize(
+    ("refuse", "code"),
+    [(_return_graphql_error, "write-unconfirmed"), (_raise_foreign_ticket, "write-refused")],
+    ids=["graphql-error", "foreign-ticket"],
+)
+def test_a_permission_refusal_stops_and_a_later_run_completes(
+    nth: int, refuse: _Fault, code: str, faulty_run: Any
+) -> None:
+    store, run = faulty_run
+    store.faults[nth] = refuse
+
+    refused = run()
+
+    _assert_contained(store, refused)
+    assert refused.stopped is not None
+    assert (refused.stopped.code, refused.stopped.part_id) == (code, "part-1" if nth == 1 else "part-2")
+    assert store.writes == SPLIT_WRITES[:nth]
+    assert len(store.issues) + len(store.relations) == nth - 1
+
+    _assert_complete(store, run())
+    assert store.writes == SPLIT_WRITES[:nth] + SPLIT_WRITES[nth - 1 :]
