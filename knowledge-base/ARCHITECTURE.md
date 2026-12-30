@@ -218,8 +218,11 @@ enrolled consumer and blocker pairs, plus a reader for their evidence. It is emp
 by default and nothing in production fills it, so every open blocker still waits. For
 an enrolled pair, each poll reads the evidence once and uses the result in both
 blocker checks. Proof that passes clears that blocker for that consumer only, and the
-feed records the pin before it posts the brief or go. A feed that failed midway must
-pass again. The consumer keeps its own base and branch, and the upstream is only read
+feed records the pin before it posts the brief or go. If the proof expires before
+either post, the ticket waits for new evidence. The feeder marks a verified feed in its
+row, so one that failed midway rechecks every blocker, even after its enrollment is
+gone. The consumer keeps its configured base and own branch: a PR on another base or a
+stacked target holds it. The upstream is only read
 ([intake tests](../tests/test_verified_dependency_lifecycle.py)).
 
 The offline [correction helper](../lib/correction_input.py) is disabled by default.

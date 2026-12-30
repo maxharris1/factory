@@ -9,7 +9,7 @@ from lib import queue
 from lib.dispatch.types import Comment, LabelEvent
 from lib.dispatcher import Dispatcher
 from lib.factory_md import HoldConfig
-from lib.feeder import Feeder
+from lib.feeder import Feeder, runner
 from lib.feeder.runner import VerifiedPins
 from lib.feeder_gates import Progress, Ref, RefStatus
 from lib.queue import JobRequest, SQLiteJobQueue, factory_review_evidence
@@ -827,3 +827,185 @@ def test_empty_pin_port_matches_default_waits_and_never_stacks_or_writes_upstrea
     assert row["base_branch"] == "dev" and row["stack_parent_pr"] is None
     assert [(repo, parent) for repo, parent, _ in intake.github.commits] == [("org/repo", CONSUMER_BASE)]
     assert set(intake.linear.posted) == {"uuid-TEAM-12"} and intake.github.posted == {}
+
+
+def raises(error):
+    def fail(*args, **kwargs):
+        raise error
+    return fail
+
+
+def interrupt(intake, monkeypatch, step):
+    """Fail TEAM-10's next feed once at `step`; a crash leaves the row mid-feed."""
+    if step == "crash":
+        with monkeypatch.context() as patch:
+            patch.setattr(intake.github, "open_draft_pull", raises(KeyboardInterrupt()))
+            with pytest.raises(KeyboardInterrupt):
+                intake.enroll()
+        assert intake.state("TEAM-10")[0] == "feeding"
+        return
+    if step == "brief":
+        with monkeypatch.context() as patch:
+            patch.setattr(intake.linear, "post_linear_comment", raises(RuntimeError("provider down")))
+            assert intake.enroll() == []
+    else:
+        intake.github.fail[step] = 1
+        assert intake.enroll() == []
+    assert intake.state("TEAM-10")[0] == "error"
+
+
+@pytest.mark.parametrize("step", ["find_pull", "pull", "crash", "brief"])
+def test_interrupted_verified_feed_rechecks_every_blocker(tmp_path, monkeypatch, step):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    interrupt(intake, monkeypatch, step)
+    intake.linear.issues = [consumer("TEAM-10", "TEAM-7", "TEAM-8")]
+    for _ in range(2):
+        assert intake.enroll() == []
+        assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-8")
+    assert intake.linear.posted == {}
+
+    done = replace(consumer("TEAM-10"), blocked_by=(("TEAM-7", "started"), ("TEAM-8", "completed")))
+    intake.linear.issues = [done]
+    assert intake.enroll() == ["TEAM-10"]
+    assert [pin["blocker"] for pin in intake.pins()[0]] == ["TEAM-7"]
+
+
+@pytest.mark.parametrize("step", ["find_pull", "pull", "crash", "brief"])
+def test_interrupted_verified_feed_waits_after_its_enrollment_is_gone(tmp_path, monkeypatch, step):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    interrupt(intake, monkeypatch, step)
+    for _ in range(2):
+        assert intake.poll(VerifiedPins()) == []
+        assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7")
+    assert intake.linear.posted == {}
+
+    intake.linear.issues = [replace(consumer("TEAM-10"), blocked_by=(("TEAM-7", "completed"),))]
+    assert intake.poll(VerifiedPins()) == ["TEAM-10"]
+
+
+def test_verified_feed_that_cannot_be_marked_holds_before_any_write(tmp_path, monkeypatch):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    write = runner.bookkeeping_write
+    monkeypatch.setattr(
+        runner, "bookkeeping_write",
+        lambda *args, site, **kwargs: site != "_mark_verified" and write(*args, site=site, **kwargs),
+    )
+    assert intake.enroll() == []
+    assert intake.state("TEAM-10")[0] == "waiting-blocked"
+    assert intake.poll(VerifiedPins()) == [] and intake.github.pulls == {}
+
+
+def test_interrupted_feed_that_was_never_verified_resumes_as_before(tmp_path):
+    intake = Intake(tmp_path, consumer("TEAM-10"))
+    intake.github.fail["pull"] = 1
+    assert intake.poll(VerifiedPins()) == [] and intake.state("TEAM-10")[0] == "error"
+    intake.linear.issues = [consumer("TEAM-10", "TEAM-8")]
+    assert intake.poll(VerifiedPins()) == ["TEAM-10"]
+
+
+def stacked_pulls_on(intake, base):
+    ticket = consumer("TEAM-10", "TEAM-7")
+    for number, head, target, commits in (
+        (42, "max/team-7-work", "dev", (BASE, HEAD)),
+        (43, ticket.branch, base, (BASE, HEAD, OTHER)),
+    ):
+        intake.github.pulls[("org/repo", number)] = {"head": head, "base": target, "title": "", "body": ""}
+        intake.github.branches[("org/repo", head)] = commits[-1]
+        intake.github.branch_commits[("org/repo", head)] = commits
+
+
+@pytest.mark.parametrize("base, reason", [
+    ("max/team-7-work", "verified feed needs its configured base dev, not max/team-7-work"),
+    ("main", "verified feed needs its configured base dev, not main"),
+    ("dev", f"waiting on #42 (branch {consumer('TEAM-10').branch} carries its commits)"),
+])
+def test_verified_feed_refuses_a_reused_pull_off_its_base_or_stacked(tmp_path, base, reason):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    stacked_pulls_on(intake, base)
+    for _ in range(2):
+        assert intake.enroll() == []
+        assert intake.state("TEAM-10") == ("waiting-blocked", reason)
+    assert rows(intake.db)["TEAM-10"]["base_branch"] == "dev"
+    assert intake.pins() == ([], []) and intake.linear.posted == {}
+
+
+def test_verified_feed_refuses_its_own_pull_once_moved_off_the_base(tmp_path, monkeypatch):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    interrupt(intake, monkeypatch, "brief")
+    (pull,) = intake.github.pulls.values()
+    pull["base"] = "max/team-7-work"
+    assert intake.enroll() == []
+    assert intake.state("TEAM-10") == (
+        "waiting-blocked", "verified feed needs its configured base dev, not max/team-7-work"
+    )
+    assert intake.linear.posted == {}
+    pull["base"] = "dev"
+    assert intake.enroll() == ["TEAM-10"]
+
+
+def test_verified_feed_reuses_its_own_pull_on_the_configured_base(tmp_path):
+    ticket = consumer("TEAM-10", "TEAM-7")
+    intake = Intake(tmp_path, ticket)
+    intake.github.pulls[("org/repo", 43)] = {"head": ticket.branch, "base": "dev", "title": "", "body": ""}
+    intake.github.branches[("org/repo", ticket.branch)] = OTHER
+    assert intake.enroll() == ["TEAM-10"]
+    row = rows(intake.db)["TEAM-10"]
+    assert (row["base_branch"], row["pr_number"], row["stack_parent_pr"]) == ("dev", "43", None)
+    assert len(intake.pins()[0]) == 1
+
+
+def test_verified_feed_never_stacks_on_a_target_branch_pull(tmp_path):
+    body = "Work." + TEMPLATE.replace("Depends on: none", "Depends on: #7, #42\nTarget branch: epic")
+    upstream = Ref("github", "org/repo", "7")
+    intake = Intake(tmp_path, issue(10, repo="org/repo", body=body, template=False), tracker="github")
+    intake.github.statuses = {ref: RefStatus(Progress.OPEN) for ref in (upstream, Ref("github", "org/repo", "42"))}
+    intake.github.branches[("org/repo", "epic")] = OTHER
+    intake.github.pulls[("org/repo", 42)] = {"head": "epic", "base": "main", "title": "", "body": ""}
+    policies = {(Ref("github", "org/repo", "10"), upstream): replace(POLICY, dependency=upstream)}
+    assert intake.enroll(policies) == []
+    assert intake.state("10") == ("waiting-blocked", "verified feed cannot stack on PR #42")
+    assert intake.pins() == ([], []) and set(intake.github.pulls) == {("org/repo", 42)}
+
+
+def advance_during(intake, monkeypatch, step, seconds):
+    target, name = {
+        "pull": (intake.github, "open_draft_pull"),
+        "comments": (intake.linear, "linear_comments"),
+        "brief": (intake.linear, "post_linear_comment"),
+    }[step]
+    call, pending = getattr(target, name), [seconds]
+
+    def delayed(*args, **kwargs):
+        if pending:
+            intake.now[0] += pending.pop()
+        return call(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, delayed)
+
+
+SHORT = {(ENROLLED, UPSTREAM): replace(POLICY, max_read_age_seconds=2)}
+
+
+@pytest.mark.parametrize("step, posted", [("pull", 0), ("comments", 0), ("brief", 1)])
+def test_verified_feed_holds_once_its_proof_expires(tmp_path, monkeypatch, step, posted):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    advance_during(intake, monkeypatch, step, 2)
+    assert intake.enroll(SHORT) == []
+    assert intake.state("TEAM-10") == ("waiting-blocked", "verified proof for TEAM-7 expired before the feed finished")
+    assert len(intake.linear.posted.get("uuid-TEAM-10", ())) == posted
+    assert len(intake.pins()[0]) == (step != "pull")
+
+    assert intake.enroll(SHORT) == ["TEAM-10"]
+    assert len(intake.linear.posted["uuid-TEAM-10"]) == 2
+    (pin,), _ = intake.pins()
+    assert (pin["decided_at"], pin["fresh_until"]) == (intake.now[0], intake.now[0] + 2)
+    with intake.queue.connect() as db:
+        assert queue.pinned_blocked(db, intake.now[0]) == frozenset()
+
+
+@pytest.mark.parametrize("step", ["pull", "comments", "brief"])
+def test_verified_feed_finishes_inside_its_proof_window(tmp_path, monkeypatch, step):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    advance_during(intake, monkeypatch, step, 1)
+    assert intake.enroll(SHORT) == ["TEAM-10"]
+    assert len(intake.pins()[0]) == 1

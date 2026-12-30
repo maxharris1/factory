@@ -444,7 +444,8 @@ class _Holder:
     """A fed ticket's feeder row: its gate lines, PR, whether its PR ended
     (`released`), its dispatcher ticket, whether it last held as capped and
     whether its PR's status is still read (`watch`: unreleased, or fed or
-    done, so a later abandoned label retires it)."""
+    done, so a later abandoned label retires it), and whether a feed of it
+    began on verified proof (`verified`)."""
 
     lines: GateLines
     pull: Ref | None
@@ -454,6 +455,7 @@ class _Holder:
     watch: bool
     in_flight: bool
     go_id: str | None
+    verified: bool
 
 
 class _GoRecovery(NamedTuple):
@@ -594,6 +596,17 @@ class _PinDecision(NamedTuple):
     policy: VerifiedDependencyPolicy
     result: VerifiedDependencyResult
     at: float
+
+    @property
+    def fresh_until(self) -> float:
+        return self.at + self.policy.max_read_age_seconds
+
+
+def _check_proof_fresh(pins: Sequence[_PinDecision], now: float, repo: str, number: int) -> None:
+    """Hold a verified feed whose proof ran out, so the next poll reads it again."""
+    expired = [pin.blocker.label(repo) for pin in pins if pin.fresh_until <= now]
+    if expired:
+        raise _Held(Wait(f"verified proof for {', '.join(expired)} expired before the feed finished"), number)
 
 
 class Feeder:
@@ -2733,9 +2746,9 @@ class Feeder:
     ]:
         """A ticket refused at intake is not gated, but every candidate, fed or not,
         passes its tier to its blockers. A ticket in `unless_waiting` is
-        refused too once the statuses show it waits on no blocker. A feed that
-        failed midway is gated again on its enrolled blockers only, as it may
-        have no pin yet."""
+        refused too once the statuses show it waits on no blocker. A verified
+        feed that failed midway is gated again on all its blockers, enrolled
+        or not, as its proof covers only the poll that read it."""
         rows = self._feeder_rows()
         linear_refs = {ref.key: ref for ref in rows if ref.tracker == "linear"}
         linear_refs.update({c.ref.key: c.ref for c in candidates if c.ref.tracker == "linear"})
@@ -2755,12 +2768,23 @@ class Feeder:
         known = set(rows) | set(pull_of.values()) | set(pulls.values()) | {c.ref for c in candidates}
         watched = {ref: row.pull for ref, row in rows.items() if row.watch and row.pull is not None}
         tracked = {project.repo.lower() for project in self.config.projects}
+        enrolled = {
+            consumer for consumer, blocker in self.verified_pins.policies
+            if consumer in lines_of and blocker in lines_of[consumer].blocked_by
+        }
+        regated = {
+            ref for ref in lines_of
+            if states[ref] in IN_FLIGHT and (ref in enrolled or (ref in rows and rows[ref].verified))
+        }
 
         def scope(refused: Collection[Ref]):
             unstarted = [
                 c for c in candidates if states[c.ref] in UNSTARTED and c.ref not in refused
             ]
-            gated = {c.ref: lines_of[c.ref] for c in unstarted if c.ref in lines_of}
+            gated = {
+                ref: lines for ref, lines in lines_of.items()
+                if ref not in refused and (states[ref] in UNSTARTED or ref in regated)
+            }
             conflicts = {
                 ref for c in candidates
                 if states[c.ref] in (*UNSTARTED, *IN_FLIGHT) and c.ref not in refused
@@ -2776,14 +2800,7 @@ class Feeder:
             return unstarted, gated, conflicts, flaggable, outside
 
         unstarted, gated, conflicts, flaggable, outside = scope(refused)
-        resumed_enrolled: dict[Ref, GateLines] = {}
-        for consumer, blocker in self.verified_pins.policies:
-            if states.get(consumer) in IN_FLIGHT and blocker in lines_of.get(consumer, GateLines()).blocked_by:
-                enrolled = resumed_enrolled.get(consumer, GateLines()).blocked_by
-                resumed_enrolled[consumer] = GateLines(blocked_by=enrolled | {blocker})
-        blockers = {
-            ref for lines in (*gated.values(), *resumed_enrolled.values()) for ref in lines.blocked_by
-        }
+        blockers = {ref for lines in gated.values() for ref in lines.blocked_by}
         via = {ref: pull_of[ref] for ref in blockers if ref in pull_of}
         linear = {
             linear_ref(c.issue.repo, key): linear_status(state_type)
@@ -2806,7 +2823,7 @@ class Feeder:
         for blocker, pull in via.items():
             if _progress(statuses, pull) is Progress.DONE:
                 statuses[blocker] = statuses[pull]
-        proven, pins = self._verified_edges({**gated, **resumed_enrolled}, statuses)
+        proven, pins = self._verified_edges(gated, statuses)
         waiting = blocker_waits(gated, statuses, verified_review_heads=proven)
         if late := set(unless_waiting) - set(refused) - waiting.keys():
             unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
@@ -2879,7 +2896,6 @@ class Feeder:
                 f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
             )
         waits = blocker_waits(gated, statuses, verified_review_heads=proven)
-        waits.update(blocker_waits(resumed_enrolled, statuses, verified_review_heads=proven))
         return waits, critical, holds, recovery, ok, unblocks, tiers, pins
 
     def _verified_edges(
@@ -2955,7 +2971,7 @@ class Feeder:
             rows = connection.execute(
                 f"""
                 SELECT repo, issue, tracker, pr_number, ticket_id, touches, conflicts,
-                       released, capped_release, state, go_comment_id,
+                       released, capped_release, state, go_comment_id, verified_feed,
                        NOT released OR state IN ({",".join("?" * len(FED))}) AS watch
                 FROM {FEEDER_TABLE} AS feed
                 WHERE state IN ({",".join("?" * len(HOLDING))})
@@ -2978,6 +2994,7 @@ class Feeder:
                 watch=bool(row["watch"]),
                 in_flight=row["state"] in IN_FLIGHT,
                 go_id=row["go_comment_id"],
+                verified=bool(row["verified_feed"]),
             )
         return found
 
@@ -3651,6 +3668,20 @@ class Feeder:
         if closing[0]:
             raise _Held(Wait(f"{_ticket_name(candidate.issue)} is closing or already closed"), number)
 
+    def _mark_verified(self, candidate: _Candidate) -> None:
+        """Record that this feed rests on verified proof, so a retry is gated again."""
+        key = (candidate.issue.repo.lower(), candidate.issue.key)
+        marked = bookkeeping_write(
+            self.queue.connect,
+            lambda connection: connection.execute(
+                f"UPDATE {FEEDER_TABLE} SET verified_feed = 1 WHERE repo = ? AND issue = ?", key
+            ),
+            site="_mark_verified",
+            ledger=self.ledger,
+        )
+        if not marked:
+            raise _Held(Wait("verified feed not recorded, orch.db is locked"))
+
     def _record(self, candidate: _Candidate, **values: object) -> None:
         assignments = ", ".join(f"{name} = ?" for name in values)
         with self.queue.connect() as connection:
@@ -3669,9 +3700,13 @@ class Feeder:
 
         Raises _Held, before any write, when the open PR it would reuse is
         one a ticket in flight conflicts with, when the branch it would
-        reuse carries another open PR's commits (#205), or when a green base
-        has begun closing its main-fix issue.
+        reuse carries another open PR's commits (#205), when a green base
+        has begun closing its main-fix issue, or when a verified feed would
+        leave its configured base. A verified feed also raises it later, when
+        its proof expires before the pin, the brief or the go is written.
         """
+        if pins:
+            self._mark_verified(candidate)
         issue = candidate.issue
         config = candidate.context.config
         row = self._row(candidate)
@@ -3720,6 +3755,8 @@ class Feeder:
                 if wait is not None:
                     raise _Held(wait, number)
             branch_found = number is not None or self.github.branch_sha(repo, branch) is not None
+        if pins:
+            self._check_verified_base(candidate, row, base, tips, number)
         if number is not None:
             tip = self.github.branch_sha(repo, branch) or branch
             pull_base = self._pull_base(repo, issue.key, base, number, tip)
@@ -3778,6 +3815,7 @@ class Feeder:
                 tier=candidate.effective_tier, own_tier=candidate.own_tier,
                 unblocks=candidate.unblocks, at=now,
             )
+            _check_proof_fresh(pins, self.queue.now(), repo, number)
             for pin in pins:
                 self._stamp(connection, pin, repo, ticket_id, candidate.ref)
         linear = issue.tracker == "linear"
@@ -3824,11 +3862,13 @@ class Feeder:
                     raise ValueError(f"base branch {base} has no tip for the brief's QA journeys")
                 criteria = ((criterion.id, criterion.text) for criterion in numbered(issue.body))
                 qa = qa_plan(verify, sha, template.journeys, criteria)
-            brief_id = post(
-                _brief(issue, candidate.context, number=number, branch=branch, base=base,
-                       risk=risk, state=state, visible=linear, template=template, qa=qa, parent=parent,
-                       plan_mode=plan_mode, touches=candidate.lines.touches)
+            brief = _brief(
+                issue, candidate.context, number=number, branch=branch, base=base,
+                risk=risk, state=state, visible=linear, template=template, qa=qa, parent=parent,
+                plan_mode=plan_mode, touches=candidate.lines.touches,
             )
+            _check_proof_fresh(pins, self.queue.now(), repo, number)
+            brief_id = post(brief)
         else:
             state, risk, main_fix = _existing_decision(
                 existing_brief, existing_go, state=state, risk=risk, main_fix=main_fix
@@ -3840,10 +3880,23 @@ class Feeder:
                 [FACTORY_LABEL, f"orch:state/{state}", *([MAIN_FIX_LABEL] if main_fix else [])],
             )
         if go_id is None:
+            _check_proof_fresh(pins, self.queue.now(), repo, number)
             self._go_published = True
             go_id = post(_go(issue, state=state, risk=risk, number=number, visible=linear))
         self._record(candidate, go_comment_id=go_id, state="fed", fed_at=now, error=None)
         return TicketRef(repo, ticket_id, issue.tracker)
+
+    def _check_verified_base(
+        self, candidate: _Candidate, row: sqlite3.Row, base: str, tips: dict[str, str], number: int | None
+    ) -> None:
+        """Hold a verified feed whose PR or recorded base is not the configured one, or is stacked."""
+        repo = candidate.project.repo
+        actual = base if number is None else self.github.pull_base(repo, number)
+        if actual != candidate.base:
+            raise _Held(Wait(f"verified feed needs its configured base {candidate.base}, not {actual}"), number)
+        parent = self._stack_parent(row, repo, actual, tips)
+        if parent is not None:
+            raise _Held(Wait(f"verified feed cannot stack on PR #{parent.pr}"), number)
 
     def _stamp(
         self, connection: sqlite3.Connection, pin: _PinDecision, repo: str, ticket_id: str, consumer: Ref
@@ -3859,7 +3912,7 @@ class Feeder:
                 pr_repo=policy.expected_pr_repo.lower(), pr_number=result.pr_number,
                 source_sha=result.source_sha, base_sha=result.base_sha,
                 artifact_digest=result.artifact_digest,
-                decided_at=pin.at, checked_at=pin.at, fresh_until=pin.at + policy.max_read_age_seconds,
+                decided_at=pin.at, checked_at=pin.at, fresh_until=pin.fresh_until,
             ),
             at=pin.at,
         )
