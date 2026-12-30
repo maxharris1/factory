@@ -7,6 +7,7 @@ from types import MappingProxyType
 
 import pytest
 
+from lib.factory_md import FactoryConfig
 from lib.github_actions import GitHubAdapterError
 from lib.intake_live import LINEAR_RELATIONS_QUERY, LinearIntakeClient
 from lib.linear_split import (
@@ -16,6 +17,7 @@ from lib.linear_split import (
     LinearPlanSnapshot,
     LinearSplitDecision,
     LinearSplitProposal,
+    LinearSplitTarget,
     ReturnedLinearChild,
     SourceRevisionBinding,
     SplitDefect,
@@ -24,6 +26,7 @@ from lib.linear_split import (
     decision_defects,
     find_child_markers,
     parse_child_marker,
+    preview_linear_split,
     verify_linear_child,
 )
 from lib.orch_yml import Approvals, Intake, Project
@@ -338,7 +341,7 @@ def _page(*nodes: dict, more: bool = False, cursor: str | None = None) -> dict:
     return {"nodes": list(nodes), "pageInfo": {"hasNextPage": more, "endCursor": cursor}}
 
 
-def _relation(identifier: str, kind: str = "blocks", state: str = "started") -> dict:
+def _relation(identifier: str, kind: str | None = "blocks", state: str = "started") -> dict:
     return {"type": kind, "issue": {"identifier": identifier, "state": {"type": state}}}
 
 
@@ -407,6 +410,20 @@ def _changed(reply: dict, path: str, value: object) -> dict:
     return changed
 
 
+def _without(reply: dict, path: str) -> dict:
+    changed = copy.deepcopy(reply)
+    *parents, last = path.split(".")
+    node = changed
+    for key in parents:
+        node = node[key]
+    del node[last]
+    return changed
+
+
+def _relation_page(*relations: dict) -> dict:
+    return {"issue": {"id": ISSUE_ID, "inverseRelations": _page(*relations)}}
+
+
 def _read_source(source: FakeSource) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot]:
     return LinearIntakeClient(source, REPOS).linear_split_source(ISSUE_ID, COMMENT_ID)
 
@@ -431,7 +448,7 @@ def test_linear_split_source_builds_snapshots_verbatim() -> None:
             state_type="started",
             url="https://linear.app/acme/issue/AUT-10",
             blocked_by=("AUT-3", "OPS-7"),
-            target_branch="max/aut-10-oversized-plan",
+            target_branch=None,
         ),
         LinearPlanSnapshot(
             comment_id=COMMENT_ID,
@@ -458,9 +475,45 @@ def test_linear_split_source_keeps_an_edit_and_empty_optional_fields() -> None:
     assert (issue.assignee_id, issue.description, issue.target_branch) == (None, "", None)
 
 
+@pytest.mark.parametrize(("header", "expected"), [
+    ("Target branch: release/v2\n", "release/v2"),
+    ("", "dev"),
+], ids=["described", "project-default"])
+def test_linear_split_source_leaves_the_target_branch_to_the_ticket_and_project(header: str, expected: str) -> None:
+    reply = _changed(SOURCE_REPLY, "issue.description", (
+        f"Risk: high\nPlan first: yes\nDepends on: none\nConflicts with: none\n{header}\n"
+        "## Goal\nG\n\n## Acceptance criteria\n- Export [req:o1 proof:unit]\n- Docs [req:o2 proof:docs]\n"
+    ))
+    reply["issue"]["inverseRelations"] = _page()
+    reply["comment"]["body"] = (
+        "Estimate: 500\n\n## Proposed split\n\n"
+        "### Part 1: Export\nEstimate: 250\nDepends on: none\n- ac-1: Export [req:o1 proof:unit]\n\n"
+        "### Part 2: Docs\nEstimate: 250\nDepends on: part 1\n- ac-2: Docs [req:o2 proof:docs]\n"
+    )
+    target = LinearSplitTarget(
+        factory=FactoryConfig(
+            base_branch="main", tickets="linear", builder_harness="claude", reviewer_harness="codex",
+            rounds_low=1, rounds_high=3, verify="pytest", ship="handoff", skills=(),
+            plan_max_lines=300, plan_max_criteria=6,
+        ),
+        project=Project(
+            repo="acme/app",
+            linear_project_ids=frozenset(REPOS),
+            intake=Intake(linear_state="Ready", base_branches=MappingProxyType({"project-uuid-1": "dev"})),
+        ),
+        target_child_state="Backlog",
+        target_child_state_type="backlog",
+    )
+
+    preview = preview_linear_split(*_read_source(FakeSource(reply)), target)
+
+    assert preview.defects == ()
+    assert [child.target_branch for child in preview.proposal.children] == [expected, expected]
+
+
 def test_linear_split_source_reads_every_blocks_relation_page() -> None:
     first = _changed(SOURCE_REPLY, "issue.inverseRelations", _page(_relation("AUT-3"), more=True, cursor="rel-1"))
-    source = FakeSource(first, {"issue": {"inverseRelations": _page(_relation("AUT-9"))}})
+    source = FakeSource(first, _relation_page(_relation("AUT-9")))
 
     issue, _ = _read_source(source)
 
@@ -468,6 +521,48 @@ def test_linear_split_source_reads_every_blocks_relation_page() -> None:
     assert source.documents[1] == {
         "query": LINEAR_RELATIONS_QUERY, "variables": {"issue": ISSUE_ID, "after": "rel-1"},
     }
+    assert "issue(id: $issue) { id inverseRelations(" in LINEAR_RELATIONS_QUERY
+
+
+BAD_RELATIONS = [
+    ("issue.inverseRelations", None),
+    ("issue.inverseRelations.nodes", None),
+    ("issue.inverseRelations.pageInfo", None),
+    ("issue.inverseRelations.pageInfo.hasNextPage", None),
+    ("issue.inverseRelations.pageInfo", {"hasNextPage": True, "endCursor": None}),
+    ("issue.inverseRelations.nodes", [None]),
+    ("issue.inverseRelations.nodes", [{"issue": {"identifier": "AUT-5"}}]),
+    ("issue.inverseRelations.nodes", [_relation("AUT-5", kind=None)]),
+    ("issue.inverseRelations.nodes", [{"type": "blocks", "issue": None}]),
+    ("issue.inverseRelations.nodes", [_relation("")]),
+    ("issue.inverseRelations.nodes", [_relation("AUT-ten")]),
+]
+
+
+@pytest.mark.parametrize(("path", "value"), BAD_RELATIONS)
+def test_linear_split_source_fails_closed_on_a_malformed_first_relation_page(path: str, value: object) -> None:
+    with pytest.raises(GitHubAdapterError):
+        _read_source(FakeSource(_changed(SOURCE_REPLY, path, value), _relation_page()))
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    ("issue", None),
+    ("issue.id", None),
+    ("issue.id", "issue-uuid-2"),
+    *BAD_RELATIONS,
+])
+def test_linear_split_source_fails_closed_on_a_malformed_later_relation_page(path: str, value: object) -> None:
+    first = _changed(SOURCE_REPLY, "issue.inverseRelations", _page(_relation("AUT-3"), more=True, cursor="rel-1"))
+    with pytest.raises(GitHubAdapterError):
+        _read_source(FakeSource(first, _changed(_relation_page(), path, value)))
+
+
+@pytest.mark.parametrize("path", [
+    "issue.description", "issue.assignee", "issue.gitBranchName", "comment.editedAt",
+])
+def test_linear_split_source_fails_closed_on_an_absent_nullable_field(path: str) -> None:
+    with pytest.raises(GitHubAdapterError):
+        _read_source(FakeSource(_without(SOURCE_REPLY, path)))
 
 
 @pytest.mark.parametrize(("path", "value"), [
@@ -481,8 +576,6 @@ def test_linear_split_source_reads_every_blocks_relation_page() -> None:
     ("issue.team", None),
     ("issue.state", None),
     ("issue.labels", _page({"name": "Bug"}, more=True, cursor="label-1")),
-    ("issue.inverseRelations", None),
-    ("issue.inverseRelations", _page({"type": "blocks", "issue": None})),
     ("issue.project", None),
     ("issue.project", {"id": "project-uuid-2"}),
     ("comment", None),
@@ -529,6 +622,19 @@ def test_linear_team_scope_fails_closed_on_a_mismatched_reply(path: str, value: 
         client.linear_team_scope(TEAM_ID)
 
 
+@pytest.mark.parametrize("label", [
+    {"id": "label-4", "name": "Bug", "isGroup": None, "team": None},
+    {"id": "label-4", "name": "Bug", "isGroup": "false", "team": None},
+    {"id": "label-4", "name": "Bug", "team": None},
+    {"id": "label-4", "name": "Other", "isGroup": False},
+], ids=["null-group", "text-group", "absent-group", "absent-team"])
+def test_linear_team_scope_fails_closed_on_an_unreadable_label(label: dict) -> None:
+    labels = _page(*SCOPE_REPLY["issueLabels"]["nodes"], label)
+    client = LinearIntakeClient(FakeSource(_changed(SCOPE_REPLY, "issueLabels", labels)), REPOS)
+    with pytest.raises(GitHubAdapterError):
+        client.linear_team_scope(TEAM_ID)
+
+
 @pytest.mark.parametrize(("path", "value", "resolve"), [
     ("team.states", _page(), lambda scope: scope.state("Todo")),
     ("team.states", _page(
@@ -552,7 +658,7 @@ def test_linear_team_scope_fails_closed_on_a_missing_or_duplicate_name(
 
 def test_split_reads_send_only_queries() -> None:
     first = _changed(SOURCE_REPLY, "issue.inverseRelations", _page(more=True, cursor="rel-1"))
-    source = FakeSource(first, {"issue": {"inverseRelations": _page()}}, SCOPE_REPLY)
+    source = FakeSource(first, _relation_page(), SCOPE_REPLY)
     client = LinearIntakeClient(source, REPOS)
 
     client.linear_split_source(ISSUE_ID, COMMENT_ID)

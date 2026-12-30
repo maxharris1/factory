@@ -98,7 +98,7 @@ _RELATION_FIELDS = (
     "{ nodes { type issue { identifier state { type } } } pageInfo { hasNextPage endCursor } }"
 )
 LINEAR_RELATIONS_QUERY = (
-    "query($issue: String!, $after: String) { issue(id: $issue) { "
+    "query($issue: String!, $after: String) { issue(id: $issue) { id "
     f"inverseRelations(first: {LINEAR_RELATIONS_PAGE}, after: $after) {_RELATION_FIELDS} }} }}"
 )
 LINEAR_HISTORY_PAGE = 50
@@ -867,18 +867,44 @@ def _linear_string(node: Mapping[str, Any], key: str) -> str:
     return value
 
 
+def _linear_is_null(node: Mapping[str, Any], key: str) -> bool:
+    if key not in node:
+        raise GitHubAdapterError(f"Linear {key} is missing")
+    return node[key] is None
+
+
 def _linear_optional_string(node: Mapping[str, Any], key: str) -> str | None:
-    return None if node.get(key) is None else _linear_string(node, key)
+    return None if _linear_is_null(node, key) else _linear_string(node, key)
+
+
+def _linear_page(node: Mapping[str, Any], key: str) -> tuple[list[dict[str, Any]], bool]:
+    """The connection's nodes, and whether it has a next page."""
+    connection = _linear_object(node, key)
+    nodes = connection.get("nodes")
+    more = _linear_object(connection, "pageInfo").get("hasNextPage")
+    if not isinstance(nodes, list) or not all(isinstance(entry, dict) for entry in nodes) or not isinstance(more, bool):
+        raise GitHubAdapterError(f"Linear {key} is not readable")
+    return nodes, more
 
 
 def _linear_whole_page(node: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
-    connection = _linear_object(node, key)
-    nodes = connection.get("nodes")
-    if not isinstance(nodes, list) or not all(isinstance(entry, dict) for entry in nodes):
-        raise GitHubAdapterError(f"Linear {key} is not readable")
-    if _linear_object(connection, "pageInfo").get("hasNextPage") is not False:
+    nodes, more = _linear_page(node, key)
+    if more:
         raise GitHubAdapterError(f"Linear {key} has over one page")
     return nodes
+
+
+def _linear_blocker_keys(relations: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    """Each blocking issue's key once; an unreadable type or key fails."""
+    keys: dict[str, None] = {}
+    for relation in relations:
+        if _linear_string(relation, "type") != "blocks":
+            continue
+        key = _linear_string(_linear_object(relation, "issue"), "identifier")
+        if not _LINEAR_KEY.fullmatch(key):
+            raise GitHubAdapterError("Linear blocks relation is not readable")
+        keys[key] = None
+    return tuple(keys)
 
 
 @dataclass(frozen=True)
@@ -1220,11 +1246,16 @@ class LinearIntakeClient:
                     self._histories.popitem(last=False)
         return actor if latest is not None else (node.get("creator") or {}).get("id")
 
-    def _relations(self, issue_id: str, node: dict[str, Any]) -> list[object]:
-        """Every inverse relation of the issue: the intake page, then the rest."""
+    def _relations(self, issue_id: str, node: dict[str, Any], *, strict: bool = False) -> list[Any]:
+        """Every inverse relation of the issue: the intake page, then the rest.
+        A strict read fails on a page that is malformed or another issue's."""
         connection = node.get("inverseRelations") or {}
-        found: list[object] = []
+        found: list[Any] = []
         for _ in range(LINEAR_RELATIONS_MAX_PAGES):
+            if strict:
+                if node.get("id") != issue_id:
+                    raise GitHubAdapterError("Linear returned another issue's relations")
+                _linear_page(node, "inverseRelations")
             if not isinstance(connection, dict):
                 raise GitHubAdapterError("Linear relations is not an object")
             found.extend(connection.get("nodes") or [])
@@ -1235,7 +1266,8 @@ class LinearIntakeClient:
             if not isinstance(cursor, str) or not cursor:
                 raise GitHubAdapterError("Linear relations have a next page but no endCursor")
             data = self._request(LINEAR_RELATIONS_QUERY, {"issue": issue_id, "after": cursor})
-            connection = (data.get("issue") or {}).get("inverseRelations")
+            node = _linear_object(data, "issue") if strict else data.get("issue") or {}
+            connection = node.get("inverseRelations")
         raise GitHubAdapterError(
             f"Linear relations have over {LINEAR_RELATIONS_MAX_PAGES} pages; not fed"
         )
@@ -1259,16 +1291,11 @@ class LinearIntakeClient:
         repo = self.repo_for_project.get(project_id)
         if repo is None:
             raise GitHubAdapterError("Linear issue project belongs to no configured repo")
-        assignee = None if issue.get("assignee") is None else _linear_object(issue, "assignee")
+        assignee = None if _linear_is_null(issue, "assignee") else _linear_object(issue, "assignee")
         state = _linear_object(issue, "state")
-        _linear_object(issue, "inverseRelations")
-        blocking = [
-            relation for relation in self._relations(issue_id, issue)
-            if not isinstance(relation, dict) or relation.get("type") == "blocks"
-        ]
-        blockers = _linear_blockers(blocking)
-        if len(blockers) != len(blocking):
-            raise GitHubAdapterError("Linear blocks relation is not readable")
+        # The issue's own head branch, not the base its children target, so the
+        # snapshot's target_branch stays unset.
+        _linear_optional_string(issue, "gitBranchName")
         return (
             LinearIssueSnapshot(
                 repo=repo,
@@ -1285,8 +1312,7 @@ class LinearIntakeClient:
                 state_name=_linear_string(state, "name"),
                 state_type=_linear_string(state, "type"),
                 url=_linear_string(issue, "url"),
-                blocked_by=tuple(dict.fromkeys(key for key, _ in blockers)),
-                target_branch=_linear_optional_string(issue, "gitBranchName"),
+                blocked_by=_linear_blocker_keys(self._relations(issue_id, issue, strict=True)),
             ),
             LinearPlanSnapshot(
                 comment_id=plan_comment_id,
@@ -1306,9 +1332,12 @@ class LinearIntakeClient:
             raise GitHubAdapterError("Linear returned a different team")
         labels: list[tuple[str, str]] = []
         for label in _linear_whole_page(data, "issueLabels"):
-            if label.get("team") is not None and _linear_object(label, "team").get("id") != team_id:
+            if not _linear_is_null(label, "team") and _linear_object(label, "team").get("id") != team_id:
                 raise GitHubAdapterError("Linear returned a label from another team")
-            if label.get("isGroup") is False:
+            is_group = label.get("isGroup")
+            if not isinstance(is_group, bool):
+                raise GitHubAdapterError("Linear label isGroup is not readable")
+            if not is_group:
                 labels.append((_linear_string(label, "name"), _linear_string(label, "id")))
         return LinearTeamScope(
             team_id=team_id,
