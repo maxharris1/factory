@@ -39,12 +39,13 @@ import uuid
 import weakref
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Callable, Literal, Protocol
 
 from lib import attention, exposure, job_detail, job_times, job_token, lane_limit, ownership
 from lib.handoff import STATES as WORKFLOW_STATES
+from lib.handoff import HandoffError, parse_comment
 from lib.schema import HARNESSES
 from lib.state_backup import (
     RESTORED,
@@ -52,6 +53,10 @@ from lib.state_backup import (
     advance_wal_close_mtime,
     db_mtime_ns,
 )
+from lib.verified_dependency import PullRequestSnapshot, ReadEnvelope, ReviewRecord, ReviewsSnapshot
+
+if TYPE_CHECKING:
+    from lib.dispatch.types import Comment
 
 ACTIONS = (
     "plan",
@@ -2095,4 +2100,120 @@ def _job(row: sqlite3.Row, connection: sqlite3.Connection) -> Job:
             if row["handoff_comment_id"] is not None
             else None
         ),
+    )
+
+
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _approval_in_force(connection: sqlite3.Connection, repo: str, ticket_id: str) -> str | None:
+    """The handled APPROVE the ticket's completed ship still stands on, None once it waits for an OK or is reopened."""
+    if not all(_has_table(connection, name) for name in ("handled_comments", "handoff_approvals", "ship_intents")):
+        return None
+    row = connection.execute(
+        """
+        SELECT ship.comment_id FROM ticket_state AS state
+        LEFT JOIN handoff_approvals AS handoff
+          ON handoff.repo = state.repo AND handoff.ticket_id = state.ticket_id
+        JOIN ship_intents AS ship
+          ON ship.repo = state.repo AND ship.ticket_id = state.ticket_id AND ship.status = 'completed'
+         AND ship.comment_id = CASE
+                WHEN state.workflow_state = 'handed-off' THEN handoff.comment_id
+                WHEN state.workflow_state IN ('merge-queue', 'updating') AND state.queue_hold_head IS NULL
+                THEN state.approve_comment_id
+             END
+        JOIN handled_comments AS handled
+          ON handled.repo = ship.repo AND handled.ticket_id = ship.ticket_id AND handled.comment_id = ship.comment_id
+        WHERE state.repo = ? AND state.ticket_id = ?
+          AND handled.outcome NOT LIKE 'rejected-%' AND handled.outcome NOT LIKE 'superseded-%'
+        """,
+        (repo, ticket_id),
+    ).fetchone()
+    return None if row is None else str(row["comment_id"])
+
+
+def factory_review_evidence(
+    connection: sqlite3.Connection,
+    *,
+    ticket_id: str,
+    pull_request: PullRequestSnapshot,
+    comments: Sequence[Comment],
+    read: ReadEnvelope,
+    trusted_logins: Mapping[str, frozenset[str]],
+    families: Mapping[str, str],
+    native_reviews: Sequence[ReviewRecord] = (),
+) -> tuple[PullRequestSnapshot, ReviewsSnapshot]:
+    """The PR and review snapshots the dependency evaluator judges, with Factory's writers and verdicts added.
+
+    trusted_logins maps a comment author to the bots it may speak for, and families a bot to its harness
+    family. A verdict counts only as the handoff of its bot's one done review job on this PR, and never from a
+    report-only evidence check. An APPROVE must also be unedited, not a qa-evidence check, at the job's exact
+    head, with a recorded base and still in force. A REVISE or BLOCKED blocks without those.
+    """
+    from lib.dispatch.helpers import add_started_writers
+
+    scope = (pull_request.repo.lower(), ticket_id)
+    started: dict[str, list[dict[str, str]]] = {}
+    add_started_writers(connection, *scope, started)
+    writers = {f"{writer['harness']}-bot" for writer in started.get("writers", ())}
+    in_force = _approval_in_force(connection, *scope)
+
+    reviews = list(native_reviews)
+    for comment in comments:
+        try:
+            fields = parse_comment(comment.body).as_dict()
+        except HandoffError:
+            continue
+        bot = fields.get("from", "")
+        if (
+            fields["kind"] != "verdict"
+            or fields.get("role") != "reviewer"
+            or bot not in trusted_logins.get(comment.author, ())
+        ):
+            continue
+        rows = connection.execute(
+            "SELECT * FROM jobs WHERE lower(repo) = ? AND ticket_id = ? "
+            "AND action = 'review' AND state = 'done' AND handoff_comment_id = ?",
+            (*scope, comment.id),
+        ).fetchall()
+        if len(rows) != 1:
+            continue
+        request = _job(rows[0], connection).request
+        detail = job_detail.as_object(request.detail) or {}
+        if (
+            f"{request.recipient}-bot" != bot
+            or str(detail.get("pr_number")) != str(pull_request.number)
+            or (detail.get("source"), detail.get("qa_gate")) == ("qa-evidence", "report")
+        ):
+            continue
+        base = detail.get("base_sha")
+        approved = fields["verdict"] == "APPROVE"
+        if approved and (
+            comment.edited_at is not None
+            or "check" in fields
+            or comment.id != in_force
+            or fields["head"] != request.head
+            or not _FULL_SHA.fullmatch(fields["head"])
+            or not isinstance(base, str)
+            or not _FULL_SHA.fullmatch(base)
+        ):
+            continue
+        reviews.append(
+            ReviewRecord(
+                reviewer=bot,
+                state="APPROVED" if approved else "CHANGES_REQUESTED",
+                head_sha=request.head,
+                base_sha=base if isinstance(base, str) else None,
+                submitted_at=comment.created_at,
+                reviewer_family=families.get(bot),
+                trusted=True,
+            )
+        )
+    return (
+        replace(
+            pull_request,
+            writers=pull_request.writers | writers,
+            writer_families=pull_request.writer_families | {families.get(bot, "") for bot in writers},
+        ),
+        ReviewsSnapshot(tuple(reviews), read),
     )
