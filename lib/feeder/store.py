@@ -40,6 +40,7 @@ STATES = (
 )
 FEED_NOT_BEGUN = "branch IS NULL"
 UNSTARTED = ("eligible", "waiting-capacity", "waiting-blocked", "refused-intake", "split-parent")
+NEVER_BEGUN = f"state IN ({', '.join(repr(state) for state in UNSTARTED)}) AND {FEED_NOT_BEGUN}"
 IN_FLIGHT = ("feeding", "error")
 FED = ("fed", "done")
 FINAL = (*FED, "closed", "abandoned")
