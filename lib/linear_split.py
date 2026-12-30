@@ -34,6 +34,7 @@ from lib.split_coverage import (
     Deferral,
     check_coverage,
     check_split_claims,
+    claims_from_child,
     claims_from_criteria,
 )
 
@@ -1790,7 +1791,6 @@ def build_linear_child_specs(
             if journey_id in parent_journeys
         )
 
-        claims = claims_from_criteria(part_id, part.criteria)
         spec = LinearChildSpec(
             order=ordered_part.order,
             part_id=part_id,
@@ -1809,9 +1809,6 @@ def build_linear_child_specs(
             requires=tuple(sorted(set(constraints.requires) | set(part.requires))),
             design_refs=_narrow_design_refs(part.design_refs, approved_refs),
             journeys=journeys,
-            claims=claims,
-            requirement_ids=tuple(sorted({claim.outcome_id for claim in claims})),
-            proofs=tuple(sorted({proof_id for claim in claims for proof_id in claim.proof_ids})),
             blocked_by_parts=ordered_part.blocked_by_parts,
             external_blockers=ordered_part.external_blockers,
         )
@@ -1841,7 +1838,17 @@ def build_linear_child_specs(
             defects.append(SplitDefect("child-body-invalid", str(error), part_id=part_id, field="body"))
             continue
 
-        specs.append(replace(spec, body=rendered))
+        # Intake moves operator steps out of the builder's criteria, so only the body shows what the child claims.
+        claims = claims_from_child(part_id, rendered)
+        specs.append(
+            replace(
+                spec,
+                body=rendered,
+                claims=claims,
+                requirement_ids=tuple(sorted({claim.outcome_id for claim in claims})),
+                proofs=tuple(sorted({proof_id for claim in claims for proof_id in claim.proof_ids})),
+            )
+        )
 
     return ((), tuple(defects)) if defects else (tuple(specs), ())
 

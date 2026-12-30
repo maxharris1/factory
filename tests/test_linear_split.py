@@ -4178,6 +4178,32 @@ def test_preview_linear_split_accepts_a_deferred_outcome():
     assert (result.ok, result.coverage) == (True, CoverageReport(deferred=("guide",)))
 
 
+GUIDE_CRITERION = "ac-1: Document the format (req: guide) proof: docs"
+OPERATOR_STEP = "- ac-2: The operator runs the documentation check"
+
+
+@pytest.mark.parametrize(
+    "criteria",
+    [
+        f"{GUIDE_CRITERION}\n{OPERATOR_STEP} (req: guide) proof: docs",
+        f"{GUIDE_CRITERION}\n{OPERATOR_STEP} (req: ghost) proof: review",
+        f"{GUIDE_CRITERION}\n- ac-2: Run the documentation check (req: guide) proof: docs",
+    ],
+    ids=["repeated-by-operator", "operator-only-extra", "builder-step"],
+)
+def test_preview_linear_split_maps_only_the_claims_intake_gives_the_builder(criteria):
+    source, plan, target = _preview_inputs(plan=_edited_plan((GUIDE_CRITERION, criteria)))
+
+    result = preview_linear_split(source, plan, target)
+
+    assert (result.ok, result.coverage) == (True, CoverageReport())
+    for child in result.proposal.children:
+        assert child.claims == claims_from_child(child.part_id, child.body)
+    guide = result.proposal.children[1]
+    assert (guide.requirement_ids, guide.proofs) == (("guide",), ("docs",))
+    assert f"- {criteria}\n" in guide.body
+
+
 ANCESTRY_CYCLE = {
     "LIN-10": (LinearAncestryEdge("LIN-10", "LIN-1"),),
     "LIN-1": (LinearAncestryEdge("LIN-1", "LIN-10"),),
@@ -4212,6 +4238,24 @@ ANCESTRY_CYCLE = {
             CoverageReport(downgraded=(("guide", ("docs",)),)),
         ),
         (
+            {
+                "plan": _edited_plan(
+                    (GUIDE_CRITERION, f"ac-1: Document the format (req: guide)\n{OPERATOR_STEP} (req: guide) proof: docs")
+                )
+            },
+            ["coverage-gap"],
+            CoverageReport(downgraded=(("guide", ("docs",)),)),
+        ),
+        (
+            {
+                "plan": _edited_plan(
+                    (GUIDE_CRITERION, f"ac-1: Document the format\n{OPERATOR_STEP} (req: guide) proof: docs")
+                )
+            },
+            ["coverage-gap"],
+            CoverageReport(missing=("guide",)),
+        ),
+        (
             {"plan": _edited_plan(("req: guide", "req: guide, ghost"))},
             ["coverage-gap"],
             CoverageReport(unknown=("ghost",)),
@@ -4243,6 +4287,8 @@ ANCESTRY_CYCLE = {
         "invalid-external-blocker",
         "missing-outcome",
         "downgraded-proof",
+        "proof-only-on-operator-step",
+        "outcome-only-on-operator-step",
         "unknown-outcome",
         "invalid-deferral",
         "every-stage",
@@ -4384,6 +4430,7 @@ def test_module_is_pure():
             "Deferral",
             "check_coverage",
             "check_split_claims",
+            "claims_from_child",
             "claims_from_criteria",
         },
         "types": {"MappingProxyType"},
