@@ -338,7 +338,8 @@ def _payload(**overrides):
     payload = {
         "number": 12, "state": "OPEN", "isDraft": False, "updatedAt": "2026-12-11T12:03:00Z",
         "title": "Add snapshots", "body": "", "url": "https://github.com/owner/repo/pull/12",
-        "headRefName": "feature", "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE,
+        "headRefName": "feature", "headRefOid": HEAD, "headRepository": {"nameWithOwner": "owner/repo"},
+        "baseRefName": "main", "baseRefOid": BASE,
         "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
         "additions": 95, "deletions": 3, "changedFiles": 2, "closedAt": None,
         "commitCount": {"totalCount": 4},
@@ -384,7 +385,7 @@ def test_parses_a_full_payload():
     assert snapshot.pull == {
         "number": 12, "state": "open", "merged": False, "draft": False,
         "title": "Add snapshots", "body": None, "html_url": "https://github.com/owner/repo/pull/12",
-        "head": {"ref": "feature", "sha": HEAD}, "base": {"ref": "main", "sha": BASE},
+        "head": {"ref": "feature", "sha": HEAD, "repo": {"full_name": "owner/repo"}}, "base": {"ref": "main", "sha": BASE},
         "mergeable": True, "mergeable_state": "clean",
         "additions": 95, "deletions": 3, "changed_files": 2, "commits": 4, "closed_at": None,
     }
@@ -516,6 +517,7 @@ class BatchGh(FakeGh):
             "isDraft": pull["draft"], "updatedAt": pull["updated_at"],
             "title": pull["title"], "body": pull["body"] or "", "url": pull["html_url"],
             "headRefName": pull["head"]["ref"], "headRefOid": sha,
+            "headRepository": (repo := pull["head"].get("repo")) and {"nameWithOwner": repo["full_name"]},
             "baseRefName": pull["base"]["ref"], "baseRefOid": pull["base"]["sha"],
             "mergeable": _MERGEABLE_NAMES[pull["mergeable"]],
             "mergeStateStatus": pull["mergeable_state"].upper(),
@@ -538,7 +540,7 @@ def _batch_gh(**pull):
     gh.pull = {
         "number": 12, "state": "open", "merged": False, "draft": False,
         "title": "Add snapshots", "body": "Fixes #4744", "html_url": "https://github.com/acme/widgets/pull/12",
-        "head": {"ref": "feature", "sha": gh.head, "label": "acme:feature"},
+        "head": {"ref": "feature", "sha": gh.head, "label": "acme:feature", "repo": {"full_name": "acme/widgets"}},
         "base": {"ref": "main", "sha": BASE, "label": "acme:main"},
         "mergeable": True, "mergeable_state": "clean",
         "additions": 95, "deletions": 3, "changed_files": 2, "commits": 4, "closed_at": None,
@@ -571,7 +573,7 @@ def test_snapshot_round_trips_the_rest_pull(pull):
     snapshot = fetch_snapshots(actions, "acme/widgets", ["12"])["12"]
 
     expected = {key: rest[key] for key in PULL_KEYS}
-    expected["head"] = {"ref": rest["head"]["ref"], "sha": rest["head"]["sha"]}
+    expected["head"] = {name: rest["head"][name] for name in ("ref", "sha", "repo")}
     expected["base"] = {"ref": rest["base"]["ref"], "sha": rest["base"]["sha"]}
     assert snapshot.pull == expected
     assert snapshot.labels == actions.pull_labels("acme/widgets", "12")
