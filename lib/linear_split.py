@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import posixpath
 import re
+import stat
+import tempfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
+from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 from lib.evidence.criteria import CriteriaEvidence, Criterion, criteria_evidence
 from lib.factory_md import RECOMMENDED_MAX_DEPTH, effective_estimate, padded_estimate, padding_text
@@ -2413,3 +2418,553 @@ def verify_linear_child(
     if problem is not None:
         return reject("invalid-child-branch", problem, "git_branch_name")
     return child.git_branch_name
+
+
+@dataclass(frozen=True)
+class CreatedLinearChild:
+    part_id: str
+    linear_id: str
+    identifier: str
+    branch: str
+    adopted: bool
+
+    def __post_init__(self) -> None:
+        _require_match(self.part_id, "part_id", _PART_ID)
+        linear_id = _require_nonempty(self.linear_id, "linear_id")
+        if linear_id != linear_id.strip():
+            raise ValueError(f"linear_id must not have surrounding whitespace, got {linear_id!r}")
+        _require_match(self.identifier, "identifier", _LINEAR_KEY)
+        problem = validate_linear_branch(_require_str(self.branch, "branch"), issue_key=self.identifier)
+        if problem is not None:
+            raise ValueError(problem)
+        _require_bool(self.adopted, "adopted")
+
+
+@dataclass(frozen=True)
+class LinearSplitCreateResult:
+    children: tuple[CreatedLinearChild, ...] = ()
+    relations_added: tuple[str, ...] = ()
+    stopped: SplitDefect | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "children", _freeze_items(self.children, "children", CreatedLinearChild))
+        object.__setattr__(self, "relations_added", _freeze_items(self.relations_added, "relations_added", str))
+        for relation_id in self.relations_added:
+            _require_nonempty(relation_id, "relations_added")
+        if self.stopped is not None and not isinstance(self.stopped, SplitDefect):
+            raise TypeError(f"stopped must be a SplitDefect or None, got {type(self.stopped).__name__}")
+
+    @property
+    def ok(self) -> bool:
+        return self.stopped is None
+
+
+class LinearTeamScopeLike(Protocol):
+    def state(self, name: str) -> tuple[str, str]: ...
+    def label_ids(self, names: Sequence[str]) -> tuple[str, ...]: ...
+
+
+class LinearSplitClient(Protocol):
+    def linear_split_source(
+        self, issue_id: str, plan_comment_id: str
+    ) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot]: ...
+    def linear_team_scope(self, team_id: str) -> LinearTeamScopeLike: ...
+    def linear_split_children(self, source_issue_id: str) -> Sequence[Mapping[str, Any]]: ...
+    def create_linear_issue(
+        self,
+        team_id: str,
+        project_id: str,
+        assignee_id: str | None,
+        state_id: str,
+        label_ids: Sequence[str],
+        title: str,
+        description: str,
+    ) -> Mapping[str, Any] | object: ...
+
+
+def _is_named_type(value: object, name: str) -> bool:
+    return any(cls.__name__ == name for cls in type(value).__mro__)
+
+
+def _marker_names_source(line: str, source_issue_id: str) -> bool:
+    return re.search(rf"(?i)\bsource={re.escape(source_issue_id)}(?=\s|-->|$)", line) is not None
+
+
+def _description_with_marker(body: str, marker: str) -> str:
+    trimmed = body.rstrip("\n")
+    return f"{trimmed}\n\n{marker}\n" if trimmed else f"{marker}\n"
+
+
+def _ordered_children(
+    proposal: LinearSplitProposal, resolved: Mapping[str, CreatedLinearChild]
+) -> tuple[CreatedLinearChild, ...]:
+    return tuple(resolved[child.part_id] for child in proposal.children if child.part_id in resolved)
+
+
+def _verified_child(
+    spec: LinearChildSpec,
+    returned: Mapping[str, Any],
+    marker: str,
+    project: Project,
+    *,
+    adopted: bool,
+) -> CreatedLinearChild | SplitDefect:
+    branch = verify_linear_child(spec, returned, marker, project)
+    if isinstance(branch, SplitDefect):
+        return branch
+    parsed = _returned_child(returned, spec.part_id)
+    if isinstance(parsed, SplitDefect):
+        return parsed
+    assert parsed.issue_id is not None and parsed.identifier is not None
+    return CreatedLinearChild(
+        part_id=spec.part_id,
+        linear_id=parsed.issue_id,
+        identifier=parsed.identifier,
+        branch=branch,
+        adopted=adopted,
+    )
+
+
+def _reconcile_children(
+    proposal: LinearSplitProposal,
+    client: LinearSplitClient,
+    project: Project,
+    specs_by_part: Mapping[str, LinearChildSpec],
+) -> dict[str, CreatedLinearChild] | SplitDefect:
+    source_issue_id = proposal.binding.issue_id
+    try:
+        nodes = client.linear_split_children(source_issue_id)
+    except Exception as exc:
+        msg = f"could not read existing Linear split children ({type(exc).__name__})"
+        return SplitDefect("reconcile-read-failed", msg, field="children")
+    if not isinstance(nodes, Sequence) or isinstance(nodes, (str, bytes, bytearray)):
+        return SplitDefect("reconcile-malformed-child", "existing Linear split children response is not a sequence", field="children")
+
+    adopted: dict[str, CreatedLinearChild] = {}
+    seen_ids: set[str] = set()
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            return SplitDefect("reconcile-malformed-child", "existing child node is not a mapping", field="children")
+        description = node.get("description")
+        if not isinstance(description, str):
+            return SplitDefect("reconcile-malformed-child", "existing child node has an unreadable description", field="description")
+        markers, malformed = find_child_markers(description)
+        if any(_marker_names_source(line, source_issue_id) for line in malformed):
+            return SplitDefect("reconcile-malformed-marker", "existing child has a malformed split marker for this source", field="description")
+        source_markers = tuple(marker for marker in markers if marker.source_issue_id == source_issue_id)
+        if not source_markers:
+            continue
+        if len(markers) > 1:
+            return SplitDefect("reconcile-ambiguous-marker", "existing child carries multiple split markers", field="description")
+        found = source_markers[0]
+        if found.fingerprint != proposal.fingerprint:
+            msg = f"existing child marker names proposal {found.fingerprint!r}, not {proposal.fingerprint!r}"
+            return SplitDefect("reconcile-foreign-fingerprint", msg, part_id=found.part_id, field="description")
+        spec = specs_by_part.get(found.part_id)
+        if spec is None:
+            return SplitDefect("reconcile-unknown-part", f"existing child marker names unknown part {found.part_id!r}", part_id=found.part_id, field="description")
+        if found.part_id in adopted:
+            return SplitDefect("reconcile-duplicate-child", f"multiple existing children match {found.part_id}", part_id=found.part_id, field="description")
+        expected_marker = child_marker(source_issue_id, proposal.fingerprint, spec.part_id)
+        verified = _verified_child(spec, node, expected_marker, project, adopted=True)
+        if isinstance(verified, SplitDefect):
+            return verified
+        if verified.linear_id in seen_ids:
+            msg = f"{verified.identifier} shares an issue id with another reconciled child"
+            return SplitDefect("reconcile-duplicate-child", msg, part_id=spec.part_id, field="issue_id")
+        seen_ids.add(verified.linear_id)
+        adopted[spec.part_id] = verified
+    return adopted
+
+
+def _resolve_child_write_inputs(
+    child: LinearChildSpec, target: LinearSplitTarget, client: LinearSplitClient
+) -> tuple[str, str, str, tuple[str, ...]] | SplitDefect:
+    def reject(code: str, message: str, field: str) -> SplitDefect:
+        return SplitDefect(code, message, part_id=child.part_id, field=field)
+
+    if not _nonempty(child.team_id):
+        return reject("missing-child-team", f"{child.part_id} has no team_id", "team_id")
+    assert child.team_id is not None
+    if not isinstance(child.project_id, str) or child.project_id not in target.project.linear_project_ids:
+        return reject("child-project-out-of-scope", f"Linear project {child.project_id!r} is not configured for {target.project.repo}", "project_id")
+    takers = target.project.linear_takers(child.project_id)
+    if takers is not None and child.assignee_id not in takers:
+        return reject("child-assignee-out-of-scope", f"assignee {child.assignee_id!r} is not one this factory takes tickets from in the project", "assignee_id")
+    if not _nonempty(target.target_child_state):
+        return reject("missing-target-child-state", "target_child_state must be set before creating Linear split children", "target_child_state")
+    assert target.target_child_state is not None
+    try:
+        scope = client.linear_team_scope(child.team_id)
+    except Exception as exc:
+        return reject("team-scope-read-failed", f"could not read Linear team scope ({type(exc).__name__})", "team_id")
+    try:
+        state_id, live_type = scope.state(target.target_child_state)
+    except Exception as exc:
+        return reject("child-state-unresolved", f"could not resolve target child state ({type(exc).__name__})", "target_child_state")
+    if not _nonempty(state_id) or state_id != state_id.strip() or not _nonempty(live_type):
+        return reject("child-state-unresolved", "resolved target child state is invalid", "target_child_state")
+    if live_type in _CLOSED_STATE_TYPES:
+        return reject("child-state-closed", f"child state {target.target_child_state!r} is a {live_type} state", "target_child_state")
+    if target.target_child_state_type is not None and live_type != target.target_child_state_type:
+        msg = f"child state {target.target_child_state!r} has type {live_type!r}, not {target.target_child_state_type!r}"
+        return reject("child-state-type-mismatch", msg, "target_child_state_type")
+    try:
+        label_ids = _freeze_items(scope.label_ids(child.labels), "label_ids", str)
+    except Exception as exc:
+        return reject("child-labels-unresolved", f"could not resolve child labels ({type(exc).__name__})", "labels")
+    if any(not _nonempty(label_id) or label_id != label_id.strip() for label_id in label_ids):
+        return reject("child-labels-unresolved", "resolved child label id is invalid", "labels")
+    return child.team_id, child.project_id, state_id, label_ids
+
+
+def _check_resolved_drift(
+    resolved: Mapping[str, CreatedLinearChild],
+    reconciled: Mapping[str, CreatedLinearChild],
+) -> SplitDefect | None:
+    for part_id, prior in resolved.items():
+        current = reconciled.get(part_id)
+        if current is None or (current.linear_id, current.identifier, current.branch) != (
+            prior.linear_id,
+            prior.identifier,
+            prior.branch,
+        ):
+            msg = f"previously verified child {part_id} changed during reconciliation"
+            return SplitDefect("reconcile-drift", msg, part_id=part_id, field="children")
+    return None
+
+
+def _reconcile_before_create(
+    proposal: LinearSplitProposal,
+    resolved: dict[str, CreatedLinearChild],
+    client: LinearSplitClient,
+    project: Project,
+    specs_by_part: Mapping[str, LinearChildSpec],
+) -> SplitDefect | None:
+    reconciled = _reconcile_children(proposal, client, project, specs_by_part)
+    if isinstance(reconciled, SplitDefect):
+        return reconciled
+    if (drift := _check_resolved_drift(resolved, reconciled)) is not None:
+        return drift
+    for part_id, found in reconciled.items():
+        resolved.setdefault(part_id, found)
+    return None
+
+
+class _CoordinationError(OSError):
+    """Cross-process coordination state could not be opened or read safely."""
+
+
+def _coordination_dir() -> Path:
+    raw = os.environ.get("ORCH_STATE_DIR", "").strip()
+    if raw:
+        directory = Path(raw) / "linear-split-create"
+    else:
+        directory = Path(tempfile.gettempdir()) / f"orch-linear-split-{os.getuid()}"
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    info = os.lstat(directory)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+    ):
+        raise _CoordinationError("coordination directory failed ownership or permission check")
+    return directory
+
+
+def _open_coordination_file(path: Path) -> int:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+        ):
+            raise _CoordinationError("coordination file is not an owned regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _source_state_path(directory: Path, source_issue_id: str) -> Path:
+    digest = hashlib.sha256(source_issue_id.encode("utf-8")).hexdigest()
+    return directory / f"s-{digest}.state"
+
+
+def _part_lock_path(directory: Path, source_issue_id: str, part_id: str) -> Path:
+    digest = hashlib.sha256(f"{source_issue_id}\0{part_id}".encode("utf-8")).hexdigest()
+    return directory / f"p-{digest}.lock"
+
+
+def _read_epoch(state_fd: int) -> int:
+    raw = os.pread(state_fd, 64, 0)
+    if not raw:
+        return 0
+    try:
+        text = raw.decode("ascii").strip()
+        if not text:
+            return 0
+        epoch = int(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _CoordinationError("coordination epoch is unreadable") from exc
+    if epoch < 0:
+        raise _CoordinationError("coordination epoch is negative")
+    return epoch
+
+
+def _write_epoch(state_fd: int, epoch: int) -> None:
+    data = f"{epoch:020d}\n".encode("ascii")
+    offset = 0
+    while offset < len(data):
+        written = os.pwrite(state_fd, data[offset:], offset)
+        if written <= 0:
+            raise _CoordinationError("coordination epoch write failed")
+        offset += written
+
+
+def _begin_part_lookup(source_issue_id: str, part_id: str) -> int | None:
+    directory = _coordination_dir()
+    state_fd = _open_coordination_file(_source_state_path(directory, source_issue_id))
+    try:
+        fcntl.flock(state_fd, fcntl.LOCK_EX)
+        part_fd = _open_coordination_file(_part_lock_path(directory, source_issue_id, part_id))
+        try:
+            try:
+                fcntl.flock(part_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+        finally:
+            os.close(part_fd)
+        return _read_epoch(state_fd)
+    finally:
+        os.close(state_fd)
+
+
+def _claim_part_create(
+    source_issue_id: str, part_id: str, seen_epoch: int
+) -> tuple[Literal["claimed", "stale", "in-flight"], int | None]:
+    directory = _coordination_dir()
+    state_fd = _open_coordination_file(_source_state_path(directory, source_issue_id))
+    try:
+        fcntl.flock(state_fd, fcntl.LOCK_EX)
+        part_fd = _open_coordination_file(_part_lock_path(directory, source_issue_id, part_id))
+        keep_part_fd = False
+        try:
+            try:
+                fcntl.flock(part_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "in-flight", None
+            current_epoch = _read_epoch(state_fd)
+            if current_epoch != seen_epoch:
+                return "stale", None
+            _write_epoch(state_fd, current_epoch + 1)
+            keep_part_fd = True
+            return "claimed", part_fd
+        finally:
+            if not keep_part_fd:
+                os.close(part_fd)
+    finally:
+        os.close(state_fd)
+
+
+def _settle_unconfirmed_child(
+    proposal: LinearSplitProposal,
+    child: LinearChildSpec,
+    resolved: dict[str, CreatedLinearChild],
+    client: LinearSplitClient,
+    project: Project,
+    specs_by_part: Mapping[str, LinearChildSpec],
+    unconfirmed_message: str,
+) -> SplitDefect | None:
+    reconciled = _reconcile_children(proposal, client, project, specs_by_part)
+    if isinstance(reconciled, SplitDefect):
+        return reconciled
+    if (drift := _check_resolved_drift(resolved, reconciled)) is not None:
+        return drift
+    if child.part_id not in reconciled:
+        if unexpected := sorted(set(reconciled) - set(resolved)):
+            msg = f"unexpected child {', '.join(unexpected)} appeared during reconciliation"
+            return SplitDefect("reconcile-drift", msg, part_id=unexpected[0], field="children")
+        return SplitDefect("write-unconfirmed", unconfirmed_message, part_id=child.part_id, field="create")
+    for part_id, found in reconciled.items():
+        resolved.setdefault(part_id, found)
+    return None
+
+
+def _outcome_detail(outcome: object, prefix: str) -> str:
+    reason = getattr(outcome, "reason", None)
+    if not isinstance(reason, str) or not reason.strip():
+        return ""
+    return f"{prefix}{reason.strip()}"
+
+
+def create_linear_split_children(
+    proposal: LinearSplitProposal,
+    decision: LinearSplitDecision,
+    *,
+    client: LinearSplitClient,
+    target: LinearSplitTarget,
+    approvals: Approvals,
+    activate: bool = False,
+) -> LinearSplitCreateResult:
+    """Reconcile existing marked children and create every missing child of one approved Linear split proposal.
+
+    Inactive by default (`activate=False`): returns a private stop defect and sends zero requests.
+    """
+    if not isinstance(proposal, LinearSplitProposal):
+        raise TypeError(f"proposal must be a LinearSplitProposal, got {type(proposal).__name__}")
+    if not isinstance(decision, LinearSplitDecision):
+        raise TypeError(f"decision must be a LinearSplitDecision, got {type(decision).__name__}")
+    if not isinstance(target, LinearSplitTarget):
+        raise TypeError(f"target must be a LinearSplitTarget, got {type(target).__name__}")
+    if not isinstance(approvals, Approvals):
+        raise TypeError(f"approvals must be an Approvals, got {type(approvals).__name__}")
+    _require_bool(activate, "activate")
+
+    if not activate:
+        return LinearSplitCreateResult(
+            stopped=SplitDefect("adapter-inactive", "Linear split child creation is inactive by default", field="activate")
+        )
+
+    source_issue_id = proposal.binding.issue_id
+    if not _MARKER_SOURCE.fullmatch(source_issue_id):
+        msg = f"{source_issue_id!r} cannot be written into a child marker"
+        return LinearSplitCreateResult(stopped=SplitDefect("invalid-source-id", msg, field="issue_id"))
+    if not _SHA256.fullmatch(proposal.fingerprint):
+        msg = f"{proposal.fingerprint!r} is not a sha256 proposal fingerprint"
+        return LinearSplitCreateResult(stopped=SplitDefect("invalid-proposal-fingerprint", msg, field="fingerprint"))
+
+    specs_by_part: dict[str, LinearChildSpec] = {}
+    for child in proposal.children:
+        if not _PART_ID.fullmatch(child.part_id):
+            msg = f"{child.part_id!r} is not a valid split part id"
+            return LinearSplitCreateResult(stopped=SplitDefect("invalid-child-part", msg, part_id=child.part_id, field="part_id"))
+        if child.part_id in specs_by_part:
+            msg = f"proposal contains duplicate child part {child.part_id!r}"
+            return LinearSplitCreateResult(stopped=SplitDefect("duplicate-child-part", msg, part_id=child.part_id, field="children"))
+        specs_by_part[child.part_id] = child
+
+    if initial_defects := decision_defects(decision, proposal, approvals):
+        return LinearSplitCreateResult(stopped=initial_defects[0])
+
+    reconciled = _reconcile_children(proposal, client, target.project, specs_by_part)
+    if isinstance(reconciled, SplitDefect):
+        return LinearSplitCreateResult(stopped=reconciled)
+
+    resolved: dict[str, CreatedLinearChild] = dict(reconciled)
+
+    def stop(defect: SplitDefect) -> LinearSplitCreateResult:
+        return LinearSplitCreateResult(children=_ordered_children(proposal, resolved), stopped=defect)
+
+    for child in proposal.children:
+        if child.part_id in resolved:
+            continue
+
+        max_lookup_attempts = max(2, len(proposal.children) + 1)
+        claimed_part_fd: int | None = None
+        try:
+            for _ in range(max_lookup_attempts):
+                try:
+                    seen_epoch = _begin_part_lookup(source_issue_id, child.part_id)
+                except OSError:
+                    msg = f"could not coordinate Linear split child creation for {child.part_id}"
+                    return stop(SplitDefect("coordination-lock-failed", msg, part_id=child.part_id, field="create"))
+                if seen_epoch is None:
+                    msg = f"another writer is already creating {child.part_id}"
+                    return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
+
+                try:
+                    source, plan = client.linear_split_source(source_issue_id, proposal.binding.plan_comment_id)
+                except Exception as exc:
+                    msg = f"could not re-read Linear split source ({type(exc).__name__})"
+                    return stop(SplitDefect("source-read-failed", msg, part_id=child.part_id, field="source"))
+                if not isinstance(source, LinearIssueSnapshot) or not isinstance(plan, LinearPlanSnapshot):
+                    return stop(SplitDefect("source-read-failed", "linear_split_source returned unexpected snapshot types", part_id=child.part_id, field="source"))
+
+                if per_write_decision := decision_defects(decision, proposal, approvals):
+                    return stop(per_write_decision[0])
+                if freshness := verify_proposal_freshness(proposal, source=source, plan=plan, target=target):
+                    return stop(freshness[0])
+
+                write_inputs = _resolve_child_write_inputs(child, target, client)
+                if isinstance(write_inputs, SplitDefect):
+                    return stop(write_inputs)
+                team_id, project_id, state_id, label_ids = write_inputs
+
+                marker = child_marker(source_issue_id, proposal.fingerprint, child.part_id)
+                expected_marker = LinearChildMarker(source_issue_id, proposal.fingerprint, child.part_id)
+                description = _description_with_marker(child.body, marker)
+                rendered_markers, rendered_malformed = find_child_markers(description)
+                if rendered_malformed or rendered_markers != (expected_marker,):
+                    msg = f"rendered description for {child.part_id} does not carry one clean child marker"
+                    return stop(SplitDefect("invalid-child-marker", msg, part_id=child.part_id, field="description"))
+
+                if (
+                    reconcile_defect := _reconcile_before_create(
+                        proposal, resolved, client, target.project, specs_by_part
+                    )
+                ) is not None:
+                    return stop(reconcile_defect)
+                if child.part_id in resolved:
+                    break
+
+                try:
+                    claim, claimed_part_fd = _claim_part_create(source_issue_id, child.part_id, seen_epoch)
+                except OSError:
+                    msg = f"could not coordinate Linear split child creation for {child.part_id}"
+                    return stop(SplitDefect("coordination-lock-failed", msg, part_id=child.part_id, field="create"))
+                if claim == "claimed":
+                    break
+                if claim == "in-flight":
+                    msg = f"another writer is already creating {child.part_id}"
+                    return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
+            else:
+                msg = f"concurrent writers changed children while reconciling {child.part_id}"
+                return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
+
+            if child.part_id in resolved:
+                continue
+
+            unconfirmed_message: str | None = None
+            outcome: object = None
+            try:
+                outcome = client.create_linear_issue(
+                    team_id, project_id, child.assignee_id, state_id, label_ids, child.title, description
+                )
+            except Exception as exc:
+                if _is_named_type(exc, "ForeignTicketError"):
+                    return stop(SplitDefect("write-refused", "Linear issue creation was refused (ForeignTicketError)", part_id=child.part_id, field="create"))
+                unconfirmed_message = f"Linear issue creation was not confirmed ({type(exc).__name__})"
+
+            if unconfirmed_message is None:
+                if _is_named_type(outcome, "LinearWriteRefused"):
+                    msg = f"Linear issue creation was refused{_outcome_detail(outcome, ': ')}"
+                    return stop(SplitDefect("write-refused", msg, part_id=child.part_id, field="create"))
+                if isinstance(outcome, Mapping):
+                    verified = _verified_child(child, outcome, marker, target.project, adopted=False)
+                    if isinstance(verified, SplitDefect):
+                        return stop(verified)
+                    if any(prior.linear_id == verified.linear_id for prior in resolved.values()):
+                        msg = f"{verified.identifier} returned the same issue id as an earlier child"
+                        return stop(SplitDefect("duplicate-child-id", msg, part_id=child.part_id, field="issue_id"))
+                    resolved[child.part_id] = verified
+                    continue
+                if _is_named_type(outcome, "LinearWriteUnconfirmed"):
+                    detail = _outcome_detail(outcome, " (")
+                    unconfirmed_message = f"Linear issue creation was not confirmed{detail}{')' if detail else ''}"
+                else:
+                    unconfirmed_message = f"Linear issue creation returned unexpected {type(outcome).__name__}"
+
+            if (
+                settle_defect := _settle_unconfirmed_child(
+                    proposal, child, resolved, client, target.project, specs_by_part, unconfirmed_message
+                )
+            ) is not None:
+                return stop(settle_defect)
+        finally:
+            if claimed_part_fd is not None:
+                os.close(claimed_part_fd)
+
+    return LinearSplitCreateResult(children=_ordered_children(proposal, resolved))
