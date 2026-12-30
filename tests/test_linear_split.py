@@ -5021,12 +5021,14 @@ def test_module_is_pure():
         "typing",
         "lib.evidence.criteria",
         "lib.factory_md",
+        "lib.feeder.runner",
         "lib.feeder.template",
         "lib.feeder_gates",
         "lib.followups",
         "lib.handoff",
         "lib.intent_snapshot",
         "lib.journeys",
+        "lib.orch_yml",
         "lib.split_coverage",
     }
     allowed_symbols = {
@@ -5035,6 +5037,7 @@ def test_module_is_pure():
         "graphlib": {"CycleError", "TopologicalSorter"},
         "lib.evidence.criteria": {"CriteriaEvidence", "Criterion", "criteria_evidence"},
         "lib.factory_md": {"RECOMMENDED_MAX_DEPTH", "effective_estimate", "padded_estimate", "padding_text"},
+        "lib.feeder.runner": {"validate_linear_branch"},
         "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
         "lib.feeder_gates": {
             "GateLines",
@@ -5059,6 +5062,7 @@ def test_module_is_pure():
         "lib.handoff": {"plan_deletions", "plan_estimate"},
         "lib.intent_snapshot": {"freeze"},
         "lib.journeys": {"qa_tag"},
+        "lib.orch_yml": {"Approvals", "Project"},
         "lib.split_coverage": {
             "Claim",
             "CoverageReport",
@@ -5074,7 +5078,6 @@ def test_module_is_pure():
         "lib.factory_md",
         "lib.initiative_requirements",
         "lib.journeys",
-        "lib.orch_yml",
     }
 
     runtime_imports: list[tuple[str, set[str]]] = []
