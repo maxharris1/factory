@@ -1512,8 +1512,8 @@ def cli_args(tmp_path, root):
     orch = tmp_path / "orch.yml"
     orch.write_text(orch_config(), encoding="utf-8")
 
-    def build(*flags, actor="alice", action="ok", db=tmp_path / "orch.db"):
-        return ["--actor", actor, "--repo", REPO, "--ticket", "42", "--action", action, "--receipt-dir", str(root),
+    def build(*flags, actor="alice", ticket="42", action="ok", db=tmp_path / "orch.db"):
+        return ["--actor", actor, "--repo", REPO, "--ticket", ticket, "--action", action, "--receipt-dir", str(root),
                 "--db", str(db), "--orch", str(orch), *flags]
 
     return build
@@ -1659,6 +1659,13 @@ def test_operator_receipt_cli_output_is_bounded(db, store, receipt, cli, cli_arg
         assert private not in text + json.dumps(found)
 
 
+def forbid_private_reads(monkeypatch):
+    for name in ("read", "write", "locked", "_open_root"):
+        monkeypatch.setattr(max_actions.PrivateReceiptStore, name, lambda *a, **kw: pytest.fail("opened receipts"))
+    monkeypatch.setattr(max_actions, "_audit_result", lambda *a: pytest.fail("opened audit log"))
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened orch.db"))
+
+
 @pytest.mark.parametrize("actor,config", [
     ("mallory", orch_config()),
     ("alice", orch_config(extra="approver_logins: [bob]\n")),
@@ -1688,10 +1695,7 @@ def test_operator_receipt_cli_unauthorized_reads_nothing(
         path.unlink()
     else:
         path.write_bytes(config if isinstance(config, bytes) else config.encode())
-    for name in ("read", "write", "locked", "_open_root"):
-        monkeypatch.setattr(max_actions.PrivateReceiptStore, name, lambda *a, **kw: pytest.fail("opened receipts"))
-    monkeypatch.setattr(max_actions, "_audit_result", lambda *a: pytest.fail("opened audit log"))
-    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened orch.db"))
+    forbid_private_reads(monkeypatch)
     flags = ["--audit-log", str(tmp_path / "audit"), *(wait_flags(binding) if explicit else [])]
 
     code, found = cli(*flags, actor=actor)
@@ -1875,3 +1879,190 @@ def test_operator_receipt_module_entrypoint(db, store, receipt, cli, cli_args):
     assert (done.returncode, done.stderr) == (0, "")
     assert (0, json.loads(done.stdout)) == cli()
     assert module("usage").returncode == 2
+
+
+@pytest.fixture
+def snapshot(tmp_path, root):
+    def receipt_files():
+        if not root.exists():
+            return None
+        entries = {}
+        for path in root.iterdir():
+            info = path.stat()
+            entries[path.name] = (path.read_bytes(), info.st_mode, info.st_ino)
+        return entries
+
+    def capture(*, receipts=True):
+        files = {"orch.db": hashlib.sha256((tmp_path / "orch.db").read_bytes()).digest()}
+        for name in ("orch.db-wal", "orch.db-journal", "audit"):
+            path = tmp_path / name
+            files[name] = path.read_bytes() if path.exists() else None
+        if receipts:
+            files["receipts"] = receipt_files()
+        return files
+
+    return capture
+
+
+@pytest.fixture
+def report(cli, snapshot, tmp_path):
+    def read(acted_on, actor="alice"):
+        before = snapshot()
+        code, found = cli(
+            *wait_flags(acted_on), "--audit-log", str(tmp_path / "audit"),
+            ticket=acted_on.ticket_id, action=acted_on.action, actor=actor,
+        )
+        assert snapshot() == before
+        assert code == (0 if actor == "alice" else 1)
+        assert found["binding"]["key"] == acted_on.binding_key
+        return found
+
+    return read
+
+
+def check_report(found, evidence, decision, comment_id=None):
+    assert found["retry"] == decision
+    assert found["submitted"] == {
+        "state": "submitted" if comment_id else "unknown", "comment_id": comment_id, "evidence": evidence,
+    }
+    refused_waits = {"refuse_stale_wait": "stale", "refuse_unauthorized": "unknown"}
+    assert found["wait"] == refused_waits.get(decision, "current")
+    assert found["handled"]["state"] == ("not_handled" if comment_id else "unknown")
+    assert found["job_pickup"]["state"] == "unknown"
+
+
+@pytest.mark.parametrize("fault,answer,evidence,decision", [
+    ("timeout-after-commit", TimeoutError(), "receipt-timeout_uncertain", "suppress_ambiguous"),
+    ("repeated-click", (201, "456"), "receipt", "suppress_duplicate"),
+    ("missing-event", KeyboardInterrupt(), "receipt-pending", "suppress_ambiguous"),
+    ("stale-wait", None, "no-receipt", "refuse_stale_wait"),
+    ("unauthorized-actor", None, "unauthorized", "refuse_unauthorized"),
+])
+def test_e2e_pr_backed_fault_reconciles_before_retry(
+    db, tmp_path, binding, store, root, snapshot, report, fault, answer, evidence, decision,
+):
+    hold(db)
+    if fault == "stale-wait":
+        db.execute("UPDATE ship_holds SET approve_comment_id = '124'")
+        db.commit()
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    before = snapshot(receipts=False)
+    transport = Transport(answer)
+    actor = "mallory" if fault == "unauthorized-actor" else "alice"
+    click = partial(submit, binding, store, tmp_path / "orch.db", transport, actor=actor, audit_path=tmp_path / "audit")
+    if fault == "missing-event":
+        with pytest.raises(KeyboardInterrupt):
+            click()
+    elif fault == "unauthorized-actor":
+        trap = Untouchable()
+        assert submit(binding, trap, trap, trap, actor=actor, audit_path=trap, tracker_lookup=trap).decision == decision
+    else:
+        assert click().decision == decision
+
+    sends = 0 if answer is None else 1
+    assert len(transport.sent) == sends
+    found = report(binding, actor)
+    check_report(found, evidence, decision, "456" if fault == "repeated-click" else None)
+    after = snapshot()
+    assert click(request_id="request_87654321").decision == decision
+    assert len(transport.sent) == sends
+    assert snapshot() == after
+    assert snapshot(receipts=False) == before
+    assert report(binding, actor) == found
+    if fault == "unauthorized-actor":
+        assert not root.exists()
+        check_report(report(binding), "no-receipt", "suppress_ambiguous")
+
+
+@pytest.mark.parametrize("fault,evidence,decision,retry_error", [
+    ("timeout-after-commit", "receipt-unknown", "suppress_ambiguous", "already-posted"),
+    ("timeout-before-commit", "receipt-unknown", "suppress_ambiguous", "receipt-ambiguous"),
+    ("repeated-click", "receipt", "suppress_duplicate", "already-posted"),
+    ("missing-event", "receipt-pending", "suppress_ambiguous", "already-posted"),
+    ("stale-wait", "no-receipt", "refuse_stale_wait", "already-answered"),
+    ("unauthorized-actor", "unauthorized", "refuse_unauthorized", "not-approver"),
+])
+def test_e2e_pre_pr_linear_fault_reconciles_before_retry(
+    db, tmp_path, plan_request, apply_plan, client, root, snapshot, report, monkeypatch,
+    fault, evidence, decision, retry_error,
+):
+    acted_on = max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "ENG-7"), "approve-plan")
+    (tmp_path / "audit").write_bytes(b'{"id":"earlier_request"}\n')
+    if fault == "stale-wait":
+        db.execute("UPDATE ticket_state SET paused_question_id = '124'")
+        db.execute("UPDATE plan_events SET comment_id = '124'")
+        db.commit()
+    elif fault == "unauthorized-actor":
+        plan_request = replace(plan_request, actor="bob")
+    elif fault.startswith("timeout-"):
+        client.timeout = "after" if fault == "timeout-after-commit" else "before"
+
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    before = snapshot(receipts=False)
+    if fault == "missing-event":
+        comment = client.comment
+
+        def interrupt_after_commit(issue, body):
+            comment(issue, body)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(client, "comment", interrupt_after_commit)
+            apply_plan(plan_request)
+    elif fault == "unauthorized-actor":
+        with monkeypatch.context() as patch:
+            forbid_private_reads(patch)
+            entry = apply_plan(plan_request)
+        assert (entry.result, entry.error) == ("refused", "not-approver")
+    else:
+        entry = apply_plan(plan_request)
+        if fault == "timeout-before-commit":
+            assert (entry.result, entry.error) == ("failed", "linear-uncertain")
+        elif fault == "stale-wait":
+            assert (entry.result, entry.error) == ("refused", "already-answered")
+        else:
+            assert (entry.result, entry.error, entry.new) == ("applied", None, UUID)
+
+    posts = 0 if fault in ("stale-wait", "unauthorized-actor") else 1
+    assert len(client.posts) == posts
+    found = report(acted_on, plan_request.actor)
+    check_report(found, evidence, decision, UUID if fault == "repeated-click" else None)
+    after = snapshot()
+    client.timeout = None
+    retry = apply_plan(replace(plan_request, id="request_87654321"))
+    assert (retry.result, retry.error) == ("refused", retry_error)
+    assert retry.new == (UUID if retry_error == "already-posted" else None)
+    assert len(client.posts) == posts
+    assert snapshot() == after
+    assert snapshot(receipts=False) == before
+    assert report(acted_on, plan_request.actor) == found
+    if fault == "unauthorized-actor":
+        assert not (client.lookups or client.markers or root.exists())
+        check_report(report(acted_on), "no-receipt", "suppress_ambiguous")
+
+
+@pytest.mark.parametrize("channel", ["pr-backed", "pre-pr-linear"])
+def test_e2e_access_check_precedes_every_read(
+    db, tmp_path, store, binding, plan_request, apply_plan, snapshot, report, monkeypatch, channel,
+):
+    if channel == "pr-backed":
+        hold(db)
+        assert submit(binding, store, tmp_path / "orch.db", Transport((201, "456"))).comment_id == "456"
+        comment_id = "456"
+    else:
+        binding = max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "ENG-7"), "approve-plan")
+        assert apply_plan(plan_request).new == UUID
+        comment_id = UUID
+
+    before = snapshot()
+    with monkeypatch.context() as patch:
+        forbid_private_reads(patch)
+        check_report(report(binding, "mallory"), "unauthorized", "refuse_unauthorized")
+        if channel == "pr-backed":
+            retry = submit(binding, store, tmp_path / "orch.db", Untouchable(), "request_87654321", actor="mallory")
+            assert retry.decision == "refuse_unauthorized"
+        else:
+            retry = apply_plan(replace(plan_request, actor="mallory", id="request_87654321"), linear=Untouchable())
+            assert (retry.result, retry.error) == ("refused", "not-approver")
+    assert snapshot() == before
+    check_report(report(binding), "receipt", "suppress_duplicate", comment_id)
