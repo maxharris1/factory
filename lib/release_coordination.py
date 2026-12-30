@@ -4,13 +4,14 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
-from typing import ClassVar, Literal, cast, get_args
+from typing import ClassVar, Literal, Protocol, cast, get_args
 
 from lib.artifact_store import scan_public_text
 from lib.contract_packet import PacketRefused, PrivateEvidenceRecord, check_binding
+from lib.factory_md import FactoryConfig
 from lib.feeder.gates import assignee_allowed, gate_lines, github_intake_label, intake_trusted
 from lib.feeder.runner import validate_linear_branch
-from lib.feeder.template import IntakeIssue
+from lib.feeder.template import IntakeIssue, IntakeTemplate, parse_intake
 from lib.feeder_gates import Ref, RefStatus, Tracker
 from lib.orch_yml import OrchConfig, Project
 from lib.project_identity import InvalidRepoError, normalize_repo
@@ -30,10 +31,12 @@ BlockerReasonCode = Literal[
 NativeRuleReasonCode = Literal[
     "coordination-unauthorized", "tracker-mismatch", "repo-mismatch", "invalid-ticket-key", "intake-disabled",
     "untrusted-actor", "missing-intake-label", "wrong-linear-project", "disallowed-assignee", "missing-linear-id",
-    "invalid-branch",
+    "invalid-branch", "in-backlog",
 ]
 PreviewReasonCode = CoordinationReasonCode | DependencyReasonCode | BlockerReasonCode | NativeRuleReasonCode
 PREVIEW_REASON_CODES = frozenset(code for codes in get_args(PreviewReasonCode) for code in get_args(codes))
+IntakeAction = Literal["open_branch", "open_draft_pr", "post_brief", "post_go"]
+IntakeReasonCode = Literal["preview-mismatch", "preview-waits", "changed-since-preview"]
 _NOT_ATOMIC = "Each tracker is written separately; no cross-service write is atomic."
 _TICKET_KEY = {"linear": re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*"), "github": re.compile(r"[1-9][0-9]*")}
 _STALE_PIN_CODES = frozenset({"stale-read", "stale-evidence", "moved-head", "moved-base"})
@@ -102,13 +105,13 @@ class ReleaseSide:
     consumer: Ref
     project: Project
     config: OrchConfig
+    factory: FactoryConfig
     record: PrivateEvidenceRecord
     packet_text: str
     evidence: bytes
     receipt: IntakeIssue
     policy: VerifiedDependencyPolicy | None = None
     dependency_evidence: VerifiedDependencyEvidence | None = None
-    tickets: str | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -142,6 +145,31 @@ class ReleasePreview:
     atomic: ClassVar[Literal[False]] = False
 
 
+@dataclass(frozen=True)
+class IntakeRequest:
+    tracker: Tracker
+    repo: str = field(repr=False)
+    key: str = field(repr=False)
+    action: IntakeAction
+    branch: str = field(repr=False)
+    body: str | None = field(repr=False)
+
+
+class IntakePort(Protocol):
+    def submit(self, request: IntakeRequest) -> None: ...
+
+
+@dataclass(frozen=True)
+class IntakeResult:
+    tracker: Tracker
+    action: IntakeAction
+    reasons: tuple[IntakeReasonCode | PreviewReasonCode, ...]
+
+    @property
+    def status(self) -> Literal["applied", "refused"]:
+        return "refused" if self.reasons else "applied"
+
+
 def side_consumer_id(ref: Ref) -> str:
     """The consumer a side's private record must name, so a record never binds the other side."""
     return f"{ref.tracker}:{_normalized(ref.repo) or ref.repo.lower()}:{ref.key}"
@@ -152,10 +180,31 @@ def preview_release(pair: ReleasePair, *, statuses: Mapping[Ref, RefStatus], now
     linear, github = (
         _preview_side(side, pair.blocker, pair.authorized, statuses, now) for side in (pair.linear, pair.github)
     )
-    return ReleasePreview(linear, github, _digest({
-        "blocker": asdict(pair.blocker), "authorized": pair.authorized,
-        "linear": linear.fingerprint, "github": github.fingerprint,
-    }))
+    return ReleasePreview(linear, github, _pair_fingerprint(pair, pair.authorized, linear, github))
+
+
+def intake_side(
+    fresh: ReleasePair, tracker: Tracker, action: IntakeAction, *,
+    preview: ReleasePreview, statuses: Mapping[Ref, RefStatus], now: float, port: IntakePort,
+) -> IntakeResult:
+    """Submit one action for one side if it still matches the authorized preview. Call again for each action."""
+    if tracker not in get_args(Tracker) or action not in get_args(IntakeAction):
+        raise ValueError("intake names a tracker or action outside its vocabulary")
+    side: ReleaseSide = getattr(fresh, tracker)
+    shown: SidePreview = getattr(preview, tracker)
+    current = _preview_side(side, fresh.blocker, fresh.authorized, statuses, now)
+
+    reasons: list[IntakeReasonCode | PreviewReasonCode] = []
+    if preview.fingerprint != _pair_fingerprint(fresh, True, preview.linear, preview.github):
+        reasons.append("preview-mismatch")
+    if shown.status == "waits":
+        reasons.append("preview-waits")
+    if shown.fingerprint != current.fingerprint:
+        reasons.append("changed-since-preview")
+    reasons.extend(current.reasons)
+    if not reasons:
+        port.submit(_intake_request(side, action))
+    return IntakeResult(tracker, action, tuple(reasons))
 
 
 def render_preview(preview: ReleasePreview) -> str:
@@ -168,6 +217,20 @@ def render_preview(preview: ReleasePreview) -> str:
     text = "\n".join((*lines, _NOT_ATOMIC, ""))
     scan_public_text(text, field_name="release preview")
     return text
+
+
+def _intake_request(side: ReleaseSide, action: IntakeAction) -> IntakeRequest:
+    consumer = side.consumer
+    ticket = f"#{consumer.key}" if consumer.tracker == "github" else consumer.key
+    bodies: dict[IntakeAction, str] = {
+        "open_draft_pr": f"Fixes {ticket}\n",
+        "post_brief": f"Brief: {ticket} is ready for work.\n",
+        "post_go": f"Go: start work on {ticket}.\n",
+    }
+    body = bodies.get(action)
+    if body is not None:
+        scan_public_text(body, field_name="intake body")
+    return IntakeRequest(consumer.tracker, consumer.repo, consumer.key, action, _head_branch(side), body)
 
 
 def _preview_side(
@@ -234,15 +297,19 @@ def _native_rule_reasons(side: ReleaseSide) -> Iterator[NativeRuleReasonCode]:
             yield "missing-linear-id"
         branch_ok = validate_linear_branch(receipt.branch, issue_key=receipt.key) is None
     else:
-        label = github_intake_label(project, side.tickets)
+        label = github_intake_label(project, side.factory.tickets)
         if label is None:
             yield "intake-disabled"
         elif label.lower() not in {name.lower() for name in receipt.labels}:
             yield "missing-intake-label"
+        backlog = side.factory.follow_up_backlog_label.casefold()
+        if side.factory.mode is not None and backlog in {name.casefold() for name in receipt.labels}:
+            yield "in-backlog"
         branch_ok = receipt.branch in (None, _github_branch(side))
     if not assignee_allowed(project, receipt):
         yield "disallowed-assignee"
-    if not branch_ok:
+    bad_target = any(defect.code == "bad-target-branch" for defect in _template(side).defects)
+    if not branch_ok or bad_target:
         yield "invalid-branch"
 
 
@@ -251,8 +318,21 @@ def _github_branch(side: ReleaseSide) -> str:
     return f"factory/{owner}issue-{side.consumer.key}"
 
 
+def _head_branch(side: ReleaseSide) -> str:
+    return side.receipt.branch or _github_branch(side)
+
+
+def _template(side: ReleaseSide) -> IntakeTemplate:
+    return parse_intake(side.receipt.body, side.receipt.labels, head=_head_branch(side))
+
+
+def _base_branch(side: ReleaseSide) -> str:
+    project_base = side.project.base_for(side.receipt.linear_project) or side.factory.base_branch
+    return _template(side).target_branch or project_base
+
+
 def _side_fingerprint(side: ReleaseSide, pin: VerifiedDependencyResult | None) -> str:
-    project, intake = side.project, side.project.intake
+    project, intake, factory = side.project, side.project.intake, side.factory
     linear = side.consumer.tracker == "linear"
     takers = project.linear_takers(side.receipt.linear_project) if linear else project.github_takers
     return _digest({
@@ -263,12 +343,22 @@ def _side_fingerprint(side: ReleaseSide, pin: VerifiedDependencyResult | None) -
         "policy": None if side.policy is None else asdict(side.policy),
         "pin": None if pin is None else asdict(pin),
         "receipt": asdict(side.receipt),
-        "project": [project.repo, project.shared_repo, side.config.factory_owner, side.tickets],
+        "project": [project.repo, project.shared_repo, side.config.factory_owner, factory.tickets],
+        "base": _base_branch(side),
         "native_rules": [
             sorted(project.linear_project_ids), sorted(intake_trusted(side.config, project)),
             None if intake is None else [intake.label, intake.linear_state],
             None if takers is None else sorted(takers),
+            [factory.mode, factory.follow_up_backlog_label],
         ],
+    })
+
+
+def _pair_fingerprint(pair: ReleasePair, authorized: bool, linear: SidePreview, github: SidePreview) -> str:
+    return _digest({
+        "blocker": asdict(pair.blocker), "authorized": authorized,
+        "consumers": [side_consumer_id(pair.linear.consumer), side_consumer_id(pair.github.consumer)],
+        "linear": linear.fingerprint, "github": github.fingerprint,
     })
 
 
