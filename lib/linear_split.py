@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
+from lib.evidence.criteria import criteria_evidence
+from lib.factory_md import effective_estimate, padded_estimate, padding_text
 from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import github_refs, parse_gate_lines, unfenced_lines
 from lib.followups import (
@@ -20,7 +22,8 @@ from lib.followups import (
     split_scope,
     split_touches,
 )
-from lib.handoff import plan_estimate
+from lib.handoff import plan_deletions, plan_estimate
+from lib.intent_snapshot import freeze
 from lib.split_coverage import Claim, CoverageReport, Deferral
 
 if TYPE_CHECKING:
@@ -510,6 +513,67 @@ class LinearSplitPreviewResult:
         if self.coverage is not None:
             raw["coverage"]["ok"] = self.coverage.ok
         return _to_jsonable(raw)
+
+
+def _pre_split_text(plan_text: str) -> str:
+    lines = list(unfenced_lines(plan_text))
+    bounds = split_bounds(lines)
+    return "\n".join(lines if bounds is None else lines[: bounds[0]])
+
+
+def source_revision_binding(
+    source: LinearIssueSnapshot, plan: LinearPlanSnapshot, *, exclusions: Iterable[str] = ()
+) -> SourceRevisionBinding:
+    """Bind a split to the exact source description, criteria, exclusions and plan it was read from.
+
+    The estimate and deletions are the parent plan's own, never a proposed part's.
+    """
+    description = _require_str(source.description, "source.description")
+    plan_text = _require_str(plan.plan_text, "plan.plan_text")
+    evidence = criteria_evidence(
+        issue_key=source.identifier,
+        issue_url=source.url or None,
+        brief=None,
+        issue_body=description,
+        pr_body=None,
+        ready_starts_review=False,
+        limit=len(description),
+        whole=True,
+    )
+    own_text = _pre_split_text(plan_text)
+    return SourceRevisionBinding(
+        repo=source.repo,
+        issue_id=source.issue_id,
+        identifier=source.identifier,
+        updated_at=source.updated_at,
+        description_sha256=hashlib.sha256(description.encode("utf-8")).hexdigest(),
+        intent_revision=freeze(evidence, exclusions=_freeze_items(exclusions, "exclusions", str)).revision,
+        plan_comment_id=plan.comment_id,
+        plan_sha256=hashlib.sha256(plan_text.encode("utf-8")).hexdigest(),
+        estimate=plan_estimate(own_text),
+        deletions=plan_deletions(own_text),
+    )
+
+
+def over_size_summary(
+    binding: SourceRevisionBinding, criteria_count: int, factory: FactoryConfig
+) -> tuple[str | None, tuple[SplitDefect, ...]]:
+    """Return the dispatcher's size reason for an oversized plan, or None and why there is none."""
+    _require_int(criteria_count, "criteria_count")
+    estimate = binding.estimate
+    if estimate is None:
+        message = "the plan has no whole-number `Estimate:` line before `## Proposed split`"
+        return None, (SplitDefect("missing-estimate", message, field="estimate"),)
+    effective = effective_estimate(estimate, binding.deletions)
+    padded = padded_estimate(effective, factory.plan_padding_factor)
+    weighed = f" deletions={binding.deletions} effective={effective}" if effective != estimate else ""
+    reason = (
+        f"estimate={estimate}{weighed} x{padding_text(factory.plan_padding_factor)}={padded} "
+        f"(line {factory.plan_max_lines}), criteria={criteria_count} (line {factory.plan_max_criteria})"
+    )
+    if padded > factory.plan_max_lines or criteria_count > factory.plan_max_criteria:
+        return reason, ()
+    return None, (SplitDefect("not-oversized", f"the plan fits: {reason}", field="estimate"),)
 
 
 def _extract_requires(lines: Iterable[str]) -> tuple[tuple[str, ...], list[str]]:
