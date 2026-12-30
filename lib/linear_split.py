@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import posixpath
 import re
+import stat
+import tempfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
-from threading import Lock
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
@@ -2647,56 +2651,122 @@ def _reconcile_before_create(
     return None
 
 
-@dataclass
-class _SourceCreateState:
-    refs: int = 0
-    epoch: int = 0
-    in_flight_parts: set[str] = field(default_factory=set)
+class _CoordinationError(OSError):
+    """Cross-process coordination state could not be opened or read safely."""
 
 
-_SOURCE_CREATE_LOCK = Lock()
-_SOURCE_CREATE_STATES: dict[str, _SourceCreateState] = {}
+def _coordination_dir() -> Path:
+    raw = os.environ.get("ORCH_STATE_DIR", "").strip()
+    if raw:
+        directory = Path(raw) / "linear-split-create"
+    else:
+        directory = Path(tempfile.gettempdir()) / f"orch-linear-split-{os.getuid()}"
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    info = os.lstat(directory)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+    ):
+        raise _CoordinationError("coordination directory failed ownership or permission check")
+    return directory
 
 
-def _acquire_source_state(source_issue_id: str) -> _SourceCreateState:
-    with _SOURCE_CREATE_LOCK:
-        state = _SOURCE_CREATE_STATES.get(source_issue_id)
-        if state is None:
-            state = _SourceCreateState()
-            _SOURCE_CREATE_STATES[source_issue_id] = state
-        state.refs += 1
-        return state
+def _open_coordination_file(path: Path) -> int:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+        ):
+            raise _CoordinationError("coordination file is not an owned regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
 
 
-def _release_source_state(
-    source_issue_id: str, state: _SourceCreateState, *, claimed_part_id: str | None = None
-) -> None:
-    with _SOURCE_CREATE_LOCK:
-        if claimed_part_id is not None:
-            state.in_flight_parts.discard(claimed_part_id)
-        state.refs -= 1
-        if state.refs == 0 and not state.in_flight_parts:
-            _SOURCE_CREATE_STATES.pop(source_issue_id, None)
+def _source_state_path(directory: Path, source_issue_id: str) -> Path:
+    digest = hashlib.sha256(source_issue_id.encode("utf-8")).hexdigest()
+    return directory / f"s-{digest}.state"
 
 
-def _begin_part_lookup(state: _SourceCreateState, part_id: str) -> int | None:
-    with _SOURCE_CREATE_LOCK:
-        if part_id in state.in_flight_parts:
-            return None
-        return state.epoch
+def _part_lock_path(directory: Path, source_issue_id: str, part_id: str) -> Path:
+    digest = hashlib.sha256(f"{source_issue_id}\0{part_id}".encode("utf-8")).hexdigest()
+    return directory / f"p-{digest}.lock"
+
+
+def _read_epoch(state_fd: int) -> int:
+    raw = os.pread(state_fd, 64, 0)
+    if not raw:
+        return 0
+    try:
+        text = raw.decode("ascii").strip()
+        if not text:
+            return 0
+        epoch = int(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _CoordinationError("coordination epoch is unreadable") from exc
+    if epoch < 0:
+        raise _CoordinationError("coordination epoch is negative")
+    return epoch
+
+
+def _write_epoch(state_fd: int, epoch: int) -> None:
+    data = f"{epoch:020d}\n".encode("ascii")
+    offset = 0
+    while offset < len(data):
+        written = os.pwrite(state_fd, data[offset:], offset)
+        if written <= 0:
+            raise _CoordinationError("coordination epoch write failed")
+        offset += written
+
+
+def _begin_part_lookup(source_issue_id: str, part_id: str) -> int | None:
+    directory = _coordination_dir()
+    state_fd = _open_coordination_file(_source_state_path(directory, source_issue_id))
+    try:
+        fcntl.flock(state_fd, fcntl.LOCK_EX)
+        part_fd = _open_coordination_file(_part_lock_path(directory, source_issue_id, part_id))
+        try:
+            try:
+                fcntl.flock(part_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+        finally:
+            os.close(part_fd)
+        return _read_epoch(state_fd)
+    finally:
+        os.close(state_fd)
 
 
 def _claim_part_create(
-    state: _SourceCreateState, part_id: str, seen_epoch: int
-) -> Literal["claimed", "stale", "in-flight"]:
-    with _SOURCE_CREATE_LOCK:
-        if part_id in state.in_flight_parts:
-            return "in-flight"
-        if state.epoch != seen_epoch:
-            return "stale"
-        state.in_flight_parts.add(part_id)
-        state.epoch += 1
-        return "claimed"
+    source_issue_id: str, part_id: str, seen_epoch: int
+) -> tuple[Literal["claimed", "stale", "in-flight"], int | None]:
+    directory = _coordination_dir()
+    state_fd = _open_coordination_file(_source_state_path(directory, source_issue_id))
+    try:
+        fcntl.flock(state_fd, fcntl.LOCK_EX)
+        part_fd = _open_coordination_file(_part_lock_path(directory, source_issue_id, part_id))
+        keep_part_fd = False
+        try:
+            try:
+                fcntl.flock(part_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "in-flight", None
+            current_epoch = _read_epoch(state_fd)
+            if current_epoch != seen_epoch:
+                return "stale", None
+            _write_epoch(state_fd, current_epoch + 1)
+            keep_part_fd = True
+            return "claimed", part_fd
+        finally:
+            if not keep_part_fd:
+                os.close(part_fd)
+    finally:
+        os.close(state_fd)
 
 
 def _settle_unconfirmed_child(
@@ -2791,41 +2861,45 @@ def create_linear_split_children(
     for child in proposal.children:
         if child.part_id in resolved:
             continue
-        try:
-            source, plan = client.linear_split_source(source_issue_id, proposal.binding.plan_comment_id)
-        except Exception as exc:
-            msg = f"could not re-read Linear split source ({type(exc).__name__})"
-            return stop(SplitDefect("source-read-failed", msg, part_id=child.part_id, field="source"))
-        if not isinstance(source, LinearIssueSnapshot) or not isinstance(plan, LinearPlanSnapshot):
-            return stop(SplitDefect("source-read-failed", "linear_split_source returned unexpected snapshot types", part_id=child.part_id, field="source"))
-
-        if per_write_decision := decision_defects(decision, proposal, approvals):
-            return stop(per_write_decision[0])
-        if freshness := verify_proposal_freshness(proposal, source=source, plan=plan, target=target):
-            return stop(freshness[0])
-
-        write_inputs = _resolve_child_write_inputs(child, target, client)
-        if isinstance(write_inputs, SplitDefect):
-            return stop(write_inputs)
-        team_id, project_id, state_id, label_ids = write_inputs
-
-        marker = child_marker(source_issue_id, proposal.fingerprint, child.part_id)
-        expected_marker = LinearChildMarker(source_issue_id, proposal.fingerprint, child.part_id)
-        description = _description_with_marker(child.body, marker)
-        rendered_markers, rendered_malformed = find_child_markers(description)
-        if rendered_malformed or rendered_markers != (expected_marker,):
-            msg = f"rendered description for {child.part_id} does not carry one clean child marker"
-            return stop(SplitDefect("invalid-child-marker", msg, part_id=child.part_id, field="description"))
 
         max_lookup_attempts = max(2, len(proposal.children) + 1)
-        state = _acquire_source_state(source_issue_id)
-        claimed_part_id: str | None = None
+        claimed_part_fd: int | None = None
         try:
             for _ in range(max_lookup_attempts):
-                seen_epoch = _begin_part_lookup(state, child.part_id)
+                try:
+                    seen_epoch = _begin_part_lookup(source_issue_id, child.part_id)
+                except OSError:
+                    msg = f"could not coordinate Linear split child creation for {child.part_id}"
+                    return stop(SplitDefect("coordination-lock-failed", msg, part_id=child.part_id, field="create"))
                 if seen_epoch is None:
                     msg = f"another writer is already creating {child.part_id}"
                     return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
+
+                try:
+                    source, plan = client.linear_split_source(source_issue_id, proposal.binding.plan_comment_id)
+                except Exception as exc:
+                    msg = f"could not re-read Linear split source ({type(exc).__name__})"
+                    return stop(SplitDefect("source-read-failed", msg, part_id=child.part_id, field="source"))
+                if not isinstance(source, LinearIssueSnapshot) or not isinstance(plan, LinearPlanSnapshot):
+                    return stop(SplitDefect("source-read-failed", "linear_split_source returned unexpected snapshot types", part_id=child.part_id, field="source"))
+
+                if per_write_decision := decision_defects(decision, proposal, approvals):
+                    return stop(per_write_decision[0])
+                if freshness := verify_proposal_freshness(proposal, source=source, plan=plan, target=target):
+                    return stop(freshness[0])
+
+                write_inputs = _resolve_child_write_inputs(child, target, client)
+                if isinstance(write_inputs, SplitDefect):
+                    return stop(write_inputs)
+                team_id, project_id, state_id, label_ids = write_inputs
+
+                marker = child_marker(source_issue_id, proposal.fingerprint, child.part_id)
+                expected_marker = LinearChildMarker(source_issue_id, proposal.fingerprint, child.part_id)
+                description = _description_with_marker(child.body, marker)
+                rendered_markers, rendered_malformed = find_child_markers(description)
+                if rendered_malformed or rendered_markers != (expected_marker,):
+                    msg = f"rendered description for {child.part_id} does not carry one clean child marker"
+                    return stop(SplitDefect("invalid-child-marker", msg, part_id=child.part_id, field="description"))
 
                 if (
                     reconcile_defect := _reconcile_before_create(
@@ -2836,9 +2910,12 @@ def create_linear_split_children(
                 if child.part_id in resolved:
                     break
 
-                claim = _claim_part_create(state, child.part_id, seen_epoch)
+                try:
+                    claim, claimed_part_fd = _claim_part_create(source_issue_id, child.part_id, seen_epoch)
+                except OSError:
+                    msg = f"could not coordinate Linear split child creation for {child.part_id}"
+                    return stop(SplitDefect("coordination-lock-failed", msg, part_id=child.part_id, field="create"))
                 if claim == "claimed":
-                    claimed_part_id = child.part_id
                     break
                 if claim == "in-flight":
                     msg = f"another writer is already creating {child.part_id}"
@@ -2887,6 +2964,7 @@ def create_linear_split_children(
             ) is not None:
                 return stop(settle_defect)
         finally:
-            _release_source_state(source_issue_id, state, claimed_part_id=claimed_part_id)
+            if claimed_part_fd is not None:
+                os.close(claimed_part_fd)
 
     return LinearSplitCreateResult(children=_ordered_children(proposal, resolved))

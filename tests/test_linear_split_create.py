@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import copy
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import FrozenInstanceError, asdict, replace
 from pathlib import Path
@@ -31,7 +38,6 @@ from lib.outbound import mask
 from lib.ownership import RELEASED
 from lib.poll.errors import PollSourceError, RetryablePollSourceError
 from lib.linear_split import (
-    _SOURCE_CREATE_STATES,
     CreatedLinearChild,
     LinearChildMarker,
     LinearChildSpec,
@@ -1145,6 +1151,11 @@ def test_split_child_and_blocks_reads_pass_the_write_gate(db: Database) -> None:
 
     assert client.linear_split_children(SOURCE) == (GRAPHQL,)
     assert client.linear_blocks(ISSUE_ID) == ("blocker-1",)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_linear_split_coordination(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "orch-state"))
 
 
 def _create_fixture(
@@ -2494,4 +2505,459 @@ def test_delayed_lookup_and_concurrent_writers_do_not_duplicate_parts() -> None:
     assert other_store.created_parts == ["part-1", "part-2"]
     assert independent_result.ok is True
     assert independent_store.created_parts == ["part-1", "part-2"]
-    assert _SOURCE_CREATE_STATES == {}
+
+
+class _JsonFileLinearSplitStore:
+    def __init__(
+        self,
+        store_path: Path,
+        *,
+        pause_on_children_identifiers: list[str] | None = None,
+        pause_hit: int = 1,
+        pause_on_before_store_part: str | None = None,
+        ready_path: Path | None = None,
+        release_path: Path | None = None,
+    ) -> None:
+        self.store_path = store_path
+        self.lock_path = store_path.with_suffix(store_path.suffix + ".lock")
+        self.pause_on_children_identifiers = pause_on_children_identifiers
+        self.pause_hit = pause_hit
+        self.pause_on_before_store_part = pause_on_before_store_part
+        self.ready_path = ready_path
+        self.release_path = release_path
+        self._children_hits = 0
+        self._paused_before_store = False
+
+    def _read_store(self) -> dict[str, Any]:
+        with open(self.lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                return json.loads(self.store_path.read_text(encoding="utf-8"))
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _pause(self) -> None:
+        assert self.ready_path is not None and self.release_path is not None
+        self.ready_path.write_text("ready\n", encoding="utf-8")
+        deadline = time.monotonic() + 10.0
+        while not self.release_path.exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError("timed out waiting for two-process release signal")
+            time.sleep(0.01)
+
+    def _linear_request(self, document: dict[str, Any]) -> Any:
+        query = document["query"]
+        if query == LINEAR_SPLIT_CHILDREN_QUERY:
+            data = self._read_store()
+            reply = {"data": {"issues": _page(*data["issues"])}}
+            ids = [node["identifier"] for node in reply["data"]["issues"]["nodes"]]
+            if self.pause_on_children_identifiers is not None and ids == self.pause_on_children_identifiers:
+                self._children_hits += 1
+                if self._children_hits == self.pause_hit:
+                    self._pause()
+            return reply
+        if query == LINEAR_SPLIT_SOURCE_QUERY:
+            return {"data": self._read_store()["source_reply"]}
+        if query == LINEAR_TEAM_SCOPE_QUERY:
+            return {"data": self._read_store()["scope_reply"]}
+        if query == LINEAR_ISSUE_CREATE_MUTATION:
+            sent = document["variables"]["input"]
+            markers, _ = find_child_markers(sent["description"])
+            part_id = markers[0].part_id
+            if self.pause_on_before_store_part == part_id and not self._paused_before_store:
+                self._paused_before_store = True
+                self._pause()
+            with open(self.lock_path, "a+", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    data = json.loads(self.store_path.read_text(encoding="utf-8"))
+                    number = int(data["next_number"])
+                    data["next_number"] = number + 1
+                    node = {
+                        "id": f"child-{number}",
+                        "identifier": f"AUT-{number}",
+                        "title": sent["title"],
+                        "description": sent["description"],
+                        "project": {"id": sent["projectId"]},
+                        "team": {"id": sent["teamId"]},
+                        "assignee": None if sent["assigneeId"] is None else {"id": sent["assigneeId"]},
+                        "gitBranchName": f"Max/AUT-{number}-{part_id}",
+                    }
+                    data["issues"].append(node)
+                    data["created_parts"].append(part_id)
+                    self.store_path.write_text(json.dumps(data), encoding="utf-8")
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            return {"data": {"issueCreate": {"success": True, "issue": node}}}
+        raise AssertionError(f"unexpected query: {query}")
+
+
+def _run_two_process_worker(config_path: str) -> None:
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    _, _, target, proposal, decision, approvals = _create_fixture()
+    store = _JsonFileLinearSplitStore(
+        Path(cfg["store_path"]),
+        pause_on_children_identifiers=cfg.get("pause_on_children_identifiers"),
+        pause_hit=cfg.get("pause_hit", 1),
+        pause_on_before_store_part=cfg.get("pause_on_before_store_part"),
+        ready_path=Path(cfg["ready_path"]) if cfg.get("ready_path") else None,
+        release_path=Path(cfg["release_path"]) if cfg.get("release_path") else None,
+    )
+    result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    payload = {
+        "ok": result.ok,
+        "stopped_code": None if result.stopped is None else result.stopped.code,
+        "stopped_part_id": None if result.stopped is None else result.stopped.part_id,
+        "children": [
+            [child.part_id, child.linear_id, child.identifier, child.branch, child.adopted]
+            for child in result.children
+        ],
+    }
+    Path(cfg["result_path"]).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _wait_for_path(path: Path, proc: subprocess.Popen[str], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"worker exited early ({proc.returncode}): stdout={out!r} stderr={err!r}")
+        if time.monotonic() > deadline:
+            proc.kill()
+            out, err = proc.communicate()
+            raise AssertionError(f"timed out waiting for {path}: stdout={out!r} stderr={err!r}")
+        time.sleep(0.01)
+
+
+def test_two_process_delayed_lookup_and_inflight_do_not_duplicate_parts(tmp_path: Path) -> None:
+    source_reply, scope_reply, _, proposal, _, _ = _create_fixture()
+    repo_root = Path(__file__).resolve().parents[1]
+    shared_tmp = tmp_path / "shared-tmp"
+    shared_tmp.mkdir()
+    worker_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"ORCH_STATE_DIR", "ORCH_DB", "TMPDIR", "TMP", "TEMP"}
+    }
+    worker_env["TMPDIR"] = str(shared_tmp)
+    worker_env["TMP"] = str(shared_tmp)
+    worker_env["TEMP"] = str(shared_tmp)
+    existing_pythonpath = worker_env.get("PYTHONPATH", "")
+    worker_env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(repo_root)
+
+    def spawn_worker(cfg: dict[str, Any], name: str) -> subprocess.Popen[str]:
+        cfg_path = tmp_path / f"{name}.config.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from tests.test_linear_split_create import _run_two_process_worker; "
+                "_run_two_process_worker(sys.argv[1])",
+                str(cfg_path),
+            ],
+            cwd=str(repo_root),
+            env=worker_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def run_worker(cfg: dict[str, Any], name: str) -> dict[str, Any]:
+        proc = spawn_worker(cfg, name)
+        out, err = proc.communicate(timeout=15.0)
+        assert proc.returncode == 0, f"{name} failed ({proc.returncode}): stdout={out!r} stderr={err!r}"
+        return json.loads(Path(cfg["result_path"]).read_text(encoding="utf-8"))
+
+    # Case 1 (f-1): Process A captures [AUT-10], Process B adopts AUT-10 and creates AUT-11,
+    # then A receives the captured reply and must adopt AUT-11 instead of creating AUT-12.
+    part1_node = _child_node(proposal, 0, issue_id="child-10", identifier="AUT-10", branch="Max/AUT-10-part-1")
+    store_path = tmp_path / "delayed-store.json"
+    store_path.write_text(
+        json.dumps(
+            {
+                "source_reply": source_reply,
+                "scope_reply": scope_reply,
+                "issues": [part1_node],
+                "created_parts": ["part-1"],
+                "next_number": 11,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ready_a = tmp_path / "a.ready"
+    release_a = tmp_path / "a.release"
+    result_a_path = tmp_path / "a.result.json"
+    proc_a = spawn_worker(
+        {
+            "store_path": str(store_path),
+            "result_path": str(result_a_path),
+            "pause_on_children_identifiers": ["AUT-10"],
+            "pause_hit": 2,
+            "ready_path": str(ready_a),
+            "release_path": str(release_a),
+        },
+        "delayed-a",
+    )
+    try:
+        _wait_for_path(ready_a, proc_a)
+        result_b = run_worker(
+            {"store_path": str(store_path), "result_path": str(tmp_path / "b.result.json")},
+            "delayed-b",
+        )
+    finally:
+        release_a.write_text("go\n", encoding="utf-8")
+        out_a, err_a = proc_a.communicate(timeout=15.0)
+    assert proc_a.returncode == 0, f"delayed-a failed ({proc_a.returncode}): stdout={out_a!r} stderr={err_a!r}"
+    result_a = json.loads(result_a_path.read_text(encoding="utf-8"))
+    store_after = json.loads(store_path.read_text(encoding="utf-8"))
+    assert store_after["created_parts"] == ["part-1", "part-2"]
+    assert [node["identifier"] for node in store_after["issues"]] == ["AUT-10", "AUT-11"]
+    assert result_b == {
+        "ok": True,
+        "stopped_code": None,
+        "stopped_part_id": None,
+        "children": [
+            ["part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", True],
+            ["part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", False],
+        ],
+    }
+    assert result_a == {
+        "ok": True,
+        "stopped_code": None,
+        "stopped_part_id": None,
+        "children": [
+            ["part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", True],
+            ["part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", True],
+        ],
+    }
+    result_followup = run_worker(
+        {"store_path": str(store_path), "result_path": str(tmp_path / "c.result.json")},
+        "delayed-followup",
+    )
+    assert result_followup["ok"] is True
+    assert result_followup["stopped_code"] is None
+
+    # Case 2: Process B arrives while Process A is in-flight creating part-2 across processes.
+    inflight_store_path = tmp_path / "inflight-store.json"
+    inflight_store_path.write_text(
+        json.dumps(
+            {
+                "source_reply": source_reply,
+                "scope_reply": scope_reply,
+                "issues": [part1_node],
+                "created_parts": ["part-1"],
+                "next_number": 11,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ready_inf = tmp_path / "inf.ready"
+    release_inf = tmp_path / "inf.release"
+    result_inf_a_path = tmp_path / "inf-a.result.json"
+    proc_inf_a = spawn_worker(
+        {
+            "store_path": str(inflight_store_path),
+            "result_path": str(result_inf_a_path),
+            "pause_on_before_store_part": "part-2",
+            "ready_path": str(ready_inf),
+            "release_path": str(release_inf),
+        },
+        "inflight-a",
+    )
+    try:
+        _wait_for_path(ready_inf, proc_inf_a)
+        result_inf_b = run_worker(
+            {"store_path": str(inflight_store_path), "result_path": str(tmp_path / "inf-b.result.json")},
+            "inflight-b",
+        )
+    finally:
+        release_inf.write_text("go\n", encoding="utf-8")
+        out_ia, err_ia = proc_inf_a.communicate(timeout=15.0)
+    assert proc_inf_a.returncode == 0, f"inflight-a failed ({proc_inf_a.returncode}): stdout={out_ia!r} stderr={err_ia!r}"
+    result_inf_a = json.loads(result_inf_a_path.read_text(encoding="utf-8"))
+    inflight_after = json.loads(inflight_store_path.read_text(encoding="utf-8"))
+    assert inflight_after["created_parts"] == ["part-1", "part-2"]
+    assert result_inf_b["ok"] is False
+    assert (result_inf_b["stopped_code"], result_inf_b["stopped_part_id"]) == ("concurrent-child-create", "part-2")
+    assert result_inf_a["ok"] is True
+
+    # Case 3: SIGKILL crash while holding in-flight lock releases lock cleanly for the next process.
+    crash_store_path = tmp_path / "crash-store.json"
+    crash_store_path.write_text(
+        json.dumps(
+            {
+                "source_reply": source_reply,
+                "scope_reply": scope_reply,
+                "issues": [part1_node],
+                "created_parts": ["part-1"],
+                "next_number": 11,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ready_crash = tmp_path / "crash.ready"
+    release_crash = tmp_path / "crash.release"
+    proc_crash = spawn_worker(
+        {
+            "store_path": str(crash_store_path),
+            "result_path": str(tmp_path / "crash-a.result.json"),
+            "pause_on_before_store_part": "part-2",
+            "ready_path": str(ready_crash),
+            "release_path": str(release_crash),
+        },
+        "crash-a",
+    )
+    _wait_for_path(ready_crash, proc_crash)
+    os.kill(proc_crash.pid, signal.SIGKILL)
+    proc_crash.wait(timeout=10.0)
+    result_after_crash = run_worker(
+        {"store_path": str(crash_store_path), "result_path": str(tmp_path / "crash-b.result.json")},
+        "crash-b",
+    )
+    assert result_after_crash["ok"] is True
+    assert json.loads(crash_store_path.read_text(encoding="utf-8"))["created_parts"] == ["part-1", "part-2"]
+
+
+def test_stale_epoch_retry_rechecks_proposal_and_write_scope() -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+
+    # Exact f-3 replay: plan comment is edited after nested call returns write-refused,
+    # before releasing the original call's captured [AUT-10] children reply.
+    edited_source_reply = copy.deepcopy(source_reply)
+    edited_retry_results: list[LinearSplitCreateResult] = []
+    ran_edited_retry = False
+
+    def run_refused_retry_then_edit_plan(reply: dict[str, Any]) -> None:
+        nonlocal ran_edited_retry
+        nodes = reply["data"]["issues"]["nodes"]
+        if not ran_edited_retry and [node["identifier"] for node in nodes] == ["AUT-10"]:
+            ran_edited_retry = True
+            edited_retry_results.append(
+                create_linear_split_children(
+                    proposal,
+                    decision,
+                    client=LinearIntakeClient(edited_store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+            edited_store.source_reply["comment"]["body"] += "\nEdited proposal"
+
+    edited_store = _SharedLinearSplitStore(
+        edited_source_reply,
+        scope_reply,
+        on_after_children_query=run_refused_retry_then_edit_plan,
+        refuse_once_parts={"part-2"},
+    )
+    edited_original = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(edited_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(edited_retry_results) == 1
+    assert edited_retry_results[0].ok is False
+    assert edited_retry_results[0].stopped is not None
+    assert edited_retry_results[0].stopped.code == "write-refused"
+    assert edited_original.ok is False
+    assert edited_original.stopped is not None
+    assert edited_original.stopped.code == "stale-proposal"
+    assert edited_store.created_parts == ["part-1"]
+    assert edited_original.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=False),
+    )
+
+    # Fresh call with just AUT-10 and the same edited plan also stops with stale-proposal.
+    fresh_edited = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(edited_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert fresh_edited.ok is False
+    assert fresh_edited.stopped is not None and fresh_edited.stopped.code == "stale-proposal"
+    assert edited_store.created_parts == ["part-1"]
+
+    # Nearby case: target child state changes to completed during the refused retry window.
+    closed_scope_reply = copy.deepcopy(scope_reply)
+    scope_retry_results: list[LinearSplitCreateResult] = []
+    ran_scope_retry = False
+
+    def run_refused_retry_then_close_state(reply: dict[str, Any]) -> None:
+        nonlocal ran_scope_retry
+        nodes = reply["data"]["issues"]["nodes"]
+        if not ran_scope_retry and [node["identifier"] for node in nodes] == ["AUT-10"]:
+            ran_scope_retry = True
+            scope_retry_results.append(
+                create_linear_split_children(
+                    proposal,
+                    decision,
+                    client=LinearIntakeClient(closed_scope_store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+            for state in closed_scope_store.scope_reply["team"]["states"]["nodes"]:
+                if state["name"] == target.target_child_state:
+                    state["type"] = "completed"
+
+    closed_scope_store = _SharedLinearSplitStore(
+        copy.deepcopy(source_reply),
+        closed_scope_reply,
+        on_after_children_query=run_refused_retry_then_close_state,
+        refuse_once_parts={"part-2"},
+    )
+    closed_scope_original = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(closed_scope_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(scope_retry_results) == 1
+    assert scope_retry_results[0].stopped is not None
+    assert scope_retry_results[0].stopped.code == "write-refused"
+    assert closed_scope_original.ok is False
+    assert closed_scope_original.stopped is not None
+    assert closed_scope_original.stopped.code == "child-state-closed"
+    assert closed_scope_store.created_parts == ["part-1"]
+
+
+def test_coordination_fails_closed_when_lock_directory_is_unsafe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+    unsafe_state = tmp_path / "unsafe-state"
+    unsafe_dir = unsafe_state / "linear-split-create"
+    unsafe_dir.mkdir(parents=True)
+    unsafe_dir.chmod(0o777)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(unsafe_state))
+
+    store = _SharedLinearSplitStore(source_reply, scope_reply)
+    result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert result.ok is False
+    assert result.stopped is not None
+    assert (result.stopped.code, result.stopped.part_id) == ("coordination-lock-failed", "part-1")
+    assert store.created_parts == []
