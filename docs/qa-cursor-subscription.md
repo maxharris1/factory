@@ -3,6 +3,10 @@
 The [checker](../scripts/qa_cursor_subscription.py) reads redacted JSON on stdin.
 It cannot launch work, verify the origin of receipts or authorize a route change.
 
+For a worker with the unified CLI and no remote stop command, see the
+[monitor-only composer](qa-grok-composer.md). The direct control below does
+not qualify the composer or authorize a production launch.
+
 ## Direct CLI run (primary), only with separate authorization
 
 This path evaluates one direct cloud run using an existing personal sign-in.
