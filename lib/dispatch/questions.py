@@ -13,6 +13,7 @@ from lib.dispatch.constants import (
     FINISHED_STATES,
     HANDED_OFF_EXTERNALLY,
     PAUSE_CLEARS,
+    SIZE_APPROVAL_STALE,
     STOPPED_STATES,
     TERMINAL_STATES,
 )
@@ -55,7 +56,15 @@ from lib.dispatch.retry import (
 )
 from lib.dispatch.shared_rules import RebaseStep
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, PausedStep, Registration, RouteError, RoundGrant, TrackedTicket
+from lib.dispatch.types import (
+    Comment,
+    PausedStep,
+    Registration,
+    RetryableStateError,
+    RouteError,
+    RoundGrant,
+    TrackedTicket,
+)
 from lib.handoff import HandoffError, parse_comment
 from lib.queue import Job, JobRequest, _job
 from lib.queue import plan_round as _plan_round
@@ -706,6 +715,9 @@ class QuestionsMixin:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, comment.id) * 2,
             ).fetchone()
+            refused = self.plan.size_approval_refused(connection, ticket, comment.id)
+        if refused:
+            return True, SIZE_APPROVAL_STALE
         if (
             paused is not None
             and resumed is not None
@@ -743,6 +755,8 @@ class QuestionsMixin:
         else:
             decisions = decisions_of(question, comment)
         fresh = self._fresh_issue(ticket)
+        if stop == "size" and fresh.issue_refresh_failed:
+            raise RetryableStateError(f"could not read source issue body for {ticket.repo}#{ticket.ticket_id}")
         head = str(paused["paused_head"]) if paused["paused_head"] is not None else None
         if action == "review" and fresh.current_head is not None:
             head = fresh.current_head
@@ -776,6 +790,16 @@ class QuestionsMixin:
             if criterion and _has_running_job(connection, (ticket.repo.lower(), ticket.ticket_id)):
                 connection.commit()
                 return True, "rejected-criterion-state"
+            if stop == "size" and self.plan.refuse_stale_size_approval(
+                connection,
+                fresh,
+                comment,
+                plan_comment_id=step.question_id,
+                plan_text=str(paused["paused_plan_text"]),
+                generation=step.generation,
+            ):
+                connection.commit()
+                return True, SIZE_APPROVAL_STALE
             resumed_state = self._resume_step(connection, fresh, comment, step, decisions, grant)
             connection.commit()
         self._write_state_label(fresh, resumed_state)

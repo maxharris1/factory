@@ -85,6 +85,15 @@ A plan may add an optional `Breakdown:` line under its `Estimate:`. The
 The estimate, deletions and criteria alone decide the size
 ([size tests](../tests/test_plan_size.py)).
 
+A size stop records the repository, ticket, head, plan, estimate breakdown, criteria
+and project limits it was made on. An approval builds once, and only if those
+inputs are unchanged and it was posted after the stop. One from the same second as
+the stop does not count. Otherwise the dispatcher records `size-approval-stale`,
+builds nothing and asks for a fresh review that names the change. A stop with no
+usable record needs a fresh review too. If the source issue cannot be read, the
+dispatcher builds nothing and reads the approval again on the next poll
+([size tests](../tests/test_plan_size.py)).
+
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
 A material finding is `already-satisfied` only when independent rechecks pass
 on every exposed head at the current intent revision. The record links each
@@ -147,6 +156,18 @@ children filed before #6453 have no lineage row and need a direct `Conflicts wit
 edge. Lineage stays within one repository and covers GitHub tickets only, not
 Linear. Work already fed is never re-gated. The new rule applies only to new
 admissions ([lineage tests](../tests/test_feeder_gates.py)).
+
+When a poll cannot read a repository's `factory.md` or list its intake, the
+[feeder](../lib/feeder/runner.py) keeps that repository's `feeder_items` rows as they
+were. A ticket whose feed never began is kept as a record, not a signal: it cannot
+feed, holds no paths, sets no job's base branch, and stays out of `orch status` and the
+dashboard's feeder counts, which show only tickets seen by the last poll. A begun feed
+keeps its recorded base. The dashboard's Tree view draws every
+row, so it still shows the ticket as waiting. Recovery is the next complete listing
+and needs no operator step. A ticket still listed keeps its `first_seen_at` and has its
+blockers checked again. One no longer listed loses its row if its feed never began.
+Other repositories in the same poll are unaffected
+([retention tests](../tests/test_feeder_retention.py)).
 
 The [feeder gates](../lib/feeder_gates.py) still require a merged PR or completed
 ticket. The offline [review target check](../lib/verified_dependency.py) accepts

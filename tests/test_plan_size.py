@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,7 +16,8 @@ from lib.evidence import TEXT_LIMIT
 from lib.dispatch.plan import _split_child_risk
 from lib.factory_md import HoldConfig, effective_estimate, padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
-from lib.dispatch.types import AlreadyMergedShip, TrackedTicket
+from lib.dispatcher import Dispatcher
+from lib.dispatch.types import AlreadyMergedShip, RetryableStateError, TrackedTicket
 from lib.followups import (
     Breakdown,
     SplitPart,
@@ -31,6 +35,7 @@ from tests.test_brief import job as brief_job
 from tests.test_dispatcher import ANSWERS, GO, comment, handled_outcome, job_count
 from tests.test_followup_findings import FollowupActions
 from tests.test_resume_plan import PR, ResumeFlow
+from tests.test_rounds_and_caps import HEADS
 
 SPLIT = "## Proposed split\n1. `brief half` (ac-1, ac-2): about 200 lines.\n2. `dispatch half` (ac-3): about 300 lines.\n"
 PLAN_BODY = f"## Plan\n- ac-1: the brief. Proof: a snapshot.\n\n{SPLIT}\n## Out of scope\nNothing.\n"
@@ -78,6 +83,22 @@ class SizeFlow(ResumeFlow):
         job = self.queue.claim("claude")
         assert job is not None and job.request.action == action
         return job
+
+    def restart_and_replay(self, comment_id: str) -> str:
+        old = self.dispatcher
+        self.dispatcher = Dispatcher(
+            self.queue.path,
+            self.queue,
+            trusted_logins=old.trusted_logins,
+            review_actions=old.review_actions,
+            grok_delivery=old.grok_delivery,
+            approvals=old.approvals,
+        )
+        with self.queue.connect() as connection:
+            connection.execute("DELETE FROM handled_comments WHERE comment_id = ?", (comment_id,))
+        self.now[0] += 10
+        self.dispatcher.process(self.snapshot())
+        return handled_outcome(self.queue, comment_id)
 
 
 def yaml_plan(plan: str) -> dict:
@@ -270,6 +291,315 @@ def test_a_replayed_over_size_plan_queues_nothing_new(tmp_path: Path) -> None:
         assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == jobs
     assert flow.state()["workflow_state"] == "waiting-max"
     assert len(size_wakes(flow)) == 1
+
+
+FIXTURE_HEAVY = f"Estimate: 760\nBreakdown: production=60 tests=80 fixtures=600 docs=20\n\n{PLAN_BODY}"
+SLASH_GO = "/go\nBuild it as one PR."
+STALE = "size-approval-stale"
+
+
+def parked(tmp_path: Path) -> SizeFlow:
+    flow = SizeFlow(tmp_path)
+    assert flow.plan("500", "ac=met", FIXTURE_HEAVY) == "waiting-max-size"
+    return flow
+
+
+def set_plan(flow: SizeFlow, **limits: object) -> None:
+    flow.factory = replace(flow.factory, **limits)
+
+
+def change_criterion(flow: SizeFlow) -> None:
+    flow.comments[0] = replace(flow.comments[0], body=flow.comments[0].body.replace("Criterion 2.", "Another check."))
+
+
+def test_an_unapproved_over_size_plan_stops_and_binds_its_inputs(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    flow.dispatcher.process(flow.snapshot())
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+    [wake] = size_wakes(flow)
+    assert wake["size_inputs"] == {
+        "repo": "owner/repo",
+        "ticket_id": "42",
+        "head": HEADS[0],
+        "plan_comment_id": "500",
+        "plan_sha256": hashlib.sha256(FIXTURE_HEAVY.strip().encode()).hexdigest(),
+        "estimate": 760,
+        "deletions": None,
+        "breakdown": "production=60 tests=80 fixtures=600 docs=20 (sums to estimate 760)",
+        "plan_max_lines": 400,
+        "plan_max_criteria": 5,
+        "plan_padding_factor": 1.6,
+        "criteria": 2,
+        "criteria_sha256": hashlib.sha256(b'["Criterion 1.","Criterion 2."]').hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("body", [SLASH_GO, GO.format(state="building")], ids=["slash-go", "go"])
+def test_one_approval_of_a_fixture_heavy_plan_builds_once_across_redelivery_and_restart(
+    tmp_path: Path, body: str
+) -> None:
+    flow = parked(tmp_path)
+
+    assert flow.say("501", body, MAX) == "resumed-build"
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "501") == "resumed-build"
+    for _ in range(2):
+        assert flow.restart_and_replay("501") == "resumed-build"
+
+    assert flow.state()["workflow_state"] == "building"
+    assert job_count(flow.queue, "build") == 1
+    assert len(size_wakes(flow)) == 1
+    assert json.loads(flow.claim("build").request.detail)["plan_text"] == FIXTURE_HEAVY.strip()
+
+
+APPROVALS = pytest.mark.parametrize(
+    ("author", "body"),
+    [(MAX, SLASH_GO), (MAX, GO.format(state="building")), ("grok-login", ANSWERS)],
+    ids=["slash-go", "go", "answers"],
+)
+
+
+@APPROVALS
+@pytest.mark.parametrize(
+    ("drift", "changed", "stop"),
+    [
+        (lambda flow: setattr(flow, "head", HEADS[1]), f"head {HEADS[0]} -> {HEADS[1]}", "padded 1216 over line 400"),
+        (lambda flow: set_plan(flow, plan_max_lines=200), "plan_max_lines 400 -> 200", "padded 1216 over line 200"),
+    ],
+    ids=["head", "lines"],
+)
+def test_drift_after_the_stop_and_before_the_answer_needs_fresh_review(
+    tmp_path: Path, drift, changed: str, stop: str, author: str, body: str
+) -> None:
+    flow = parked(tmp_path)
+    drift(flow)
+
+    assert flow.say("501", body, author) == STALE
+
+    flow.dispatcher.process(flow.snapshot())
+    assert flow.restart_and_replay("501") == STALE
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+    _, wake = size_wakes(flow)
+    lines = wake["detail"].splitlines()
+    assert lines[0].startswith("plan-over-size: estimate=760 x1.6=1216 (line ")
+    assert f"stop: {stop}; approval needs fresh review" in lines
+    assert f"changed: {changed}" in lines
+
+    assert flow.say("502", body, author) == "resumed-build"
+    assert flow.restart_and_replay("501") == STALE
+    assert flow.restart_and_replay("502") == "resumed-build"
+    assert job_count(flow.queue, "build") == 1
+    assert len(size_wakes(flow)) == 2
+
+
+@pytest.mark.parametrize(
+    ("drift", "changed"),
+    [
+        (lambda flow: set_plan(flow, plan_max_criteria=4), "plan_max_criteria 5 -> 4"),
+        (lambda flow: set_plan(flow, plan_padding_factor=1.5), "plan_padding_factor 1.6 -> 1.5"),
+        (lambda flow: set_plan(flow, plan_max_lines=5000), "plan_max_lines 400 -> 5000"),
+        (change_criterion, "criteria text"),
+        (lambda flow: flow.comments.pop(), "plan_comment_id 500 -> None"),
+    ],
+    ids=["criteria-line", "padding", "loosened-line", "criterion-text", "plan-comment-gone"],
+)
+def test_any_other_changed_input_needs_fresh_review(tmp_path: Path, drift, changed: str) -> None:
+    flow = parked(tmp_path)
+    drift(flow)
+
+    assert flow.say("501", SLASH_GO, MAX) == STALE
+
+    assert job_count(flow.queue, "build") == 0
+    assert f"changed: {changed}" in size_wakes(flow)[-1]["detail"].splitlines()
+    assert flow.say("502", SLASH_GO, MAX) == "resumed-build"
+    assert job_count(flow.queue, "build") == 1
+
+
+def test_an_input_that_changes_back_does_not_revive_a_stale_approval(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    flow.head = HEADS[1]
+    assert flow.say("501", SLASH_GO, MAX) == STALE
+    flow.head = HEADS[0]
+
+    assert flow.restart_and_replay("501") == STALE
+
+    assert job_count(flow.queue, "build") == 0
+
+
+def test_a_second_approval_posted_before_the_refreshed_stop_does_not_approve_it(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    flow.head = HEADS[1]
+    posted = flow.now[0] + 1
+    for comment_id in ("501", "502"):
+        flow.comments.append(comment(comment_id, SLASH_GO, author=MAX, created_at=posted, url=f"{PR}{comment_id}"))
+    flow.now[0] += 10
+
+    flow.dispatcher.process(flow.snapshot())
+
+    assert [handled_outcome(flow.queue, comment_id) for comment_id in ("501", "502")] == [STALE, STALE]
+    assert job_count(flow.queue, "build") == 0
+
+
+def post(flow: SizeFlow, comment_id: str, body: str, author: str, at: float) -> None:
+    flow.comments.append(comment(comment_id, body, author=author, created_at=at, url=f"{PR}{comment_id}"))
+
+
+def test_two_approvals_in_the_second_of_the_refreshed_stop_do_not_approve_it(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    flow.head = HEADS[1]
+    second = flow.now[0] + 10
+    post(flow, "501", SLASH_GO, MAX, second)
+    post(flow, "502", SLASH_GO, MAX, second)
+    flow.now[0] = second + 0.5
+
+    flow.dispatcher.process(flow.snapshot())
+
+    assert [handled_outcome(flow.queue, comment_id) for comment_id in ("501", "502")] == [STALE, STALE]
+    assert job_count(flow.queue, "build") == 0
+
+    post(flow, "503", SLASH_GO, MAX, second + 1)
+    flow.now[0] = second + 1.5
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "503") == "resumed-build"
+    assert job_count(flow.queue, "build") == 1
+
+
+@pytest.mark.parametrize("ahead", [0, 5], ids=["same-second", "github-clock-ahead"])
+def test_a_go_handled_before_the_stop_does_not_approve_it_when_replayed(tmp_path: Path, ahead: int) -> None:
+    flow = SizeFlow(tmp_path)
+    second = flow.now[0] + 10
+    post(flow, "499", SLASH_GO, MAX, second + ahead)
+    flow.now[0] = second + 0.2
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "499") == "slash-go-no-target"
+    flow.finish_with("500")
+    post(flow, "500", plan_header("ac=met") + FIXTURE_HEAVY, "claude-login", second + ahead)
+    flow.now[0] = second + 0.8
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "500") == "waiting-max-size"
+
+    assert flow.restart_and_replay("499") == STALE
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+
+
+class IssueFlow(SizeFlow):
+    """SizeFlow whose criteria come from a source issue that is read again at the answer."""
+
+    body: str | None = "## Acceptance criteria\n- Criterion 1.\n- Criterion 2.\n"
+    cached: str | None = body
+
+    def read(self) -> str | None:
+        return self.body
+
+    def snapshot(self) -> TrackedTicket:
+        return replace(super().snapshot(), issue_body=self.cached, read_issue_body=self.read)
+
+
+@APPROVALS
+@pytest.mark.parametrize("cached", [IssueFlow.cached, None], ids=["cached", "never-read"])
+def test_an_unread_source_issue_builds_nothing_and_the_approval_is_retried(
+    tmp_path: Path, author: str, body: str, cached: str | None
+) -> None:
+    flow = IssueFlow(tmp_path)
+    assert flow.plan("500", "ac=met", FIXTURE_HEAVY) == "waiting-max-size"
+    readable, flow.body, flow.cached = flow.body, None, cached
+
+    with pytest.raises(RetryableStateError, match="could not read source issue body for owner/repo#42"):
+        flow.say("501", body, author)
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+    assert len(size_wakes(flow)) == 1
+
+    flow.body = readable
+    flow.dispatcher.process(flow.snapshot())
+    assert handled_outcome(flow.queue, "501") == "resumed-build"
+    assert job_count(flow.queue, "build") == 1
+
+
+def test_an_edited_source_issue_needs_fresh_review_once_it_can_be_read(tmp_path: Path) -> None:
+    flow = IssueFlow(tmp_path)
+    assert flow.plan("500", "ac=met", FIXTURE_HEAVY) == "waiting-max-size"
+    flow.body = None
+    with pytest.raises(RetryableStateError):
+        flow.say("501", SLASH_GO, MAX)
+    flow.body = "## Acceptance criteria\n- Criterion 1.\n- Another check.\n"
+
+    flow.dispatcher.process(flow.snapshot())
+
+    assert handled_outcome(flow.queue, "501") == STALE
+    assert job_count(flow.queue, "build") == 0
+    assert "changed: criteria text" in size_wakes(flow)[-1]["detail"].splitlines()
+
+
+@pytest.mark.parametrize("after", [0.5, 10.0], ids=["same-second", "later"])
+def test_one_approval_handled_twice_at_once_is_refused_once(tmp_path: Path, after: float) -> None:
+    flow = IssueFlow(tmp_path)
+    assert flow.plan("500", "ac=met", FIXTURE_HEAVY) == "waiting-max-size"
+    flow.head = HEADS[1]
+    second = flow.now[0] + 10
+    post(flow, "501", SLASH_GO, MAX, second)
+    flow.now[0] = second + after
+    both_read = threading.Barrier(2, timeout=30)
+
+    def read() -> str | None:
+        both_read.wait()
+        return flow.body
+
+    snapshot = replace(flow.snapshot(), read_issue_body=read)
+    with ThreadPoolExecutor(2) as pool:
+        runs = [pool.submit(flow.dispatcher._resume_paused, snapshot, snapshot.comments[-1]) for _ in range(2)]
+        outcomes = [run.result() for run in runs]
+
+    assert outcomes == [(True, STALE)] * 2
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+    assert len(size_wakes(flow)) == 2
+
+
+@pytest.mark.parametrize("author", [APP_BOT, "max-login"])
+def test_an_unrelated_approver_does_not_approve_a_size_stop(tmp_path: Path, author: str) -> None:
+    flow = parked(tmp_path)
+
+    assert flow.say("501", SLASH_GO, author) == "go-not-from-approver"
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
+
+
+@pytest.mark.parametrize("record", [None, "400", {}], ids=["missing", "malformed", "empty"])
+def test_a_stop_without_a_usable_record_needs_fresh_review(tmp_path: Path, record: object) -> None:
+    flow = parked(tmp_path)
+    [wake] = size_wakes(flow)
+    del wake["size_inputs"]
+    with flow.queue.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = ? WHERE action = 'clarify' AND source_comment_id = '500'",
+            (json.dumps(wake if record is None else wake | {"size_inputs": record}),),
+        )
+
+    assert flow.say("501", SLASH_GO, MAX) == STALE
+
+    assert job_count(flow.queue, "build") == 0
+    assert "changed: no usable record of the approved inputs" in size_wakes(flow)[-1]["detail"].splitlines()
+    assert flow.say("502", SLASH_GO, MAX) == "resumed-build"
+
+
+def test_a_go_from_before_a_new_plan_does_not_approve_it(tmp_path: Path) -> None:
+    flow = SizeFlow(tmp_path)
+    assert flow.plan("500", "ac=unmet unsat=ac-2", FIXTURE_HEAVY) == "queued-plan-gap"
+    assert flow.say("501", SLASH_GO, MAX) == "slash-go-no-target"
+    assert flow.plan("600", "ac=met", FIXTURE_HEAVY, 2) == "waiting-max-size"
+
+    assert flow.restart_and_replay("501") == STALE
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert job_count(flow.queue, "build") == 0
 
 
 def test_a_plan_without_an_estimate_is_a_plan_with_a_gap(tmp_path: Path) -> None:
@@ -849,6 +1179,24 @@ def test_the_size_wake_of_a_rejected_split_audits_it_too(
     assert wake["detail"].count("estimate=300") == 1
     if max_lines == 1000:
         assert _over_size(wake["detail"])["padded"] is None, "the dashboard calls this number over the cap"
+
+
+def test_a_rejected_split_binds_its_inputs_and_a_fresh_review_still_names_the_first_stop(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path, fail_at=2)
+    assert flow.plan("500", "ac=met", f"Estimate: 300\n\n{SPLIT_BODY}") == "auto-split"
+    flow.intake_label = None
+    flow.poll()
+    [first] = size_wakes(flow)
+    assert "parts already filed: #" in first["detail"].splitlines()[0]
+    assert first["size_inputs"]["head"] == HEADS[0]
+    flow.head = HEADS[1]
+
+    assert flow.say("501", SLASH_GO, MAX) == STALE
+
+    assert job_count(flow.queue, "build") == 0
+    lines = size_wakes(flow)[-1]["detail"].splitlines()
+    assert f"first stop: {first['detail'].splitlines()[0].removeprefix('plan-over-size: ')}" in lines
+    assert flow.say("502", SLASH_GO, MAX) == "resumed-build"
 
 
 def sized(tmp_path: Path, name: str, estimate: int, line: str = "") -> tuple[str, list[str]]:
