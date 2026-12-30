@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import os
+import re
 import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import traceback
+import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -630,3 +634,220 @@ def test_sources_conflict(tmp_path: Path) -> None:
     _refused("no_origin", origins)
     _refused("ambiguous_origin", origins, config=local, http_env=http_env)
     _refused("ambiguous_origin", origins, config=remote, orch=orch)
+
+
+STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+CANARY_REPLY = (
+    b"HTTP/1.0 200 canary\r\nServer: canary\r\nSet-Cookie: canary=canary\r\n"
+    b"Location: https://canary.example/x\r\n\r\n" b'{"canary": "canary"}'
+)
+
+
+def _line(vantage: str, outcome: str, http_class: str) -> re.Pattern[str]:
+    return re.compile(f"vantage={vantage} outcome={outcome} http_class={http_class} observed_at={STAMP}\n", re.ASCII)
+
+
+def _config(tmp_path: Path, **urls: str) -> Path:
+    path = tmp_path / "canary.json"
+    path.write_text(json.dumps(urls))
+    return path
+
+
+def test_cli_options_are_closed() -> None:
+    actions = route_probe._parser()._actions
+    assert {name for action in actions for name in action.option_strings} == {
+        "-h", "--help", "--config", "--orch", "--http-env", "--json",
+    }
+    assert all(action.option_strings for action in actions)
+
+
+@pytest.mark.parametrize("argv", [
+    ["http://127.0.0.1:{port}"],
+    ["--config", "{config}", "http://127.0.0.1:{port}"],
+    ["--config", "{config}", "--", "http://127.0.0.1:{port}"],
+    ["--config", "{config}", "--url", "http://127.0.0.1:{port}"],
+    ["--config", "{config}", "--host=127.0.0.1"],
+    ["--config", "{config}", "--timeout", "1"],
+    ["--config", "{config}", "--canary"],
+    ["--config", "{config}", "--json=canary"],
+    ["--config", "{config}", "--config", "{config}"],
+    ["--conf", "{config}"],
+    ["--config"],
+])
+def test_cli_rejects_destinations(argv: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with _canary() as canary:
+        port = port_of(canary)
+        config = _config(tmp_path, local=f"http://127.0.0.1:{port}")
+        assert route_probe.main([arg.format(port=port, config=config) for arg in argv]) == 2
+        assert _untouched(canary)
+    assert capsys.readouterr() == ("", "route_probe: error=usage\n")
+
+
+@pytest.mark.parametrize(("sources", "label"), [
+    ({}, "no_origin"),
+    ({"--config": None}, "config_unreadable"),
+    ({"--config": b"canary"}, "config_invalid"),
+    ({"--config": b'{"remote": "https://canary.example/path"}'}, "origin_refused"),
+    ({"--config": b'{"remote": "https://user@canary.example"}'}, "origin_refused"),
+    ({"--config": b'{"remote": "http://canary.example"}'}, "origin_refused"),
+    ({"--orch": ORCH + _project("one", "https://canary.example/x")}, "origin_refused"),
+    ({"--config": b'{"local": "http://100.64.0.9:8787"}', "--http-env": ENV}, "ambiguous_origin"),
+])
+def test_source_refusals_are_bounded(
+    sources: dict[str, bytes | None], label: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(route_probe, "fetch", lambda *_args, **_kwargs: pytest.fail("fetched"))
+    argv = []
+    for flag, raw in sources.items():
+        path = tmp_path / f"canary{flag}"
+        if raw is not None:
+            path.write_bytes(raw)
+        argv += [flag, str(path)]
+    assert route_probe.main(argv) == 2
+    assert capsys.readouterr() == ("", f"route_probe: error={label}\n")
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_output_grammar_text_and_json(
+    as_json: bool, certs: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", str(certs["loopback"]))
+    with _server(CANARY_REPLY) as (local, _), _server(CANARY_REPLY, _tls(certs["loopback"])) as (remote, _):
+        config = _config(tmp_path, local=f"http://127.0.0.1:{local}", remote=f"https://127.0.0.1:{remote}")
+        assert route_probe.main(["--config", str(config), *["--json"] * as_json]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    if as_json:
+        shape = json.loads(out)
+        stamps = [probe.pop("observed_at") for probe in shape["probes"]]
+        assert all(re.fullmatch(STAMP, stamp, re.ASCII) for stamp in stamps)
+        assert shape == {"schema": "factory-route-probe/v1", "probes": [
+            {"vantage": vantage, "outcome": "http_response", "http_class": "http_2xx"}
+            for vantage in ("remote", "local")
+        ]}
+        assert out.count("\n") == 1 and out.endswith("\n")
+    else:
+        first, second = out.splitlines(keepends=True)
+        assert _line("remote", "http_response", "http_2xx").fullmatch(first)
+        assert _line("local", "http_response", "http_2xx").fullmatch(second)
+    for leak in ("canary", "127.0.0.1", str(tmp_path)):
+        assert leak not in out
+
+
+@pytest.mark.parametrize(("reply", "outcome", "http_class", "code"), [
+    (OK, "http_response", "http_2xx", 0),
+    (b"HTTP/1.0 503 canary\r\n\r\ncanary", "http_response", "http_503", 1),
+    (b"HTTP/1.0 401 canary\r\n\r\ncanary", "http_response", "http_401", 1),
+    (b"HTTP/1.0 302 canary\r\nLocation: https://canary.example/x\r\n\r\n", "redirect_refused", "http_3xx", 1),
+    (b"HTTP/1.0 200 OK\r\n\r\n" + b"x" * (route_probe.BODY_CAP + 1), "oversize_body", "http_2xx", 1),
+    (b"canary\r\n", "transport_error", "none", 1),
+])
+def test_exit_codes(
+    reply: bytes, outcome: str, http_class: str, code: int, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _server(reply) as (port, _):
+        config = _config(tmp_path, local=f"http://127.0.0.1:{port}")
+        assert route_probe.main(["--config", str(config)]) == code
+    out, err = capsys.readouterr()
+    assert _line("local", outcome, http_class).fullmatch(out)
+    assert err == ""
+
+
+GOOD = Probe("remote", "http_response", "http_2xx", "2026-01-02T03:04:05Z", b"canary")
+
+
+@pytest.mark.filterwarnings("error")
+def test_one_failed_vantage_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    probes = iter([GOOD, dataclasses.replace(GOOD, vantage="local", outcome="timeout", http_class="none")])
+
+    def warn(*_args: object, **_kwargs: object) -> Probe:
+        warnings.warn("canary", stacklevel=1)
+        return next(probes)
+
+    monkeypatch.setattr(route_probe, "fetch", warn)
+    config = _config(tmp_path, remote="https://canary.example", local="http://127.0.0.1:8787")
+    assert route_probe.main(["--config", str(config)]) == 1
+    out, err = capsys.readouterr()
+    assert (len(out.splitlines()), err) == (2, "")
+
+
+@pytest.mark.parametrize(("second", "label"), [
+    (RuntimeError("canary"), "internal"),
+    (ProbeRefusal("canary"), "internal"),
+    (KeyboardInterrupt("canary"), "interrupted"),
+    (dataclasses.replace(GOOD, vantage="canary"), "internal"),
+    (dataclasses.replace(GOOD, outcome="canary"), "internal"),
+    (dataclasses.replace(GOOD, http_class="http_2xx canary"), "internal"),
+    (dataclasses.replace(GOOD, observed_at="canary"), "internal"),
+    (dataclasses.replace(GOOD, observed_at=GOOD.observed_at + "\n"), "internal"),
+])
+def test_failures_are_bounded(
+    second: Probe | BaseException, label: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    results = iter([GOOD, second])
+
+    def result(*_args: object, **_kwargs: object) -> Probe:
+        probe = next(results)
+        if isinstance(probe, BaseException):
+            raise probe
+        return probe
+
+    monkeypatch.setattr(route_probe, "fetch", result)
+    config = _config(tmp_path, remote="https://canary.example", local="http://127.0.0.1:8787")
+    assert route_probe.main(["--config", str(config)]) == 2
+    assert next(results, None) is None
+    assert capsys.readouterr() == ("", f"route_probe: error={label}\n")
+
+
+def _run_module(*argv: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-W", "error", "-m", "lib.commands.route_probe", *argv],
+        cwd=Path(route_probe.__file__).parents[2], env={**os.environ, "PYTHONWARNINGS": "error"},
+        text=True, stderr=subprocess.PIPE, timeout=60, **kwargs,
+    )
+
+
+def test_module_entrypoint_bounded_stderr(tmp_path: Path) -> None:
+    ran = _run_module("--config", str(tmp_path / "canary.json"), stdout=subprocess.PIPE)
+    assert (ran.returncode, ran.stdout, ran.stderr) == (2, "", "route_probe: error=config_unreadable\n")
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+def test_module_stdout_failure_is_bounded(tmp_path: Path) -> None:
+    with _server(OK) as (port, _), open("/dev/full", "w") as full:
+        ran = _run_module("--config", str(_config(tmp_path, local=f"http://127.0.0.1:{port}")), stdout=full)
+    assert (ran.returncode, ran.stderr) == (2, "route_probe: error=internal\n")
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_module_help_write_failure_is_bounded(flag: str) -> None:
+    with open("/dev/full", "w") as full:
+        ran = _run_module(flag, stdout=full)
+    assert (ran.returncode, ran.stderr) == (2, "route_probe: error=internal\n")
+
+
+def test_module_help_to_a_closed_pipe_is_bounded() -> None:
+    reader, writer = os.pipe()
+    os.close(reader)
+    with open(writer, "w") as broken:
+        ran = _run_module("--help", stdout=broken)
+    assert (ran.returncode, ran.stderr) == (2, "route_probe: error=internal\n")
+
+
+def test_help_without_stdout_is_bounded(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # Python sets sys.stdout to None when it starts with that descriptor closed.
+    monkeypatch.setattr(sys, "stdout", None)
+    assert route_probe.main(["--help"]) == 2
+    assert capsys.readouterr().err == "route_probe: error=internal\n"
+
+
+def test_module_help_still_prints() -> None:
+    ran = _run_module("--help", stdout=subprocess.PIPE)
+    assert (ran.returncode, ran.stderr) == (0, "")
+    assert ran.stdout.startswith("usage: route_probe ") and ran.stdout.endswith("print one JSON line\n")
