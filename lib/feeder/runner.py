@@ -582,6 +582,7 @@ class Feeder:
         self._shared = frozenset(project.repo.lower() for project in config.projects if project.shared_repo)
         self._not_ours: dict[tuple[str, str], str] = {}  # this poll's held tickets, and why
         self._unread: set[str] = set()  # repos whose intake this poll could not list
+        self._linear_branch_holds: dict[tuple[str, str], str] = {}
         self.ledger: LockLedger | None = None
         with self.queue.connect() as connection:
             ensure_tables(connection)
@@ -595,7 +596,7 @@ class Feeder:
 
     def feed_once(self) -> FeedReport:
         now = self.queue.now()
-        self._not_ours, self._unread = {}, set()
+        self._not_ours, self._unread, self._linear_branch_holds = {}, set(), {}
         if not self._retire_abandoned():
             self.log("feeder: abandoned rows not retired, orch.db is locked; retrying next poll")
         contexts, context_errors = self._contexts()
@@ -624,14 +625,22 @@ class Feeder:
             ref for ref, state in states.items()
             if state in UNSTARTED or (state in IN_FLIGHT and ref not in begun)
         }
-        refusable = pending - begun
+        linear_holds = {
+            c.ref: reason for c in candidates
+            if states[c.ref] not in FINAL and c.ref not in split
+            and (reason := self._linear_branch_problem(c.issue)) is not None
+        }
+        refusable = pending - begun - linear_holds.keys()
         malformed = {c.ref for c in candidates if c.ref in refusable and c.template.defects}
-        targets, target_errors = self._target_holds(candidates, begun, split | malformed, read_repos, now)
+        unfed = split | linear_holds.keys()
+        targets, target_errors = self._target_holds(candidates, begun, unfed | malformed, read_repos, now)
         parent_holds, parent_errors = self._stack_parents(
-            candidates, pending, begun, split | malformed | targets.keys()
+            candidates, pending, begun, unfed | malformed | targets.keys()
         )
         targets.update(parent_holds)
-        unread, unlanded, map_errors = self._add_map_defects(candidates, states, targets.keys() | begun)
+        unread, unlanded, map_errors = self._add_map_defects(
+            candidates, states, targets.keys() | begun | linear_holds.keys()
+        )
 
         def refusals() -> set[Ref]:
             return {
@@ -643,7 +652,7 @@ class Feeder:
             }
 
         waits, critical, holds, recovery, gate_read, unblocks, tiers = self._gates(
-            candidates, states, pulls, refusals() | split, unlanded.keys() & refusable - split
+            candidates, states, pulls, refusals() | unfed, unlanded.keys() & refusable - split
         )
         for candidate in candidates:
             if candidate.ref in unlanded and candidate.ref not in waits:
@@ -656,7 +665,7 @@ class Feeder:
         self._sync_intake_attention(
             [c for c in candidates if c.ref in refused], read_repos, now
         )
-        stops, stop_errors = self._line_stops(candidates, begun, skip | targets.keys(), mains)
+        stops, stop_errors = self._line_stops(candidates, begun, refused | unfed | targets.keys(), mains)
         for candidate in candidates:
             candidate.unblocks = unblocks[candidate.ref]
             candidate.effective_tier = tiers[candidate.ref]
@@ -693,12 +702,21 @@ class Feeder:
                 order[0],
             )
             order.remove(candidate)
-            if candidate.ref in skip or candidate.ref in unread or candidate.ref in recovery.unreadable:
+            branch_problem = linear_holds.get(candidate.ref)
+            if candidate.ref in skip or candidate.ref in unread or (
+                candidate.ref in recovery.unreadable and branch_problem is None
+            ):
                 continue
             state = self._state(candidate)
             if state in FINAL:
                 continue
             accepted_go = recovery.accepted.get(candidate.ref)
+            if branch_problem is not None:
+                self._hold_linear_branch(candidate.issue, branch_problem)
+                if accepted_go is None:
+                    writes.append(_state_write(candidate, "waiting-blocked", reason=branch_problem))
+                blocked += 1
+                continue
             aliases = (pulls[candidate.ref],) if candidate.ref in pulls else ()
             wait = None
             if candidate.ref not in begun:
@@ -809,12 +827,15 @@ class Feeder:
                 )
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} shares {shares}")
         self._set_states(writes)
-        errors += self._note_held(candidates, writes, held_pulls)
+        errors += self._note_held(
+            [c for c in candidates if (c.ref.repo, c.ref.key) not in self._linear_branch_holds], writes, held_pulls
+        )
         if gate_read:
             self._sync_idle(blocked_on, busy, read_repos, now)
         natural_queued, natural_errors = (0, 0) if paused else self._feed_natural_intake(contexts)
         errors += natural_errors
         self._sync_not_ours(candidates, {project.repo.lower() for project, _ in contexts}, paused, now)
+        self._sync_linear_branches(candidates, read_repos - self._unread, paused, now)
         return FeedReport(
             fed=tuple(fed),
             eligible=len(candidates),
@@ -842,6 +863,7 @@ class Feeder:
                     continue
                 if self.github.pull_state(repo, number) != "open":
                     continue
+                self._check_linear_pull(issue, number)
                 body = self.github.pull_body(repo, number) if candidate.project.shared_repo else None
                 with self.write_scope(issue.repo, issue=issue.key, body=body):
                     self.github.post_issue_comment_once(repo, number, held_note(reason), HELD_MARKER)
@@ -1610,6 +1632,7 @@ class Feeder:
         """The draft pull request of a rough issue. On a shared repo a Linear ticket gets one too:
         it is how another Factory sees that the ticket is taken."""
         repo = project.repo
+        self._check_linear_branch(issue)
         owned = self._owned(issue)
         branch = (owned and owned.active and owned.branch) or self._branch_for(issue)
         if project.shared_repo:
@@ -1697,6 +1720,7 @@ class Feeder:
         if owned is not None and claimed and owned.pr_number:
             number = int(owned.pr_number)
             if self.github.pull_state(repo, number) == "open":
+                self._check_linear_pull(issue, number)
                 self._refuse_marker(issue, self.github.pull_owner_facts(repo, number)[1])
                 return number, True
         with self.queue.connect() as connection:
@@ -1801,6 +1825,62 @@ class Feeder:
             attention.sync(
                 connection, (reason,), repos,
                 {(*key, reason): detail for key, detail in (kept | self._not_ours).items()}, now,
+            )
+
+    # -- Linear branch identity (#7883) ------------------------------------------------
+
+    def _linear_branch_problem(self, issue: IntakeIssue) -> str | None:
+        if issue.tracker != "linear":
+            return None
+        if not issue.linear_id or not issue.linear_id.strip():
+            return f"{issue.key} has no Linear issue id"
+        if (reason := validate_linear_branch(issue.branch, issue_key=issue.key)) is not None:
+            return reason
+        with self.queue.connect() as connection:
+            row = connection.execute(
+                f"SELECT branch FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ?", (issue.repo.lower(), issue.key)
+            ).fetchone()
+        owned = self._owned(issue)
+        for source, branch in (
+            ("feeder", row and row[0]), ("ownership", owned.branch if owned is not None and owned.active else None)
+        ):
+            if branch is not None and branch != issue.branch:
+                return f"{issue.key} gitBranchName {issue.branch!r} is not its recorded {source} branch {branch!r}"
+        return None
+
+    def _hold_linear_branch(self, issue: IntakeIssue, reason: str) -> _Held:
+        self._linear_branch_holds[(issue.repo.lower(), issue.key)] = reason
+        self.log(f"feeder: {issue.repo}#{issue.key} held: {reason}")
+        return _Held(Wait(reason, LINEAR_BRANCH_INVALID))
+
+    def _check_linear_branch(self, issue: IntakeIssue) -> None:
+        if (reason := self._linear_branch_problem(issue)) is not None:
+            raise self._hold_linear_branch(issue, reason)
+
+    def _check_linear_pull(self, issue: IntakeIssue, number: int) -> None:
+        if issue.tracker != "linear":
+            return
+        assert issue.branch is not None
+        if number not in self.github.branch_pulls(issue.repo, issue.branch):
+            raise self._hold_linear_branch(
+                issue, f"{issue.key} PR #{number} is not on its gitBranchName {issue.branch!r}"
+            )
+
+    def _sync_linear_branches(
+        self, candidates: Sequence[_Candidate], repos: Collection[str], paused: bool, now: float
+    ) -> None:
+        listed = {(c.ref.repo, c.ref.key) for c in candidates}
+        with self.queue.connect() as connection:
+            paused_natural = {
+                (str(repo), str(ticket)): str(detail) for repo, ticket, detail in connection.execute(
+                    "SELECT repo, ticket_id, detail FROM needs_attention WHERE reason = ?", (LINEAR_BRANCH_INVALID,)
+                )
+                if paused and (repo, ticket) not in listed
+            }
+            flags = paused_natural | self._linear_branch_holds
+            attention.sync(
+                connection, (LINEAR_BRANCH_INVALID,), repos,
+                {(*key, LINEAR_BRANCH_INVALID): detail for key, detail in flags.items()}, now,
             )
 
     # -- intake template (#204) ------------------------------------------------------
@@ -3433,6 +3513,7 @@ class Feeder:
         evidence = self._split_evidence(candidate, row)
         if evidence is not None:
             raise _SplitParent(evidence)
+        self._check_linear_branch(issue)
         shared = candidate.project.shared_repo
         owned = self._owned(issue)
         branch = row["branch"] or (owned and owned.active and owned.branch) or self._branch_for(issue)
@@ -3456,6 +3537,7 @@ class Feeder:
             if pull != "open":
                 self._set_state(candidate, "closed", error=f"PR #{number} is {pull}")
                 return None
+            self._check_linear_pull(issue, number)
             branch_found = True
             if shared:
                 self._refuse_marker(issue, self.github.pull_owner_facts(repo, number)[1])
@@ -3468,6 +3550,7 @@ class Feeder:
         else:
             number = self._reusable_pull(candidate, row, branch)
             if number is not None:
+                self._check_linear_pull(issue, number)
                 wait = holds.collision(candidate.ref, candidate.lines, (github_ref(repo, number),))
                 if wait is not None:
                     raise _Held(wait, number)

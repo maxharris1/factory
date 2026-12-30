@@ -129,9 +129,15 @@ if every filed part is done ([close tests](../tests/test_split_parent_close.py))
 
 When the [feeder](../lib/feeder/runner.py) needs a new Linear branch, it uses the
 issue's `gitBranchName` verbatim for the branch, PR head and ownership record.
-If the name is missing, invalid or names a different ticket, strict intake leaves
-the ticket in `waiting-blocked` with the reason
-([branch and retry tests](../tests/test_linear_branch_identity.py)).
+Strict intake, recovery and natural intake on a shared repo first check the issue's
+identity: it has a Linear id, its name is valid and names the ticket, and the name equals
+any branch in `feeder_items` or an active `owned_tickets` row and the head of an open PR
+the feed would reuse. A mismatch writes nothing to GitHub, Linear or the ownership record.
+It raises the `linear-branch-invalid` attention flag until a later poll finds it fixed,
+and strict intake and recovery leave the ticket in `waiting-blocked` with the reason. A
+feed whose go was already posted stays `feeding`, so its path holds last. Fed, done and
+closed rows are not checked
+([identity tests](../tests/test_linear_branch_identity.py)).
 
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against
