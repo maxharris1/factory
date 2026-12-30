@@ -137,6 +137,15 @@ in separate calls, so a failed call drops only its own state's issues from that 
 ([intake tests](../tests/test_intake_assignees.py),
 [budget test](../tests/test_linear_discovery_floor.py)).
 
+Each poll reads the issue list and blockers again. If the request budget runs out
+midway through a history, intake returns no list for that state. The client remembers
+the latest move and next history cursor for ten minutes after the last matching listing, including
+completed histories with multiple pages. It retains at most 2,048 entries in memory.
+Reuse requires the same repo, state, issue, revision, identifier, project, assignee,
+creator and first history page. A revision change during pagination stops the read.
+Only a complete history can establish who moved the issue
+([history tests](../tests/test_intake_live.py), [budget replay](../tests/test_linear_discovery_floor.py)).
+
 When the [feeder](../lib/feeder/runner.py) needs a new Linear branch, it uses the
 issue's `gitBranchName` verbatim for the branch, PR head and ownership record.
 Strict intake, recovery and natural intake on a shared repo first check the issue's
@@ -212,6 +221,20 @@ already running jobs keep their usual timeouts. Claims leave the history alone.
 A recheck can extend a fresh pin. Replacing a stale pin requires a new decision
 and preserves the earlier events
 ([lifecycle tests](../tests/test_verified_dependency_lifecycle.py)).
+
+The [feeder](../lib/feeder/runner.py) takes an optional `VerifiedPins` port: the
+enrolled consumer and blocker pairs, plus a reader for their evidence. It is empty
+by default and nothing in production fills it, so every open blocker still waits. For
+an enrolled pair, each poll reads the evidence once and uses the result in both
+blocker checks. Proof that passes clears that blocker for that consumer only, and the
+feed records the pin before it posts the brief or go. If the proof expires before
+either post, the ticket waits for new evidence. A retry also waits while any pin
+recorded for the ticket is expired or stale, even if its blocker has since finished,
+because that pin would block the claim. The feeder marks a verified feed in its row, so
+one that failed midway rechecks every blocker, even after its enrollment is gone. The
+consumer keeps its configured base and own branch: a PR on another base or a stacked
+target holds it, on every retry too, even once its blockers finish. The upstream is only read
+([intake tests](../tests/test_verified_dependency_lifecycle.py)).
 
 The offline [correction helper](../lib/correction_input.py) is disabled by default.
 It requires private operator authorization and a successful decision for the same

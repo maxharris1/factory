@@ -68,6 +68,7 @@ _COLUMNS = (
     ("split_origin", "TEXT"),
     ("split_origin_at", "REAL"),
     ("ticket_type", "TEXT"),
+    ("verified_feed", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 

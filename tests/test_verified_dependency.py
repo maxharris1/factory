@@ -523,11 +523,16 @@ def test_ac3_not_wired_live():
         return {path for path, text in texts.items() if any(name in text for name in names)}
 
     evaluators = ("evaluate_blocker_waits", "evaluate_verified_dependency", "verify_review_target")
-    assert mentions("verified_review_heads", *evaluators) == {"lib/feeder_gates.py", "lib/verified_dependency.py"}
+    assert mentions("verified_review_heads", *evaluators) == {
+        "lib/feeder/runner.py", "lib/feeder_gates.py", "lib/verified_dependency.py",
+    }
     assert mentions("verified_dependency") == {
         "lib/correction_input.py",
+        "lib/feeder/runner.py",
         "lib/feeder_gates.py",
         "lib/queue.py",
         "lib/verified_dependency.py",
     }
     assert mentions("factory_review_evidence") == {"lib/queue.py"}
+    assert mentions("VerifiedPins") == {"lib/feeder/runner.py"}
+    assert mentions("verified_pins=") == set()
