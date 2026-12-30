@@ -54,6 +54,7 @@ _SPLIT_DEPENDS = re.compile(
 )
 _SPLIT_CRITERION = re.compile(r"ac-[1-9][0-9]*:.*\w", re.IGNORECASE)
 _SPLIT_REQUIRES = re.compile(r"(?:[-*+]\s+)?(?:\*\*|__)?requires(?:\*\*|__)?\s*:", re.IGNORECASE)
+_MARKDOWN_ACTIVE = re.compile(r"[\\`*_\[\]<>&#~]")
 _T = TypeVar("_T")
 
 
@@ -1142,6 +1143,144 @@ def render_linear_child_body(
         if parsed != expected:
             raise ValueError(f"body {name} parses as {parsed!r}, expected {expected!r}")
     return body
+
+
+def _backticks(text: str, minimum: int) -> str:
+    return "`" * max(minimum, 1 + max(map(len, re.findall("`+", text)), default=0))
+
+
+def _text(value: str) -> str:
+    return _MARKDOWN_ACTIVE.sub(r"\\\g<0>", " ".join(value.split()))
+
+
+def _code(value: str) -> str:
+    value = re.sub(r"[\r\n]+", " ", value)
+    ticks = _backticks(value, 1)
+    # CommonMark strips one space from each end, and a backtick there would join the delimiter.
+    pad = " " if not value or value[0] in "` " or value[-1] in "` " else ""
+    return f"{ticks}{pad}{value}{pad}{ticks}"
+
+
+def _code_or_none(value: str | None) -> str:
+    return "none" if value is None else _code(value)
+
+
+def _codes(values: Iterable[str]) -> str:
+    return ", ".join(map(_code, values))
+
+
+def _field_lines(fields: Iterable[tuple[str, Iterable[str]]]) -> list[str]:
+    return [f"- {label}: {text}" for label, values in fields if (text := _codes(values))]
+
+
+def _preview_child_lines(child: LinearChildSpec) -> list[str]:
+    fence = _backticks(child.body, 3)
+    return [
+        "",
+        f"#### {child.order}. {_text(child.part_id)}: {_text(child.title)}",
+        f"- Risk: {child.risk}; estimate: {child.estimate}",
+        f"- Project: {_code_or_none(child.project_id)}; team: {_code_or_none(child.team_id)}; "
+        f"assignee: {_code_or_none(child.assignee_id)}; target branch: {_code_or_none(child.target_branch)}",
+        *_field_lines(
+            (
+                ("Labels", child.labels),
+                ("Touches", child.touches),
+                ("Out of scope", child.out_of_scope),
+                ("Requires", child.requires),
+                ("Design refs", child.design_refs),
+                ("Journeys", map(_journey_token, child.journeys)),
+                ("Requirement IDs", child.requirement_ids),
+                ("Proofs", child.proofs),
+                ("Blocked by parts", child.blocked_by_parts),
+                ("External blockers", child.external_blockers),
+            )
+        ),
+        "",
+        f"{fence}markdown",
+        child.body.removesuffix("\n"),
+        fence,
+    ]
+
+
+def _preview_proposal_lines(proposal: LinearSplitProposal) -> list[str]:
+    deferred = _codes(proposal.coverage.deferred)
+    lines = [
+        "## Proposal",
+        f"- Fingerprint: {_code(proposal.fingerprint)}",
+        f"- Over size: {_text(proposal.over_size_summary)}",
+        f"- Split depth: source {proposal.source_split_depth}, children {proposal.child_split_depth}, "
+        f"limit {proposal.split_max_depth}",
+        f"- Coverage: passes; deferred: {deferred}" if deferred else "- Coverage: passes",
+        "",
+        "### Native blocker edges",
+        *(
+            f"- {_code_or_none(edge.blocker_part_id or edge.blocker_issue_key)} blocks {_code(edge.blocked_part_id)}"
+            for edge in proposal.blocker_edges
+        ),
+    ]
+    if not proposal.blocker_edges:
+        lines.append("- none")
+    lines += ["", "### Children"]
+    for child in proposal.children:
+        lines += _preview_child_lines(child)
+    return lines
+
+
+def _preview_rejection_lines(defects: Iterable[SplitDefect], coverage: CoverageReport | None) -> list[str]:
+    lines = ["## Rejected", "", "### Defects"]
+    for defect in defects:
+        where = ", ".join(
+            f"{name} {_code(value)}" for name, value in (("part", defect.part_id), ("field", defect.field)) if value
+        )
+        lines.append(f"- {_code(defect.code)}{f' ({where})' if where else ''}: {_text(defect.message)}")
+    lines += ["", "### Coverage gaps"]
+    if coverage is None:
+        return [*lines, "Coverage was not checked."]
+    if coverage.ok:
+        lines.append("- none")
+    lines += _field_lines((("Missing", coverage.missing),))
+    if coverage.downgraded:
+        dropped = (f"{_code(outcome)} (dropped: {_codes(proofs)})" for outcome, proofs in coverage.downgraded)
+        lines.append(f"- Downgraded: {'; '.join(dropped)}")
+    return [
+        *lines,
+        *_field_lines(
+            (
+                ("Unassigned", coverage.unassigned),
+                ("Unknown", coverage.unknown),
+                ("Invalid deferrals", coverage.invalid_deferrals),
+                ("Deferred", coverage.deferred),
+            )
+        ),
+    ]
+
+
+def render_private_preview(result: LinearSplitPreviewResult) -> str:
+    if not isinstance(result, LinearSplitPreviewResult):
+        raise TypeError(f"result must be a LinearSplitPreviewResult, got {type(result).__name__}")
+    binding = result.binding
+    estimate, deletions = ("none" if count is None else count for count in (binding.estimate, binding.deletions))
+    lines = [
+        f"# Private Linear split preview: {_text(binding.identifier)}",
+        "",
+        "Private, read-only preview. Nothing was written to Linear.",
+        f"Decision state: `{result.decision_state}`. Max decides; no child issue is created automatically.",
+        "",
+        "## Source binding",
+        f"- Repo: {_text(binding.repo)}",
+        f"- Issue: {_text(binding.identifier)} ({_code(binding.issue_id)}), updated {_text(binding.updated_at)}",
+        f"- Description sha256: {_code(binding.description_sha256)}",
+        f"- Intent revision: {_code(binding.intent_revision)}",
+        f"- Plan comment: {_code(binding.plan_comment_id)}, sha256 {_code(binding.plan_sha256)}",
+        f"- Plan estimate: {estimate}, deletions: {deletions}",
+        "",
+        *(
+            _preview_rejection_lines(result.defects, result.coverage)
+            if result.proposal is None
+            else _preview_proposal_lines(result.proposal)
+        ),
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def _checked_attr(owner: object, name: str, check: Callable[[Any, str], _T]) -> _T:
