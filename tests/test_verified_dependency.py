@@ -12,10 +12,14 @@ from lib.verified_dependency import (
     PullRequestSnapshot,
     ReadEnvelope,
     ReasonCode,
+    ReviewRecord,
+    ReviewsSnapshot,
     TrackerStateSnapshot,
     TrustedReviewStateMapping,
+    VerifiedDependencyEvidence,
     VerifiedDependencyPolicy,
     VerifiedDependencyResult,
+    evaluate_verified_dependency,
     verify_review_target,
 )
 
@@ -98,7 +102,7 @@ for mapping in (
 ):
     REJECTIONS.append(("untrusted-state-mapping", replace(POLICY, state_mapping=mapping), TRACKER, PR))
 
-for reason, read in (
+BAD_READS = (
     ("provider-unavailable", replace(READ, available=False)),
     ("incomplete-read", replace(READ, complete=False)),
     ("incomplete-read", replace(READ, error="partial")),
@@ -107,7 +111,8 @@ for reason, read in (
     ("stale-read", ReadEnvelope(read_at=NOW + 1)),
     ("stale-read", ReadEnvelope(read_at=NOW - 301)),
     ("stale-read", ReadEnvelope(read_at=float("nan"))),
-):
+)
+for reason, read in BAD_READS:
     REJECTIONS.append((reason, POLICY, replace(TRACKER, read=read), PR))
     REJECTIONS.append((reason, POLICY, TRACKER, replace(PR, read=read, updated_at=None)))
 
@@ -133,7 +138,7 @@ def test_ac1_private_reason_is_redacted():
 
 
 def test_ac1_reason_codes_closed():
-    assert REASON_CODES == frozenset(get_args(ReasonCode)) == {row[0] for row in REJECTIONS}
+    assert REASON_CODES == frozenset(get_args(ReasonCode)) == {row[0] for row in REJECTIONS + REVIEW_REJECTIONS}
 
 
 def test_ac1_module_is_pure():
@@ -141,3 +146,112 @@ def test_ac1_module_is_pure():
     imports = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imports.update(node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom))
     assert imports <= {"__future__", "re", "dataclasses", "math", "typing", "lib.feeder_gates", "lib.redact"}
+
+
+REVIEW_PR = replace(PR, author="author", writers=frozenset({"writer"}), writer_families=frozenset({"build-family"}))
+APPROVAL = ReviewRecord("reviewer", "APPROVED", PR.head_sha, PR.base_sha, NOW - 15, "review-family", trusted=True)
+BLOCK = replace(APPROVAL, state="CHANGES_REQUESTED", reviewer="other", submitted_at=NOW - 30)
+DISMISSAL = replace(BLOCK, state="DISMISSED", submitted_at=NOW - 12)
+
+
+def evidence(*reviews, pr=REVIEW_PR, read=READ):
+    return VerifiedDependencyEvidence(TRACKER, pr, ReviewsSnapshot(reviews, read))
+
+
+@pytest.mark.parametrize("reviews", [
+    (APPROVAL,),
+    (APPROVAL, replace(BLOCK, reviewer="Reviewer")),
+    (BLOCK, DISMISSAL, APPROVAL),
+    (replace(APPROVAL, reviewer="author"), APPROVAL),
+    (APPROVAL, replace(DISMISSAL, reviewer="reviewer", state="COMMENTED")),
+])
+def test_ac2_accepts_independent_trusted_approval_at_current_revision(reviews):
+    result = evaluate_verified_dependency(POLICY, evidence(*reviews), now=NOW)
+    assert result.satisfied and result == verify_review_target(POLICY, TRACKER, REVIEW_PR, now=NOW)
+
+
+@pytest.mark.parametrize("policy,tracker,reason", [
+    (VerifiedDependencyPolicy(POLICY.dependency), TRACKER, "mode-not-selected"),
+    (replace(POLICY, authorized=False), TRACKER, "unauthorized-mode"),
+    (POLICY, replace(TRACKER, state_name="In Progress", state_id="working"), "generic-started-state"),
+])
+def test_ac2_calls_verify_review_target(policy, tracker, reason):
+    result = evaluate_verified_dependency(policy, VerifiedDependencyEvidence(tracker, REVIEW_PR), now=NOW)
+    assert result == verify_review_target(policy, tracker, REVIEW_PR, now=NOW)
+    assert not result.satisfied and result.reason_code == reason
+
+
+TIED_BLOCK = replace(BLOCK, reviewer="REVIEWER", submitted_at=APPROVAL.submitted_at)
+
+
+@pytest.mark.parametrize("submitted_at", [989.0, 990.0])
+def test_ac2_approval_through_read_time_clears_changes(submitted_at):
+    approval = replace(APPROVAL, submitted_at=submitted_at)
+    assert evaluate_verified_dependency(POLICY, evidence(TIED_BLOCK, approval), now=NOW).satisfied
+
+
+@pytest.mark.parametrize("submitted_at", [991.0, 1001.0])
+@pytest.mark.parametrize("prior,decision", [
+    ((), APPROVAL),
+    ((TIED_BLOCK,), APPROVAL),
+    ((APPROVAL, BLOCK), DISMISSAL),
+])
+def test_ac2_rejects_decision_after_read_time(prior, decision, submitted_at):
+    snapshot = evidence(*prior, replace(decision, submitted_at=submitted_at))
+    result = evaluate_verified_dependency(POLICY, snapshot, now=NOW)
+    assert not result.satisfied and result.reason_code == "stale-read"
+    assert result.private_reason
+
+
+REVIEW_REJECTIONS = [
+    ("self-review", evidence(replace(APPROVAL, reviewer="author"))),
+    ("self-review", evidence(replace(APPROVAL, reviewer="Author"))),
+    ("self-review", evidence(replace(APPROVAL, reviewer="WRITER"))),
+    ("self-review", evidence(replace(APPROVAL, reviewer_family="Build-Family"))),
+    ("self-review", evidence(replace(APPROVAL, reviewer_family=None))),
+    ("self-review", evidence(replace(APPROVAL, reviewer_family=" "))),
+    ("changes-requested", evidence(APPROVAL, BLOCK)),
+    ("changes-requested", evidence(APPROVAL, replace(BLOCK, head_sha="c" * 40))),
+    ("changes-requested", evidence(APPROVAL, replace(BLOCK, trusted=False))),
+    ("changes-requested", evidence(APPROVAL, BLOCK, replace(DISMISSAL, state="COMMENTED"))),
+    ("changes-requested", evidence(replace(TIED_BLOCK, submitted_at=NOW - 11), APPROVAL)),
+    ("changes-requested", evidence(APPROVAL, TIED_BLOCK)),
+    ("changes-requested", evidence(TIED_BLOCK, APPROVAL)),
+    ("stale-evidence", evidence(replace(APPROVAL, head_sha="c" * 40))),
+    ("stale-evidence", evidence(replace(APPROVAL, base_sha="c" * 40))),
+    ("stale-evidence", evidence(replace(APPROVAL, base_sha=None))),
+    ("missing-approval", evidence()),
+    ("missing-approval", evidence(ReviewRecord("other", "APPROVED", PR.head_sha, PR.base_sha, NOW - 15, "fam"))),
+    ("missing-approval", evidence(replace(APPROVAL, trusted=1))),
+    ("missing-approval", evidence(replace(APPROVAL, state="COMMENTED"))),
+    ("missing-approval", evidence(APPROVAL, replace(DISMISSAL, reviewer="reviewer"))),
+    ("provider-unavailable", VerifiedDependencyEvidence(TRACKER, REVIEW_PR)),
+    ("incomplete-read", evidence(APPROVAL, pr=replace(REVIEW_PR, author=None))),
+    ("incomplete-read", evidence(APPROVAL, pr=replace(REVIEW_PR, author=" "))),
+    ("incomplete-read", evidence(APPROVAL, pr=replace(REVIEW_PR, writer_families=frozenset()))),
+    ("incomplete-read", evidence(APPROVAL, pr=replace(REVIEW_PR, writer_families=frozenset({" "})))),
+    ("incomplete-read", evidence(replace(APPROVAL, submitted_at=None))),
+    ("incomplete-read", evidence(APPROVAL, replace(BLOCK, submitted_at=float("nan")))),
+    ("incomplete-read", evidence(replace(APPROVAL, reviewer=" "))),
+    ("stale-read", evidence(APPROVAL, read=ReadEnvelope(read_at=NOW - 21))),
+    *((reason, evidence(APPROVAL, read=read, pr=replace(REVIEW_PR, updated_at=None))) for reason, read in BAD_READS),
+]
+
+
+@pytest.mark.parametrize("reason,snapshot", REVIEW_REJECTIONS)
+def test_ac2_rejects(reason, snapshot):
+    result = evaluate_verified_dependency(POLICY, snapshot, now=NOW)
+    assert not result.satisfied and result.reason_code == reason
+    assert result.private_reason
+    assert result.source_sha is result.base_sha is result.pr_number is None
+
+
+def test_ac2_private_reason_is_redacted():
+    login = "ghp_" + "x" * 36
+    error = f"provider detail {login} https://example.org/path reader@example.org"
+    for snapshot in (
+        evidence(APPROVAL, read=replace(READ, error=error)),
+        evidence(APPROVAL, replace(BLOCK, reviewer=login)),
+    ):
+        result = evaluate_verified_dependency(POLICY, snapshot, now=NOW)
+        assert result.private_reason and all(word not in result.private_reason for word in error.split())

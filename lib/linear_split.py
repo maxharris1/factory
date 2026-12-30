@@ -5,12 +5,12 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypeVar
 
-from lib.load import is_strict_int
-from lib.split_coverage import Deferral
+from lib.split_coverage import Claim, Deferral
 
 if TYPE_CHECKING:
     from lib.factory_md import FactoryConfig
     from lib.initiative_requirements import Initiative
+    from lib.journeys import Journey
     from lib.orch_yml import Project
 
 SCHEMA_VERSION = 1
@@ -18,6 +18,8 @@ DECISION_STATE = "waiting-max-size"
 
 AncestryKind = Literal["split", "followup"]
 _ANCESTRY_KINDS = frozenset(("split", "followup"))
+Risk = Literal["low", "high"]
+_RISKS = frozenset(("low", "high"))
 _T = TypeVar("_T")
 
 
@@ -25,16 +27,25 @@ def _nonempty(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _require_nonempty(value: object, name: str) -> str:
+def _require_str(value: object, name: str) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{name} must be a str, got {type(value).__name__}")
-    if not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
     return value
 
 
+def _require_nonempty(value: object, name: str) -> str:
+    text = _require_str(value, name)
+    if not text.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return text
+
+
+def _optional_nonempty(value: object, name: str) -> str | None:
+    return None if value is None else _require_nonempty(value, name)
+
+
 def _require_int(value: object, name: str, *, minimum: int = 0) -> int:
-    if not is_strict_int(value) or not isinstance(value, int):
+    if type(value) is not int:
         raise TypeError(f"{name} must be an int, got {type(value).__name__}")
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
@@ -49,6 +60,14 @@ def _freeze_tuple(values: Iterable[_T], name: str) -> tuple[_T, ...]:
     return tuple(values)
 
 
+def _freeze_items(values: Iterable[_T], name: str, item_type: type[_T]) -> tuple[_T, ...]:
+    items = _freeze_tuple(values, name)
+    for item in items:
+        if not isinstance(item, item_type):
+            raise TypeError(f"{name} items must be {item_type.__name__}, got {type(item).__name__}")
+    return items
+
+
 def _freeze_ancestry(
     mapping: Mapping[str, Iterable[LinearAncestryEdge]],
 ) -> MappingProxyType[str, tuple[LinearAncestryEdge, ...]]:
@@ -57,13 +76,7 @@ def _freeze_ancestry(
     frozen: dict[str, tuple[LinearAncestryEdge, ...]] = {}
     for key, raw_edges in mapping.items():
         _require_nonempty(key, "ancestry key")
-        edges = _freeze_tuple(raw_edges, f"ancestry[{key!r}]")
-        for edge in edges:
-            if not isinstance(edge, LinearAncestryEdge):
-                raise TypeError(
-                    f"ancestry[{key!r}] items must be LinearAncestryEdge, got {type(edge).__name__}"
-                )
-        frozen[key] = edges
+        frozen[key] = _freeze_items(raw_edges, f"ancestry[{key!r}]", LinearAncestryEdge)
     return MappingProxyType(frozen)
 
 
@@ -132,11 +145,7 @@ class LinearSplitTarget:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ancestry", _freeze_ancestry(self.ancestry))
-        frozen_deferrals = _freeze_tuple(self.deferrals, "deferrals")
-        for item in frozen_deferrals:
-            if not isinstance(item, Deferral):
-                raise TypeError(f"deferrals items must be Deferral, got {type(item).__name__}")
-        object.__setattr__(self, "deferrals", frozen_deferrals)
+        object.__setattr__(self, "deferrals", _freeze_items(self.deferrals, "deferrals", Deferral))
 
 
 @dataclass(frozen=True)
@@ -152,9 +161,104 @@ class NativeBlockerEdge:
             raise TypeError(f"relation_type must be a str, got {type(self.relation_type).__name__}")
         if self.relation_type != "blocks":
             raise ValueError(f"relation_type must be 'blocks', got {self.relation_type!r}")
-        if self.blocker_part_id is not None:
-            _require_nonempty(self.blocker_part_id, "blocker_part_id")
-        if self.blocker_issue_key is not None:
-            _require_nonempty(self.blocker_issue_key, "blocker_issue_key")
+        _optional_nonempty(self.blocker_part_id, "blocker_part_id")
+        _optional_nonempty(self.blocker_issue_key, "blocker_issue_key")
         if (self.blocker_part_id is None) == (self.blocker_issue_key is None):
             raise ValueError("exactly one of blocker_part_id or blocker_issue_key must be set")
+
+
+@dataclass(frozen=True)
+class LinearChildSpec:
+    order: int
+    part_id: str
+    source_part_index: int
+    title: str
+    body: str
+    risk: Risk
+    estimate: int
+    project_id: str | None
+    team_id: str | None
+    assignee_id: str | None
+    target_branch: str | None
+    labels: tuple[str, ...] = ()
+    touches: tuple[str, ...] = ()
+    out_of_scope: tuple[str, ...] = ()
+    requires: tuple[str, ...] = ()
+    design_refs: tuple[str, ...] = ()
+    journeys: tuple[Journey, ...] = ()
+    claims: tuple[Claim, ...] = ()
+    requirement_ids: tuple[str, ...] = ()
+    proofs: tuple[str, ...] = ()
+    blocked_by_parts: tuple[str, ...] = ()
+    external_blockers: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_int(self.order, "order", minimum=1)
+        _require_nonempty(self.part_id, "part_id")
+        _require_int(self.source_part_index, "source_part_index", minimum=1)
+        _require_nonempty(self.title, "title")
+        _require_str(self.body, "body")
+        if _require_str(self.risk, "risk") not in _RISKS:
+            raise ValueError(f"risk must be one of {sorted(_RISKS)}, got {self.risk!r}")
+        _require_int(self.estimate, "estimate")
+        for name in ("project_id", "team_id", "assignee_id", "target_branch"):
+            _optional_nonempty(getattr(self, name), name)
+        for name in (
+            "labels",
+            "touches",
+            "out_of_scope",
+            "requires",
+            "design_refs",
+            "requirement_ids",
+            "proofs",
+            "blocked_by_parts",
+            "external_blockers",
+        ):
+            object.__setattr__(self, name, _freeze_items(getattr(self, name), name, str))
+        object.__setattr__(self, "journeys", _freeze_tuple(self.journeys, "journeys"))
+        object.__setattr__(self, "claims", _freeze_items(self.claims, "claims", Claim))
+
+
+@dataclass(frozen=True)
+class SourceRevisionBinding:
+    repo: str
+    issue_id: str
+    identifier: str
+    updated_at: str
+    description_sha256: str
+    intent_revision: str
+    plan_comment_id: str
+    plan_sha256: str
+    estimate: int | None = None
+    deletions: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in (
+            "repo",
+            "issue_id",
+            "identifier",
+            "updated_at",
+            "description_sha256",
+            "intent_revision",
+            "plan_comment_id",
+            "plan_sha256",
+        ):
+            _require_str(getattr(self, name), name)
+        if self.estimate is not None:
+            _require_int(self.estimate, "estimate")
+        if self.deletions is not None:
+            _require_int(self.deletions, "deletions")
+
+
+@dataclass(frozen=True)
+class SplitDefect:
+    code: str
+    message: str
+    part_id: str | None = None
+    field: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_nonempty(self.code, "code")
+        _require_nonempty(self.message, "message")
+        _optional_nonempty(self.part_id, "part_id")
+        _optional_nonempty(self.field, "field")
