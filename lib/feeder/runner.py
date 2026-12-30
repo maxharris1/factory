@@ -476,6 +476,11 @@ def validate_linear_branch(branch: object, *, issue_key: str | None = None) -> s
     return None
 
 
+def _linear_id(issue: IntakeIssue) -> str | None:
+    """The id to read the issue's comments by. A blank one finds none, which would pass for no go."""
+    return issue.linear_id if issue.linear_id and issue.linear_id.strip() else None
+
+
 def _has_backlog_label(context: FactoryContext, issue: IntakeIssue) -> bool:
     backlog = context.config.follow_up_backlog_label.casefold()
     return issue.tracker == "github" and any(label.casefold() == backlog for label in issue.labels)
@@ -1851,7 +1856,7 @@ class Feeder:
     def _linear_branch_problem(self, issue: IntakeIssue) -> str | None:
         if issue.tracker != "linear":
             return None
-        if not issue.linear_id or not issue.linear_id.strip():
+        if _linear_id(issue) is None:
             return f"{issue.key} has no Linear issue id"
         if (reason := validate_linear_branch(issue.branch, issue_key=issue.key)) is not None:
             return reason
@@ -2633,7 +2638,7 @@ class Feeder:
         self, rows: Mapping[Ref, _Holder], ended: set[Ref], candidates: Sequence[_Candidate]
     ) -> _GoRecovery:
         repos = {p.repo.lower(): p.repo for p in self.config.projects}
-        linear_ids = {c.ref: c.issue.linear_id for c in candidates if c.issue.linear_id}
+        linear_ids = {c.ref: linear_id for c in candidates if (linear_id := _linear_id(c.issue)) is not None}
         accepted: dict[Ref, str] = {}
         unreadable: set[Ref] = set()
         errors = 0

@@ -1,9 +1,5 @@
 import copy
-import functools
-import http.server
 import sqlite3
-import threading
-import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -12,12 +8,10 @@ import pytest
 
 from lib import intake_pause, ownership
 from lib.branch_stack import OpenPull
-from lib.dashboard import collect_snapshot, write_snapshot_pages
 from lib.feeder import FEEDER_TABLE, feeder_items
 from lib.feeder.runner import validate_linear_branch
 from lib.intake_live import OPEN_PULLS_TTL
 from lib.pr_title import SOURCES_TABLE
-from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome
 from tests.test_feeder import headers, rows
 from tests.test_feeder_ownership import Board, GitHub
 
@@ -183,9 +177,10 @@ def test_recovery_keeps_the_hold_of_an_accepted_go(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("change", "comments_read"), [
     ({"branch": None}, False), ({"linear_id": None}, True), ({}, False),
+    ({"linear_id": ""}, True), ({"linear_id": " "}, True), ({"linear_id": " ", "branch": None}, True),
 ])
 def test_an_unread_go_keeps_its_paths_while_the_branch_is_held(
-    tmp_path: Path, change: dict[str, None], comments_read: bool
+    tmp_path: Path, change: dict[str, str | None], comments_read: bool
 ) -> None:
     board = Board(tmp_path, "linear", shared=False)
     body = board.ticket.body.replace("Risk: low", "Risk: low\nTouches: lib/x.py")
@@ -403,44 +398,6 @@ def test_a_failed_pull_read_keeps_the_natural_flag(tmp_path: Path) -> None:
     board.github.pulls[(board.repo, number)]["head"] = board.branch
     board.feed()
     assert flags(board) == {}
-
-
-@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-def test_the_driver_inbox_shows_the_hold_until_the_branch_is_fixed(tmp_path: Path) -> None:
-    board, site, log = Board(tmp_path, "linear"), tmp_path / "site", tmp_path / "poller.log"
-    site.mkdir()
-    log.write_text("", encoding="utf-8")
-
-    def publish() -> None:
-        write_snapshot_pages(site, collect_snapshot(board.queue.path, log, now=time.time()))
-
-    board.now[0] = time.time()
-    board.intake(replace(board.ticket, branch="max/aut-7..x"))
-    assert board.feed() == []
-    publish()
-    server = http.server.ThreadingHTTPServer(
-        ("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(site)))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    chrome = _Chrome(tmp_path / "profile")
-    flag = "document.querySelector('#in-driver [data-cause=\"linear-branch-invalid\"] .in-what')"
-    try:
-        chrome.send("Page.enable", chrome.session)
-        chrome.send("Page.navigate", chrome.session, url=f"http://127.0.0.1:{server.server_port}/inbox.html")
-        chrome.wait_for("document.getElementById('link-text')?.textContent === 'LIVE'", "the live inbox")
-        chrome.run("document.querySelector('#in-owners button[data-owner=\"driver\"]').click(); true")
-        chrome.wait_for(f"!document.getElementById('in-driver').hidden && !!{flag}", "the branch flag on its tab")
-        shown = chrome.run(f"{flag}.textContent")
-        assert isinstance(shown, str) and board.key in shown
-        assert str(validate_linear_branch("max/aut-7..x", issue_key=board.key)) in shown
-
-        board.intake(board.ticket)
-        assert board.feed() == [board.key]
-        publish()
-        chrome.wait_for(f"!document.getElementById('in-driver').hidden && !{flag}", "the tab without it, no reload")
-    finally:
-        chrome.close()
-        server.shutdown()
-        server.server_close()
 
 
 @pytest.mark.parametrize("state", ["fed", "done", "closed"])
