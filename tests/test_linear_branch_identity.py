@@ -6,20 +6,24 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from lib import intake_pause, ownership
 from lib.branch_stack import OpenPull
+from lib.cloud_bundle import target_branch_from_job
 from lib.feeder import FEEDER_TABLE, feeder_items
 from lib.feeder.runner import validate_linear_branch
-from lib.dispatcher import TicketRef
+from lib.dispatch.transitions import write_workflow_state
+from lib.dispatcher import Dispatcher, TicketRef
 from lib.intake_live import OPEN_PULLS_TTL, LinearIntakeClient
 from lib.orch_yml import LinearWebhookConfig
 from lib.poll.linear import LINEAR_STATES_QUERY
 from lib.poll.source import LinearBranchInvalid, LivePollSource
 from lib.poll_source import HTTPResult
 from lib.pr_title import SOURCES_TABLE
+from lib.queue import SQLiteJobQueue
 from tests import test_live_poll as live
 from tests.test_feeder import headers, rows
 from tests.test_feeder_ownership import Board, GitHub
@@ -607,6 +611,114 @@ def test_poll_source_keeps_historical_pulls_readable(branch: str | None) -> None
     assert (ticket.pr_number, ticket.git_branch_name, tracker.heads()) == ("31", None, [])
 
 
+class Poll:
+    """A trusted go on AUT-7 in Linear, read by the real source and dispatched."""
+
+    def __init__(self, root: Path, branch: str | None):
+        self.tracker = Tracker(branch)
+        self.gh = self.tracker.gh
+        self.gh.branch_pulls = []
+        self.queue = SQLiteJobQueue(root / "orch.db", clock=lambda: 10)
+        self.dispatcher = Dispatcher(
+            self.queue.path, self.queue, trusted_logins={"github": {}, "linear": {"linear:user-1": {"grok-bot"}}},
+            review_actions=Mock(), grok_delivery=Mock())
+
+    def name(self, branch: str | None) -> None:
+        assert self.tracker.issue is not None
+        self.tracker.issue["gitBranchName"] = branch
+
+    def know_pull(self, number: str, head: dict[str, object]) -> None:
+        self.gh.pull = {"state": "open", "head": head}
+        with self.queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, 'AUT-7', 'linear', 0)",
+                ("acme/widgets",))
+            connection.execute(
+                f"INSERT INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number) VALUES (?, 'AUT-7', 'AUT-7', ?)",
+                ("acme/widgets", number))
+
+    def once(self) -> dict[str, str]:
+        source = LivePollSource(
+            self.tracker.config, environ={"LINEAR_KEY": "key"}, gh_runner=self.gh, linear_transport=self.transport,
+            error_sink=self.dispatcher.record_poll_error)
+        self.dispatcher.poll_once(source)
+        with self.queue.connect() as connection:
+            return dict(connection.execute(
+                "SELECT ticket_id, detail FROM needs_attention WHERE reason = 'linear-branch-held'").fetchall())
+
+    def transport(self, url: str, headers: object, body: bytes, timeout: float) -> HTTPResult:
+        if json.loads(body)["query"].startswith("query FactoryPoll"):
+            return live.linear_transport_for(self.tracker.issue or {})(url, headers, body, timeout)
+        return self.tracker.answer(url, headers, body, timeout)
+
+    def handled(self) -> list[str]:
+        with self.queue.connect() as connection:
+            return [row[0] for row in connection.execute("SELECT comment_id FROM handled_comments")]
+
+    def target(self) -> tuple[str, str | None]:
+        """Where a cloud build pushes, and its pull request."""
+        job = self.queue.claim("claude")
+        assert job is not None and job.request.action == "build" and self.queue.claim("claude") is None
+        factory = self.tracker.source._factory(self.tracker.project)
+        return target_branch_from_job(job, factory), json.loads(job.request.detail or "{}")["pr_number"]
+
+
+@pytest.mark.parametrize("branch", INVALID)
+def test_a_go_waits_until_linear_names_a_usable_branch(tmp_path: Path, branch: str | None) -> None:
+    poll = Poll(tmp_path, branch)
+
+    for _ in range(2):
+        assert poll.once() == {"AUT-7": validate_linear_branch(branch, issue_key="AUT-7")}
+        assert not poll.queue.outstanding() and not poll.handled()
+
+    poll.name(NATIVE)
+    assert poll.once() == {} and poll.target() == (NATIVE, None)
+
+
+def test_a_failed_build_is_not_retried_without_a_usable_branch(tmp_path: Path) -> None:
+    poll = Poll(tmp_path, NATIVE)
+    assert poll.once() == {} and poll.target() == (NATIVE, None)
+    with poll.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'failed'")
+
+    poll.name("Max/AUT-7..x")
+    assert list(poll.once()) == ["AUT-7"] and poll.queue.claim("claude") is None
+
+    poll.name(NATIVE)
+    assert poll.once() == {} and poll.target() == (NATIVE, None)
+
+
+def test_a_held_ticket_that_ends_drops_its_flag(tmp_path: Path) -> None:
+    poll = Poll(tmp_path, None)
+    assert list(poll.once()) == ["AUT-7"]
+    with poll.queue.connect() as connection:
+        write_workflow_state(connection, "acme/widgets", "AUT-7", "abandoned", source="test", at=10.0)
+    assert poll.once() == {}
+
+
+@pytest.mark.parametrize("branch", ["feature/manually-imported", None, "Max/AUT-7..x", OTHER])
+def test_a_go_on_a_known_pull_request_stays_on_its_branch(tmp_path: Path, branch: str | None) -> None:
+    poll = Poll(tmp_path, branch)
+    poll.know_pull("22", {"ref": "feature/manually-imported"})
+    assert poll.once() == {} and poll.target() == ("feature/manually-imported", "22")
+
+
+def test_a_pull_request_from_a_fork_gives_no_branch(tmp_path: Path) -> None:
+    poll = Poll(tmp_path, None)
+    poll.know_pull("22", {"ref": "patch-1", "repo": {"full_name": "someone/widgets"}})
+    assert list(poll.once()) == ["AUT-7"] and poll.queue.claim("claude") is None
+
+
+def test_a_fresh_read_keeps_the_pull_request_the_poll_found() -> None:
+    tracker = Tracker("feature/manually-imported")
+    tracker.gh.pull = {"state": "open", "head": {"ref": "feature/manually-imported"}}
+    ref = TicketRef("acme/widgets", "AUT-7", "linear")
+    (polled,) = tracker.source.tracked_tickets((replace(ref, pr_number="22"),))
+    fresh = tracker.source.fresh_ticket(ref)
+    assert fresh is not None and (fresh.pr_number, fresh.git_branch_name) == (polled.pr_number, polled.git_branch_name)
+    assert (fresh.pr_number, fresh.git_branch_name) == ("22", "feature/manually-imported")
+
+
 def live_intake(board: Board, branch: str | None) -> dict[str, Any]:
     ticket = board.ticket
     node = {
@@ -706,6 +818,28 @@ def test_no_pr_takeover_refuses_a_stale_branch(desk: Desk) -> None:
     assert desk.rows() == before and desk.standin.writes == []
     assert desk.run("takeover", REPO, "AUT-7", "--pr", "none") == 0
     assert desk.rows()["AUT-7"].branch == NATIVE and desk.standin.writes == []
+
+
+@pytest.mark.parametrize("branch", [OTHER, NATIVE])
+@pytest.mark.parametrize("argv", [(), ("--pr", "none"), ("--pr", "1")])
+def test_takeover_refuses_another_recorded_linear_issue(desk: Desk, branch: str, argv: tuple[str, ...]) -> None:
+    if argv == ("--pr", "1"):
+        desk.pull(NATIVE)
+    desk.put("AUT-7", "owned", ticket_id="AUT-7", branch=branch, linear_id="different")
+    desk.job("AUT-7")
+    before, found = desk.rows(), desk.standin.linear["AUT-7"].id
+    assert desk.run("takeover", REPO, "AUT-7", *argv) == 1
+    assert desk.err == f"orch ownership takeover: AUT-7 is Linear issue {found!r}, not the recorded 'different'\n"
+    assert (desk.rows(), desk.job_states(), desk.standin.writes) == (before, ["queued"], [])
+
+
+def test_takeover_of_the_recorded_linear_issue_begins_on_the_current_branch(desk: Desk) -> None:
+    found = desk.standin.linear["AUT-7"].id
+    desk.put("AUT-7", "owned", ticket_id="AUT-7", branch=OTHER, linear_id=found)
+    desk.job("AUT-7")
+    assert desk.run("takeover", REPO, "AUT-7", "--pr", "none") == 0
+    row = desk.rows()["AUT-7"]
+    assert (row.branch, row.linear_id, desk.job_states()) == (NATIVE, found, ["cancelled"])
 
 
 @pytest.mark.parametrize("pull", [False, True])

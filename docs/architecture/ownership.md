@@ -93,9 +93,10 @@ that names no issue, a person has to post those.
 
 For a Linear ticket, `seed` and `takeover` first read the issue from Linear and refuse one
 that is missing, is in another project, or has a `gitBranchName` that is missing, malformed
-or names another ticket. With no pull request, they also refuse a name that differs from the
-recorded branch; `takeover --pr none` begins on the current one. `seed` lists a refused
-ticket as `undecided`, and `--keep` does not change that
+or names another ticket. They refuse a ticket whose record names another Linear issue too.
+With no pull request, they also refuse a name that differs from the recorded branch;
+`takeover --pr none` begins on the current one. `seed` lists a refused ticket as
+`undecided`, and `--keep` does not change that
 ([tests](../../tests/test_linear_branch_identity.py)).
 
 ## What is checked

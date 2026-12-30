@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from lib import (
+    attention,
     device_sync,
     job_detail,
     lane_limit,
@@ -1265,6 +1266,11 @@ class JobsMixin:
             paused = lane_limit.paused_through(connection, now, serving)
             held = held_repos(connection)
             blocked = ownership.Blocked(connection)
+            branchless = {
+                tuple(row) for row in connection.execute(
+                    "SELECT repo, ticket_id FROM needs_attention WHERE reason = ?", (attention.LINEAR_BRANCH_HELD,)
+                )
+            }
         backed_off = self._backed_off_through()
         outstanding = self.queue.outstanding()
         queued = {job.id: job.request.recipient for job in outstanding if job.state == "queued"}
@@ -1323,7 +1329,9 @@ class JobsMixin:
                     self._note_timeout_held(job, now)
         for job in self.queue.unhandled_failures():
             # A held repo's failed job waits for the update: its retry could not start.
-            if job.request.repo.lower() not in held and not blocked(job.request.repo, job.request.ticket_id):
+            # One of a ticket with no usable branch waits for the name.
+            key = (job.request.repo.lower(), job.request.ticket_id)
+            if key[0] not in held and key not in branchless and not blocked(*key):
                 self._t6(job)
         self._ensure_all_stuck_wakes()
         self._deliver_grok_jobs(deferred_grok_jobs)

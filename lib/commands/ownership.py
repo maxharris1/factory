@@ -304,6 +304,8 @@ class Desk:
             raise _Refused(f"{issue} is not assigned to anyone this Factory works for; assign it first")
         with closing(self.queue.connect()) as connection:
             before = ownership.by_issue(connection, project.repo, issue)
+        if before is not None and before.linear_id not in (None, linear_id):
+            raise _Refused(f"{issue} is Linear issue {linear_id!r}, not the recorded {before.linear_id!r}")
         branch, number = self._pull(project, issue, current, before, chosen)
         if project.linear_project_ids and number is None and branch != current:
             raise _Refused(f"{_stale(issue, current, branch)}; to begin on the current one, add --pr none")

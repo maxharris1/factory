@@ -151,6 +151,12 @@ whose go was already posted, or whose go cannot be read, keeps its `feeding` or 
 state, so its path holds last. Fed, done and closed rows are not checked
 ([identity tests](../tests/test_linear_branch_identity.py)).
 
+The [poll source](../lib/poll/source.py) gives a tracked Linear ticket the branch of its
+pull request, or with none the valid `gitBranchName`. When there is neither, the
+[dispatcher](../lib/dispatch/comments.py) leaves the ticket's comments unhandled, starts
+and retries no job for it, and raises `linear-branch-held` with the reason until a later
+poll finds a branch ([identity tests](../tests/test_linear_branch_identity.py)).
+
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against
 every recorded descendant, in either admission order

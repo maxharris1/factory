@@ -1787,7 +1787,7 @@ def test_linear_request_hard_cap_is_retryable() -> None:
     assert calls == limit
 
 
-TRACKED_REFS = tuple(f"AUT-{index:03d}" for index in range(41))
+TRACKED_REFS = tuple(f"AUT-{index:03d}" for index in range(100, 141))
 
 
 @pytest.mark.parametrize(
@@ -2053,9 +2053,9 @@ def test_tracked_linear_refs_progress_across_poller_restarts(
     bound = math.ceil(len(TRACKED_REFS) / per_window) + 1
     first_reads = {ticket: windows.first_window_reading(ticket) for ticket in TRACKED_REFS}
     assert all(first is not None and first < bound for first in first_reads.values())
-    assert first_reads["AUT-040"] is not None
-    assert "AUT-040" in windows.processed_in(first_reads["AUT-040"])
-    assert windows.jobs()["AUT-040"] == 1
+    assert first_reads["AUT-140"] is not None
+    assert "AUT-140" in windows.processed_in(first_reads["AUT-140"])
+    assert windows.jobs()["AUT-140"] == 1
     assert set(windows.jobs().values()) == {1}
     assert not windows.read_in(1) & windows.read_in(0)
 
@@ -2133,7 +2133,7 @@ def test_feeder_burst_leaves_tracked_reads_their_reserve(
 
 
 def test_low_load_feeder_keeps_discovery_budget(tmp_path: Path) -> None:
-    windows = _PollWindows(tmp_path, ("AUT-000",), feeder_reads=WINDOW_REQUESTS)
+    windows = _PollWindows(tmp_path, ("AUT-100",), feeder_reads=WINDOW_REQUESTS)
 
     windows.run(2)
 
@@ -2146,20 +2146,20 @@ def test_low_load_feeder_keeps_discovery_budget(tmp_path: Path) -> None:
 
 def test_failed_first_tracked_ref_does_not_block_the_rest(tmp_path: Path) -> None:
     windows = _PollWindows(tmp_path, TRACKED_REFS, feeder_reads=10)
-    windows.failing.add("AUT-000")
+    windows.failing.add("AUT-100")
 
     windows.run(8, restart_every=1)
 
-    assert "AUT-000" not in {ticket for _, ticket in windows.processed}
-    assert "AUT-000" not in windows.jobs()
+    assert "AUT-100" not in {ticket for _, ticket in windows.processed}
+    assert "AUT-100" not in windows.jobs()
     for window in range(8):
-        assert windows.read_in(window) - {"AUT-000"}
+        assert windows.read_in(window) - {"AUT-100"}
     assert all(windows.first_window_reading(ticket) is not None for ticket in TRACKED_REFS)
     with windows.queue.connect() as connection:
         errors = connection.execute(
-            "SELECT count(*) FROM poll_errors WHERE ticket_id = 'AUT-000'"
+            "SELECT count(*) FROM poll_errors WHERE ticket_id = 'AUT-100'"
         ).fetchone()[0]
-    assert errors == len({at for at, _, kind, subject in windows.requests if subject == "AUT-000"})
+    assert errors == len({at for at, _, kind, subject in windows.requests if subject == "AUT-100"})
 
 
 @pytest.mark.parametrize("restart", [True, False])
@@ -2182,18 +2182,18 @@ def test_mid_pass_linear_rate_limit_preserves_rotation(
     assert before == dict.fromkeys(TRACKED_REFS[:12], 1000.0)
 
     windows.window = 1
-    windows.rate_limits["AUT-012"] = limited
+    windows.rate_limits["AUT-112"] = limited
     with pytest.raises(PollCycleError, match=reason):
         windows.dispatcher.poll_once(windows.source)
     assert windows.count(1, "tracked") == 1
-    assert windows.read_in(1) == {"AUT-012"}
+    assert windows.read_in(1) == {"AUT-112"}
     assert windows.reads() == before
     with windows.queue.connect() as connection:
         errors = connection.execute("SELECT ticket_id, error FROM poll_errors").fetchall()
         streaks = connection.execute("SELECT ticket_id, count FROM poll_error_streaks").fetchall()
         deferrals = connection.execute("SELECT detail FROM poll_deferrals WHERE recorded_at = 1060").fetchone()
-    assert [tuple(row) for row in errors] == [("AUT-012", f"PollSourceError:Linear returned {reason}")]
-    assert [tuple(row) for row in streaks] == [("AUT-012", 1)]
+    assert [tuple(row) for row in errors] == [("AUT-112", f"PollSourceError:Linear returned {reason}")]
+    assert [tuple(row) for row in streaks] == [("AUT-112", 1)]
     assert "Linear rate-limit backoff deferred tracked ticket x40" in deferrals["detail"]
 
     windows.now[0] += 30
@@ -2209,7 +2209,7 @@ def test_mid_pass_linear_rate_limit_preserves_rotation(
 
 def test_linear_backoff_blocks_the_feeder_and_tracked_reads(tmp_path: Path) -> None:
     windows = _PollWindows(tmp_path, TRACKED_REFS, feeder_reads=10)
-    windows.dispatcher._record_reads({("acme/widgets", "AUT-000")}, 900.0)
+    windows.dispatcher._record_reads({("acme/widgets", "AUT-100")}, 900.0)
     windows.source._linear_backoff_until = windows.now[0] + 120
 
     with pytest.raises(PollCycleError):
@@ -2217,7 +2217,7 @@ def test_linear_backoff_blocks_the_feeder_and_tracked_reads(tmp_path: Path) -> N
 
     assert windows.requests == []
     assert windows.processed == []
-    assert windows.reads() == {"AUT-000": 900.0}
+    assert windows.reads() == {"AUT-100": 900.0}
     with windows.queue.connect() as connection:
         errors = connection.execute("SELECT repo, ticket_id, error FROM poll_errors").fetchall()
         deferrals = connection.execute("SELECT detail FROM poll_deferrals").fetchone()[0]
@@ -2232,23 +2232,23 @@ def test_linear_backoff_blocks_the_feeder_and_tracked_reads(tmp_path: Path) -> N
 
 
 def test_linear_backoff_preserves_nudged_read_until_a_ticket_failure(tmp_path: Path) -> None:
-    windows = _PollWindows(tmp_path, ("AUT-000",))
-    keys = {("acme/widgets", "AUT-000")}
+    windows = _PollWindows(tmp_path, ("AUT-100",))
+    keys = {("acme/widgets", "AUT-100")}
     windows.dispatcher._record_reads(keys, 900.0)
     windows.source._linear_backoff_until = windows.now[0] + 120
 
     windows.dispatcher.poll_nudged(windows.source, keys)
 
     assert windows.requests == []
-    assert windows.reads() == {"AUT-000": 900.0}
+    assert windows.reads() == {"AUT-100": 900.0}
     with windows.queue.connect() as connection:
         detail = connection.execute("SELECT detail FROM poll_errors").fetchone()[0]
     assert "Linear rate-limit backoff is active" in detail
 
     windows.now[0] += 120
-    windows.failing.add("AUT-000")
+    windows.failing.add("AUT-100")
     windows.dispatcher.poll_nudged(windows.source, keys)
-    assert windows.reads() == {"AUT-000": 1120.0}
+    assert windows.reads() == {"AUT-100": 1120.0}
 
 
 @pytest.mark.parametrize(

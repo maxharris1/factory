@@ -1806,7 +1806,10 @@ class LivePollSource:
             issue = self._linear_issue(ref.ticket_id, fresh=True)
             if issue is None or not _matches_linear_project(issue, project):
                 return None
-            return self._linear_ticket(project, issue, fresh=True)
+            found = self._linear_branch_pulls.get(ref.ticket_id)
+            return self._linear_ticket(
+                project, issue, fresh=True, known_pr=ref.pr_number or (None if found is None else found.number)
+            )
         if ref.tracker != "github":
             return None
         return self._github_ticket(
@@ -3210,6 +3213,9 @@ class LivePollSource:
             if (stack := self._stack(project.repo, identifier, pull)) is not None:
                 factory = replace(factory, base_branch=stack.branch)
             pull_facts = {**_pull_facts(pull, fresh=fresh), "merged": pull.get("merged") is True}
+            pull_head = _pull_branch(pull)
+            if pull_head.branch is not None and (pull_head.repo or project.repo).lower() == project.repo.lower():
+                branch = pull_head.branch
             head = _pr_head(pull, project.repo, pr_number)
             if pull_facts["merged"] and tracked:
                 self._linear_merged(
@@ -3275,6 +3281,10 @@ class LivePollSource:
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             ticket_url=_optional_string(issue.get("url")),
             git_branch_name=branch,
+            branch_fault=(
+                None if branch is not None
+                else validate_linear_branch(issue.get("gitBranchName"), issue_key=identifier)
+            ),
             pr_number=pr_number,
             brief=_brief_body(brief),
             brief_comment=brief,
