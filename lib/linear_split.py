@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from lib.split_coverage import Claim, Deferral
+from lib.split_coverage import Claim, CoverageReport, Deferral
 
 if TYPE_CHECKING:
     from lib.factory_md import FactoryConfig
@@ -78,6 +78,21 @@ def _freeze_ancestry(
         _require_nonempty(key, "ancestry key")
         frozen[key] = _freeze_items(raw_edges, f"ancestry[{key!r}]", LinearAncestryEdge)
     return MappingProxyType(frozen)
+
+
+def _to_jsonable(value: object) -> Any:
+    if value is None or type(value) in (str, bool, int):
+        return value
+    if type(value) is dict:
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError(f"JSON object keys must be str, got {type(key).__name__}")
+            result[key] = _to_jsonable(item)
+        return result
+    if type(value) in (list, tuple):
+        return [_to_jsonable(item) for item in value]
+    raise TypeError(f"value is not JSON-serializable: {type(value).__name__}")
 
 
 @dataclass(frozen=True)
@@ -248,6 +263,64 @@ class SourceRevisionBinding:
             _require_int(self.estimate, "estimate")
         if self.deletions is not None:
             _require_int(self.deletions, "deletions")
+
+
+@dataclass(frozen=True)
+class LinearSplitProposal:
+    binding: SourceRevisionBinding
+    children: tuple[LinearChildSpec, ...]
+    blocker_edges: tuple[NativeBlockerEdge, ...]
+    coverage: CoverageReport
+    fingerprint: str
+    over_size_summary: str
+    source_split_depth: int
+    child_split_depth: int
+    split_max_depth: int
+    schema_version: int = SCHEMA_VERSION
+    decision_state: str = DECISION_STATE
+    operator_decision_required: bool = True
+    auto_create: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.binding, SourceRevisionBinding):
+            raise TypeError(f"binding must be a SourceRevisionBinding, got {type(self.binding).__name__}")
+        children = _freeze_items(self.children, "children", LinearChildSpec)
+        if not children:
+            raise ValueError("children must not be empty")
+        object.__setattr__(self, "children", children)
+        object.__setattr__(
+            self,
+            "blocker_edges",
+            _freeze_items(self.blocker_edges, "blocker_edges", NativeBlockerEdge),
+        )
+        if not isinstance(self.coverage, CoverageReport):
+            raise TypeError(f"coverage must be a CoverageReport, got {type(self.coverage).__name__}")
+        _require_nonempty(self.fingerprint, "fingerprint")
+        _require_nonempty(self.over_size_summary, "over_size_summary")
+        _require_int(self.source_split_depth, "source_split_depth")
+        _require_int(self.child_split_depth, "child_split_depth")
+        _require_int(self.split_max_depth, "split_max_depth")
+        if type(self.schema_version) is not int:
+            raise TypeError(f"schema_version must be an int, got {type(self.schema_version).__name__}")
+        if self.schema_version != SCHEMA_VERSION:
+            raise ValueError(f"schema_version must be {SCHEMA_VERSION}, got {self.schema_version}")
+        if _require_str(self.decision_state, "decision_state") != DECISION_STATE:
+            raise ValueError(f"decision_state must be {DECISION_STATE!r}, got {self.decision_state!r}")
+        if type(self.operator_decision_required) is not bool:
+            raise TypeError(
+                f"operator_decision_required must be a bool, got {type(self.operator_decision_required).__name__}"
+            )
+        if self.operator_decision_required is not True:
+            raise ValueError("operator_decision_required must be True")
+        if type(self.auto_create) is not bool:
+            raise TypeError(f"auto_create must be a bool, got {type(self.auto_create).__name__}")
+        if self.auto_create is not False:
+            raise ValueError("auto_create must be False")
+
+    def to_dict(self) -> dict[str, Any]:
+        raw = asdict(self)
+        raw["coverage"]["ok"] = self.coverage.ok
+        return _to_jsonable(raw)
 
 
 @dataclass(frozen=True)
