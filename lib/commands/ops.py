@@ -18,7 +18,7 @@ import sqlite3
 import stat
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import get_args
@@ -53,7 +53,7 @@ from lib.eval_report import (
     render_qa,
 )
 from lib.config_overlay import overlay_path
-from lib.orch_yml import Approvals, load_approvals, load_orch_yml, parse_bind
+from lib.orch_yml import Approvals, approvals as config_approvals, load_orch_yml, parse_bind
 from lib.remote import SshTransport
 from lib.state_backup import BackupError
 from lib.wait import WaitError
@@ -843,19 +843,26 @@ def _operator_receipt(argv: list[str]) -> int:
         binding, actor=args.actor, approver=approver, approvals=approvals, db=db,
         store=max_actions.PrivateReceiptStore(args.receipt_dir), audit_path=args.audit_log,
     )
+    if report.evidence == "no-receipt":
+        # The settings worker posts without a receipt, so a missing one does not show that nothing was sent.
+        retry = "suppress_ambiguous" if report.decision == "allow_submit" else report.decision
+        report = replace(report, submitted="unknown", decision=retry)
     _print_receipt(binding, report, as_json=args.json)
     return 0
 
 
 def _receipt_authority(path: Path) -> tuple[str | None, Approvals | None]:
     try:
-        approvals, _ = load_approvals(path)
-        config, _ = load_orch_yml(path, allow_placeholders=True)
+        config, findings = load_orch_yml(path, allow_placeholders=True)
     except (OSError, ValueError):
         return None, None
     if config is None or config.dashboard.settings is None:
         return None, None
-    return config.dashboard.settings.approver, approvals
+    # Loading drops placeholder logins, which could turn a restricted approver list into an unrestricted one.
+    placeholders = {f"accepted placeholder in {key}" for key in ("approver_logins", "trusted_logins")}
+    if any(finding.message in placeholders for finding in findings):
+        return None, None
+    return config.dashboard.settings.approver, config_approvals(config)
 
 
 def _offered_binding(

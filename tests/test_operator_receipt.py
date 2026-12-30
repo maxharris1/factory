@@ -12,7 +12,7 @@ from functools import partial
 
 import pytest
 
-from lib import linear_act, max_actions, ownership
+from lib import linear_act, max_actions, orch_yml, ownership
 from lib.commands import ops
 from lib.linear_upload import FakeLinear, LinearError
 from lib.orch_yml import Approvals, load_approvals
@@ -20,7 +20,7 @@ from lib.settings_apply import AuditEntry, append_audit
 from tests.test_dashboard import add_job, add_ticket, make_db
 from tests.test_max_actions import body
 from tests.test_plan_size import MAX, SLASH_GO, parked
-from tests.test_settings_apply import Box
+from tests.test_settings_apply import Box, _linear_box
 
 REPO = "owner/repo"
 HEAD = "a" * 40
@@ -1542,7 +1542,7 @@ def test_operator_receipt_cli_binds_the_wait_acted_on(db, store, receipt, cli):
     for changed in (replace(receipt.binding, head="b" * 40), replace(receipt.binding, wait_comment_id="124")):
         code, other = cli(*wait_flags(changed))
         assert (code, other["binding"]["key"]) == (0, changed.binding_key)
-        assert (other["submitted"]["state"], other["submitted"]["evidence"]) == ("not_submitted", "no-receipt")
+        assert (other["submitted"]["state"], other["submitted"]["evidence"]) == ("unknown", "no-receipt")
         assert (other["wait"], other["retry"]) == ("stale", "refuse_stale_wait")
 
     db.execute("DELETE FROM ship_holds")
@@ -1670,11 +1670,14 @@ def test_operator_receipt_cli_output_is_bounded(db, store, receipt, cli, cli_arg
     ("alice", orch_config(extra="approver_logins: alice\n")),
     ("alice", orch_config(extra="approver_logins: ['alice', 'app[bot]']\n")),
     ("alice", orch_config(extra="approver_logins: [REPLACE_WITH_LOGIN]\n")),
+    ("alice", orch_config(extra="approver_logins: [alice, REPLACE_WITH_LOGIN]\n")),
+    ("alice", orch_config(extra="trusted_logins:\n  REPLACE_WITH_LOGIN: [approver]\n")),
     ("alice", "projects: [\n"),
     ("alice", b"\xff\xfe"),
 ], ids=[
     "unlisted", "approver-not-listed", "bot", "app-bot", "approver-mismatch", "missing-orch", "no-settings",
-    "logins-not-a-list", "logins-with-app-bot", "logins-placeholder", "invalid-yaml", "not-utf8",
+    "logins-not-a-list", "logins-with-app-bot", "logins-placeholder",
+    "logins-with-placeholder", "trusted-placeholder", "invalid-yaml", "not-utf8",
 ])
 @pytest.mark.parametrize("explicit", [False, True], ids=["current-wait", "explicit-wait"])
 def test_operator_receipt_cli_unauthorized_reads_nothing(
@@ -1703,8 +1706,68 @@ def test_operator_receipt_cli_unauthorized_reads_nothing(
 def test_operator_receipt_cli_never_creates_the_receipt_directory(db, root, cli):
     hold(db)
     code, found = cli()
-    assert (code, found["submitted"]["state"], found["retry"]) == (0, "not_submitted", "allow_submit")
+    assert (code, found["submitted"]["state"], found["retry"]) == (0, "unknown", "suppress_ambiguous")
     assert not root.exists()
+
+
+def test_operator_receipt_cli_post_without_a_receipt_is_unknown(tmp_path, root, client, cli_args, capsys):
+    box, path = _linear_box(tmp_path, client)
+    (tmp_path / "orch.yml").write_text(orch_config("maxharris1"), encoding="utf-8")
+    box.linear_act()
+    assert [entry.result for entry in box.run()] == ["applied"]
+    assert (len(client.posts), root.exists()) == (1, False)
+
+    args = cli_args("--ticket", "ENG-7", "--audit-log", str(box.applier.audit_path),
+                    actor="maxharris1", action="answer", db=path)
+    assert ops.operator_receipt_command([*args, "--json"]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert found["submitted"] == {"state": "unknown", "comment_id": None, "evidence": "no-receipt"}
+    assert (found["wait"], found["retry"]) == ("current", "suppress_ambiguous")
+    assert ops.operator_receipt_command(args) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert (lines[1], lines[-1]) == ("submitted: unknown evidence=no-receipt", "retry: suppress_ambiguous")
+
+
+def test_operator_receipt_cli_recorded_refusal_allows_retry(db, store, receipt, cli):
+    hold(db)
+    store.write(unposted(receipt, "refused", 409))
+    code, found = cli()
+    assert (code, found["submitted"]["state"], found["submitted"]["evidence"], found["retry"]) == (
+        0, "not_submitted", "receipt-refused", "allow_submit")
+
+
+def test_operator_receipt_cli_reads_authority_from_one_config(tmp_path, db, store, receipt, cli, monkeypatch):
+    hold(db)
+    store.write(receipt)
+    path = tmp_path / "orch.yml"
+    before = orch_config("bob", extra="approver_logins: [bob, alice]\n")
+    after = orch_config("alice", extra="approver_logins: [bob]\n")
+    flags = wait_flags(receipt.binding)
+    for text in (before, after):
+        path.write_text(text, encoding="utf-8")
+        assert cli(*flags)[0] == 1
+
+    load = orch_yml.load_yaml
+
+    def replaced_after_read(text):
+        path.write_text(after, encoding="utf-8")
+        return load(text)
+
+    path.write_text(before, encoding="utf-8")
+    monkeypatch.setattr(orch_yml, "load_yaml", replaced_after_read)
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened orch.db"))
+    code, found = cli(*flags)
+    assert (code, found["retry"], found["submitted"]["comment_id"]) == (1, "refuse_unauthorized", None)
+    assert path.read_text(encoding="utf-8") == after
+
+
+def test_operator_receipt_cli_accepts_an_unrelated_placeholder(tmp_path, db, store, receipt, cli):
+    hold(db)
+    store.write(receipt)
+    extra = "    linear_project_id: REPLACE_WITH_PROJECT\nlinear:\n  api_key_env: TEST_LINEAR_KEY\n"
+    (tmp_path / "orch.yml").write_text(orch_config(extra=extra + "approver_logins: [alice]\n"), encoding="utf-8")
+    code, found = cli()
+    assert (code, found["submitted"]["state"]) == (0, "submitted")
 
 
 def test_operator_receipt_module_entrypoint(db, store, receipt, cli, cli_args):
