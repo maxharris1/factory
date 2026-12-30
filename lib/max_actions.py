@@ -671,6 +671,10 @@ def submit_guarded_action(
             if before.decision != "allow_submit":
                 return before
             pending = OperatorActionReceipt(binding, actor, request_id, int(clock()), "pending", None, None)
+            _, _, evidence = _submission(pending, audit_path, None)
+            if evidence != "receipt-pending":
+                # An audit line from an earlier use of this ID would be read as this attempt's result.
+                return replace(before, evidence=f"request-id-{evidence}", decision="suppress_ambiguous")
             store.write(pending)
     except ReceiptStoreError:
         return ReceiptReport(key, "receipt-store-error", "suppress_ambiguous")

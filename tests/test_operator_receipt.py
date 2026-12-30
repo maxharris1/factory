@@ -1101,6 +1101,46 @@ def test_guarded_late_result_keeps_a_newer_attempt(db, tmp_path, store, linear):
     assert (found.evidence, found.decision) == ("receipt-timeout_uncertain", "suppress_ambiguous")
 
 
+def test_guarded_never_sends_under_an_audited_request_id(db, tmp_path, store, linear):
+    park_plan_size(db)
+    path, audit = tmp_path / "orch.db", tmp_path / "settings-audit.jsonl"
+
+    def refused(pending):
+        audit_line(audit, pending, "refused")
+        return 202, None
+
+    assert submit(linear.binding, store, path, refused, audit_path=audit).decision == "allow_submit"
+    retry = Transport((409, None), TimeoutError())
+    for request_id in ("request_12345678", "request_87654321", "request_12345678"):
+        found = submit(linear.binding, store, path, retry, audit_path=audit, request_id=request_id)
+    assert (found.evidence, found.decision) == ("request-id-audit-refused", "suppress_ambiguous")
+    assert [sent.request_id for sent in retry.sent] == ["request_87654321"]
+
+    for request_id in ("request_fresh_id_1", "request_fresh_id_2"):
+        found = submit(linear.binding, store, path, retry, audit_path=audit, request_id=request_id)
+        assert (found.evidence, found.decision) == ("receipt-timeout_uncertain", "suppress_ambiguous")
+    assert [sent.request_id for sent in retry.sent] == ["request_87654321", "request_fresh_id_1"]
+
+
+@pytest.mark.parametrize("changes", [{}, {"target": None, "field": None}])
+def test_guarded_first_send_rejects_an_id_audited_for_another_request(db, tmp_path, store, linear, changes):
+    park_plan_size(db)
+    audit = tmp_path / "settings-audit.jsonl"
+    audit_line(audit, linear, "refused", **changes)
+    transport = Transport()
+    found = submit(linear.binding, store, tmp_path / "orch.db", transport, audit_path=audit)
+    assert (found.evidence, found.decision) == ("request-id-audit-refused", "suppress_ambiguous")
+    assert (store.read(linear.binding.binding_key), transport.sent) == (None, [])
+
+
+def test_guarded_unreadable_audit_never_sends(db, tmp_path, store, linear):
+    park_plan_size(db)
+    transport = Transport()
+    found = submit(linear.binding, store, tmp_path / "orch.db", transport, audit_path=tmp_path)
+    assert (found.evidence, found.decision) == ("request-id-audit-unreadable", "suppress_ambiguous")
+    assert transport.sent == []
+
+
 def test_guarded_missing_event_is_ambiguous(db, tmp_path, store, binding):
     hold(db)
     transport = Transport(KeyboardInterrupt())
