@@ -1,4 +1,5 @@
 import ast
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import get_args
@@ -9,6 +10,9 @@ from lib import verified_dependency
 from lib.feeder_gates import Ref
 from lib.verified_dependency import (
     REASON_CODES,
+    CheckSnapshot,
+    ChecksSnapshot,
+    ContractArtifactSnapshot,
     PullRequestSnapshot,
     ReadEnvelope,
     ReasonCode,
@@ -36,6 +40,8 @@ POLICY = VerifiedDependencyPolicy(
     expected_pr_repo="org/repo",
     expected_pr_number=42,
     expected_base_ref="main",
+    required_checks=("ci", "lint"),
+    expected_artifact_id="contract-1",
 )
 
 
@@ -138,24 +144,42 @@ def test_ac1_private_reason_is_redacted():
 
 
 def test_ac1_reason_codes_closed():
-    assert REASON_CODES == frozenset(get_args(ReasonCode)) == {row[0] for row in REJECTIONS + REVIEW_REJECTIONS}
+    assert REASON_CODES == frozenset(get_args(ReasonCode)) == {
+        row[0] for row in REJECTIONS + REVIEW_REJECTIONS + EVIDENCE_REJECTIONS
+    }
 
 
 def test_ac1_module_is_pure():
     tree = ast.parse(Path(verified_dependency.__file__).read_text())
     imports = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imports.update(node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom))
-    assert imports <= {"__future__", "re", "dataclasses", "math", "typing", "lib.feeder_gates", "lib.redact"}
+    assert imports <= {
+        "__future__", "re", "dataclasses", "hashlib", "hmac", "math", "typing", "lib.feeder_gates", "lib.redact",
+    }
 
 
 REVIEW_PR = replace(PR, author="author", writers=frozenset({"writer"}), writer_families=frozenset({"build-family"}))
 APPROVAL = ReviewRecord("reviewer", "APPROVED", PR.head_sha, PR.base_sha, NOW - 15, "review-family", trusted=True)
 BLOCK = replace(APPROVAL, state="CHANGES_REQUESTED", reviewer="other", submitted_at=NOW - 30)
 DISMISSAL = replace(BLOCK, state="DISMISSED", submitted_at=NOW - 12)
+CI = CheckSnapshot("ci", "completed", "success", PR.head_sha, PR.base_sha)
+LINT = replace(CI, name="lint")
+CHECKS = ChecksSnapshot((CI, LINT), READ)
+CONTENT = b"contract v1\n"
+DIGEST = "sha256:" + hashlib.sha256(CONTENT).hexdigest()
+ARTIFACT = ContractArtifactSnapshot("contract-1", True, DIGEST, CONTENT, PR.head_sha, PR.base_sha, READ)
 
 
-def evidence(*reviews, pr=REVIEW_PR, read=READ):
-    return VerifiedDependencyEvidence(TRACKER, pr, ReviewsSnapshot(reviews, read))
+def evidence(*reviews, pr=REVIEW_PR, read=READ, checks=CHECKS, artifact=ARTIFACT):
+    return VerifiedDependencyEvidence(TRACKER, pr, ReviewsSnapshot(reviews, read), checks, artifact)
+
+
+def with_checks(*checks):
+    return evidence(APPROVAL, checks=ChecksSnapshot(checks, READ))
+
+
+def with_artifact(**changes):
+    return evidence(APPROVAL, artifact=replace(ARTIFACT, **changes))
 
 
 @pytest.mark.parametrize("reviews", [
@@ -167,7 +191,40 @@ def evidence(*reviews, pr=REVIEW_PR, read=READ):
 ])
 def test_ac2_accepts_independent_trusted_approval_at_current_revision(reviews):
     result = evaluate_verified_dependency(POLICY, evidence(*reviews), now=NOW)
-    assert result.satisfied and result == verify_review_target(POLICY, TRACKER, REVIEW_PR, now=NOW)
+    target = verify_review_target(POLICY, TRACKER, REVIEW_PR, now=NOW)
+    assert result.satisfied and result == replace(target, artifact_digest=DIGEST)
+
+
+@pytest.mark.parametrize("snapshot", [
+    evidence(APPROVAL),
+    with_checks(replace(CI, conclusion="failure", head_sha="c" * 40), CI, LINT),
+    with_checks(CI, LINT, replace(CI, name="optional", conclusion="failure")),
+    evidence(
+        APPROVAL,
+        checks=replace(CHECKS, read=ReadEnvelope(read_at=NOW - 300)),
+        artifact=replace(ARTIFACT, read=ReadEnvelope(read_at=NOW - 300)),
+        pr=replace(REVIEW_PR, updated_at=NOW - 300),
+    ),
+])
+def test_ac2_accepts_independent_approval_success_checks_and_approved_digest(snapshot):
+    assert evaluate_verified_dependency(POLICY, snapshot, now=NOW) == VerifiedDependencyResult(
+        True,
+        "verified-review-head",
+        source_sha="a" * 40,
+        base_sha="b" * 40,
+        pr_number=42,
+        artifact_digest=DIGEST,
+    )
+
+
+@pytest.mark.parametrize("changes", [
+    *({"required_checks": names} for names in ((), ("",), ("ci", " "), "ci")),
+    *({"expected_artifact_id": artifact_id} for artifact_id in (None, " ")),
+])
+def test_ac2_rejects_incomplete_evidence_policy(changes):
+    result = evaluate_verified_dependency(replace(POLICY, **changes), evidence(APPROVAL), now=NOW)
+    assert not result.satisfied and result.reason_code == "incomplete-policy"
+    assert result.private_reason and result.artifact_digest is None
 
 
 @pytest.mark.parametrize("policy,tracker,reason", [
@@ -176,7 +233,7 @@ def test_ac2_accepts_independent_trusted_approval_at_current_revision(reviews):
     (POLICY, replace(TRACKER, state_name="In Progress", state_id="working"), "generic-started-state"),
 ])
 def test_ac2_calls_verify_review_target(policy, tracker, reason):
-    result = evaluate_verified_dependency(policy, VerifiedDependencyEvidence(tracker, REVIEW_PR), now=NOW)
+    result = evaluate_verified_dependency(policy, replace(evidence(APPROVAL), tracker=tracker), now=NOW)
     assert result == verify_review_target(policy, tracker, REVIEW_PR, now=NOW)
     assert not result.satisfied and result.reason_code == reason
 
@@ -237,13 +294,60 @@ REVIEW_REJECTIONS = [
     *((reason, evidence(APPROVAL, read=read, pr=replace(REVIEW_PR, updated_at=None))) for reason, read in BAD_READS),
 ]
 
+MOVED = "c" * 40
+EVIDENCE_REJECTIONS = [
+    ("missing-required-check", with_checks(CI)),
+    ("missing-required-check", with_checks(replace(CI, name="CI"), LINT)),
+    ("incomplete-check", with_checks(replace(CI, status="in_progress", conclusion=None), LINT)),
+    ("incomplete-check", with_checks(replace(CI, status="in_progress"), LINT)),
+    ("incomplete-check", with_checks(CI, replace(LINT, conclusion=None))),
+    ("skipped-required-check", with_checks(replace(CI, conclusion="skipped"), LINT)),
+    ("skipped-required-check", with_checks(replace(CI, conclusion="skipped"), CI, LINT)),
+    *(
+        ("unsuccessful-required-check", with_checks(CI, replace(LINT, conclusion=conclusion)))
+        for conclusion in ("neutral", "failure", "SUCCESS")
+    ),
+    ("unsuccessful-required-check", with_checks(replace(CI, conclusion="failure"), CI, LINT)),
+    ("stale-evidence", with_checks(replace(CI, head_sha=MOVED), LINT)),
+    ("stale-evidence", with_checks(replace(CI, base_sha=MOVED), LINT)),
+    ("unapproved-contract-artifact", with_artifact(artifact_id="contract-2")),
+    ("unapproved-contract-artifact", with_artifact(approved=False)),
+    ("unapproved-contract-artifact", with_artifact(approved=1)),
+    ("unapproved-contract-artifact", with_artifact(approved_digest=None)),
+    ("stale-evidence", with_artifact(head_sha=MOVED)),
+    ("stale-evidence", with_artifact(base_sha=MOVED)),
+    ("contract-digest-mismatch", with_artifact(content=CONTENT + b" ")),
+    ("contract-digest-mismatch", with_artifact(content=None)),
+    ("contract-digest-mismatch", with_artifact(content=CONTENT.decode())),
+    *(
+        ("contract-digest-mismatch", with_artifact(approved_digest=digest))
+        for digest in ("sha256:" + DIGEST[7:].upper(), DIGEST[7:], DIGEST[:-1], DIGEST[:-1] + "é")
+    ),
+    ("provider-unavailable", evidence(APPROVAL, checks=None)),
+    ("provider-unavailable", evidence(APPROVAL, artifact=None)),
+    ("stale-read", evidence(APPROVAL, checks=replace(CHECKS, read=ReadEnvelope(read_at=NOW - 21)))),
+    ("stale-read", evidence(APPROVAL, artifact=replace(ARTIFACT, read=ReadEnvelope(read_at=NOW - 21)))),
+    ("stale-evidence", evidence(
+        replace(APPROVAL, head_sha=MOVED), checks=ChecksSnapshot((replace(CI, conclusion="failure"), LINT), READ),
+    )),
+    ("unsuccessful-required-check", evidence(
+        APPROVAL,
+        checks=ChecksSnapshot((replace(CI, conclusion="failure"), LINT), READ),
+        artifact=replace(ARTIFACT, approved=False),
+    )),
+]
+for reason, read in BAD_READS:
+    pr = replace(REVIEW_PR, updated_at=None)
+    EVIDENCE_REJECTIONS.append((reason, evidence(APPROVAL, pr=pr, checks=replace(CHECKS, read=read))))
+    EVIDENCE_REJECTIONS.append((reason, evidence(APPROVAL, pr=pr, artifact=replace(ARTIFACT, read=read))))
 
-@pytest.mark.parametrize("reason,snapshot", REVIEW_REJECTIONS)
+
+@pytest.mark.parametrize("reason,snapshot", REVIEW_REJECTIONS + EVIDENCE_REJECTIONS)
 def test_ac2_rejects(reason, snapshot):
     result = evaluate_verified_dependency(POLICY, snapshot, now=NOW)
     assert not result.satisfied and result.reason_code == reason
     assert result.private_reason
-    assert result.source_sha is result.base_sha is result.pr_number is None
+    assert result.source_sha is result.base_sha is result.pr_number is result.artifact_digest is None
 
 
 def test_ac2_private_reason_is_redacted():
@@ -252,6 +356,8 @@ def test_ac2_private_reason_is_redacted():
     for snapshot in (
         evidence(APPROVAL, read=replace(READ, error=error)),
         evidence(APPROVAL, replace(BLOCK, reviewer=login)),
+        evidence(APPROVAL, checks=replace(CHECKS, read=replace(READ, error=error))),
+        evidence(APPROVAL, artifact=replace(ARTIFACT, read=replace(READ, error=error))),
     ):
         result = evaluate_verified_dependency(POLICY, snapshot, now=NOW)
         assert result.private_reason and all(word not in result.private_reason for word in error.split())

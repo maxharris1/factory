@@ -1,5 +1,7 @@
+import hashlib
+import hmac
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Literal, get_args
 
@@ -12,10 +14,13 @@ ReasonCode = Literal[
     "provider-unavailable", "incomplete-read", "stale-read", "generic-started-state",
     "state-mapping-mismatch", "state-not-ready-for-review", "pr-inactive", "pr-mismatch",
     "invalid-sha", "moved-head", "moved-base", "missing-approval", "self-review",
-    "changes-requested", "stale-evidence",
+    "changes-requested", "stale-evidence", "missing-required-check", "incomplete-check",
+    "skipped-required-check", "unsuccessful-required-check", "unapproved-contract-artifact",
+    "contract-digest-mismatch",
 ]
 REASON_CODES = frozenset(get_args(ReasonCode))
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
+_SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -79,12 +84,38 @@ class ReviewsSnapshot:
 
 
 @dataclass(frozen=True)
+class CheckSnapshot:
+    name: str
+    status: str
+    conclusion: str | None
+    head_sha: str | None
+    base_sha: str | None
+
+
+@dataclass(frozen=True)
+class ChecksSnapshot:
+    checks: tuple[CheckSnapshot, ...]
+    read: ReadEnvelope
+
+
+@dataclass(frozen=True)
+class ContractArtifactSnapshot:
+    artifact_id: str
+    approved: bool
+    approved_digest: str | None
+    content: bytes | None
+    head_sha: str | None
+    base_sha: str | None
+    read: ReadEnvelope
+
+
+@dataclass(frozen=True)
 class VerifiedDependencyEvidence:
     tracker: TrackerStateSnapshot | None = None
     pull_request: PullRequestSnapshot | None = None
     reviews: ReviewsSnapshot | None = None
-    checks: object | None = None
-    contract_artifact: object | None = None
+    checks: ChecksSnapshot | None = None
+    contract_artifact: ContractArtifactSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +130,8 @@ class VerifiedDependencyPolicy:
     expected_source_sha: str | None = None
     expected_base_sha: str | None = None
     max_read_age_seconds: float = 300.0
+    required_checks: tuple[str, ...] = ()
+    expected_artifact_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +143,7 @@ class VerifiedDependencyResult:
     source_sha: str | None = None
     base_sha: str | None = None
     pr_number: int | None = None
+    artifact_digest: str | None = None
 
 
 def _reject(policy: VerifiedDependencyPolicy, code: ReasonCode, detail: str) -> VerifiedDependencyResult:
@@ -202,6 +236,25 @@ def verify_review_target(
     return VerifiedDependencyResult(True, policy.mode, source_sha=pr.head_sha, base_sha=pr.base_sha, pr_number=pr.number)
 
 
+def _check_problem(
+    required: tuple[str, ...], checks: tuple[CheckSnapshot, ...], revision: tuple[str | None, str | None]
+) -> tuple[ReasonCode, str] | None:
+    for name in required:
+        named = [check for check in checks if check.name == name]
+        current = [check for check in named if (check.head_sha, check.base_sha) == revision]
+        if not current:
+            if named:
+                return "stale-evidence", "Required check does not cover the current head and base"
+            return "missing-required-check", "Missing required check"
+        if any(check.status != "completed" or check.conclusion is None for check in current):
+            return "incomplete-check", "Required check has not completed"
+        if any(check.conclusion == "skipped" for check in current):
+            return "skipped-required-check", "Required check was skipped"
+        if any(check.conclusion != "success" for check in current):
+            return "unsuccessful-required-check", "Required check did not succeed"
+    return None
+
+
 _REVIEW_TIE_PRIORITY = {"APPROVED": 0, "DISMISSED": 1, "CHANGES_REQUESTED": 2}
 
 
@@ -213,6 +266,15 @@ def evaluate_verified_dependency(
     if not target.satisfied:
         return target
     assert pr is not None
+
+    required = policy.required_checks
+    if (
+        type(required) is not tuple
+        or not required
+        or not all(isinstance(name, str) and name.strip() for name in required)
+        or not (policy.expected_artifact_id or "").strip()
+    ):
+        return _reject(policy, "incomplete-policy", "Missing required checks or contract artifact identity")
 
     snapshot = evidence.reviews
     if snapshot is None:
@@ -255,10 +317,43 @@ def evaluate_verified_dependency(
         if login in contributors or not family or family in families:
             self_review = True
             continue
-        return target
+        break
+    else:
+        if self_review:
+            return _reject(policy, "self-review", "Approval lacks an independent reviewer")
+        if stale:
+            return _reject(policy, "stale-evidence", "Approval does not cover the current head and base")
+        return _reject(policy, "missing-approval", "Missing trusted approval")
 
-    if self_review:
-        return _reject(policy, "self-review", "Approval lacks an independent reviewer")
-    if stale:
-        return _reject(policy, "stale-evidence", "Approval does not cover the current head and base")
-    return _reject(policy, "missing-approval", "Missing trusted approval")
+    revision = (target.source_sha, target.base_sha)
+    checks = evidence.checks
+    if checks is None:
+        return _reject(policy, "provider-unavailable", "Missing check snapshot")
+    if problem := _read_problem(checks.read, now, policy.max_read_age_seconds, "check", updated_at=pr.updated_at):
+        return _reject(policy, *problem)
+    if problem := _check_problem(required, checks.checks, revision):
+        return _reject(policy, *problem)
+
+    artifact = evidence.contract_artifact
+    if artifact is None:
+        return _reject(policy, "provider-unavailable", "Missing contract artifact snapshot")
+    if problem := _read_problem(
+        artifact.read, now, policy.max_read_age_seconds, "contract artifact", updated_at=pr.updated_at
+    ):
+        return _reject(policy, *problem)
+    approved_digest = artifact.approved_digest
+    if (
+        artifact.artifact_id != policy.expected_artifact_id
+        or artifact.approved is not True
+        or approved_digest is None
+    ):
+        return _reject(policy, "unapproved-contract-artifact", "Contract artifact is not the approved one")
+    if (artifact.head_sha, artifact.base_sha) != revision:
+        return _reject(policy, "stale-evidence", "Contract artifact does not cover the current head and base")
+    content = artifact.content
+    if type(content) is not bytes or not _SHA256_DIGEST.fullmatch(approved_digest):
+        return _reject(policy, "contract-digest-mismatch", "Missing contract content or malformed approved digest")
+    digest = "sha256:" + hashlib.sha256(content).hexdigest()
+    if not hmac.compare_digest(digest, approved_digest):
+        return _reject(policy, "contract-digest-mismatch", "Contract content differs from the approved digest")
+    return replace(target, artifact_digest=digest)
