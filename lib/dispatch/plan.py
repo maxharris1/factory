@@ -440,6 +440,115 @@ def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[
     )
 
 
+class ParkedLinearPlan(NamedTuple):
+    plan_comment_id: str
+    plan_text: str
+    generation: int
+
+
+def parked_linear_plan(connection: sqlite3.Connection, ticket: TrackedTicket) -> ParkedLinearPlan | None:
+    if ticket.factory.tickets != "linear":
+        return None
+    row = connection.execute(
+        """
+        SELECT paused_question_id, paused_plan_text, paused_generation
+        FROM ticket_state AS state
+        JOIN plan_events AS event
+          ON event.repo = state.repo AND event.ticket_id = state.ticket_id
+         AND event.comment_id = state.paused_question_id
+        WHERE state.repo = ? AND state.ticket_id = ? AND state.workflow_state = 'waiting-max'
+          AND event.outcome = 'waiting-max-size'
+          AND paused_plan_text IS NOT NULL AND paused_generation IS NOT NULL
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchone()
+    return None if row is None else ParkedLinearPlan(*row)
+
+
+DecisionClaim = Literal["claimed", "partial", "competing-decision", "not-parked", "superseded", "active-work"]
+
+
+def _ensure_split_decisions(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS linear_split_decisions (
+            repo TEXT NOT NULL, ticket_id TEXT NOT NULL, plan_comment_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL, decided_by TEXT NOT NULL, decision_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('claimed', 'partial', 'done')),
+            created_at REAL NOT NULL, updated_at REAL NOT NULL,
+            PRIMARY KEY (repo, ticket_id, plan_comment_id)
+        )
+        """
+    )
+
+
+def _split_decision_fingerprint(connection: sqlite3.Connection, key: tuple[str, str, str]) -> str | None:
+    if not _table_exists(connection, "linear_split_decisions"):
+        return None
+    row = connection.execute(
+        "SELECT fingerprint FROM linear_split_decisions WHERE repo = ? AND ticket_id = ? AND plan_comment_id = ?",
+        key,
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def claim_linear_split_decision(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    *,
+    plan_comment_id: str,
+    fingerprint: str,
+    decided_by: str,
+    decision_id: str,
+    now: float,
+) -> DecisionClaim:
+    from lib.dispatch.retry import _harness_job_active
+    from lib.wait_brief import immediate
+
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise ValueError("expected a 64-character lowercase hex fingerprint")
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    plan_key = (*key, plan_comment_id)
+    with immediate(connection):
+        parked = parked_linear_plan(connection, ticket)
+        if parked is None or parked.plan_comment_id != plan_comment_id:
+            return "not-parked"
+        newest = connection.execute(
+            """
+            SELECT comment_id FROM plan_events
+            WHERE repo = ? AND ticket_id = ? AND outcome != ?
+            ORDER BY rowid DESC LIMIT 1
+            """,
+            (*key, SIZE_APPROVAL_STALE),
+        ).fetchone()
+        if newest[0] != plan_comment_id:
+            return "superseded"
+        if _harness_job_active(connection, key):
+            return "active-work"
+        prior = _split_decision_fingerprint(connection, plan_key)
+        if prior is not None:
+            if prior != fingerprint:
+                return "competing-decision"
+            connection.execute(
+                """
+                UPDATE linear_split_decisions SET state = 'partial', updated_at = ?
+                WHERE repo = ? AND ticket_id = ? AND plan_comment_id = ?
+                """,
+                (now, *plan_key),
+            )
+            return "partial"
+        _ensure_split_decisions(connection)
+        connection.execute(
+            """
+            INSERT INTO linear_split_decisions (
+                repo, ticket_id, plan_comment_id, fingerprint, decided_by, decision_id, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?, ?)
+            """,
+            (*plan_key, fingerprint, decided_by, decision_id, now, now),
+        )
+        return "claimed"
+
+
 def source_issue_number(ticket: TrackedTicket) -> int | None:
     if not ticket.source_issue:
         return None
@@ -1980,6 +2089,16 @@ class PlanCoordinator:
         if self.size_approval_refused(connection, ticket, approval.id):
             return True
         key = (ticket.repo.lower(), ticket.ticket_id)
+
+        def record_refusal() -> bool:
+            connection.execute(
+                "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
+                (*key, approval.id, SIZE_APPROVAL_STALE),
+            )
+            return True
+
+        if _split_decision_fingerprint(connection, (*key, plan_comment_id)) is not None:
+            return record_refusal()
         stops = connection.execute(
             """
             SELECT detail, created_at FROM jobs
@@ -2017,11 +2136,7 @@ class PlanCoordinator:
             notes=f"changed: {changed}\n" + (f"first stop: {first_stop}\n" if first_stop else ""),
             stale_approval_id=approval.id,
         )
-        connection.execute(
-            "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
-            (*key, approval.id, SIZE_APPROVAL_STALE),
-        )
-        return True
+        return record_refusal()
 
     def _stop_size(self, ticket: TrackedTicket, plan_text: str, why: str, *notes: str | None) -> _PlanSize:
         estimate = plan_estimate(plan_text)

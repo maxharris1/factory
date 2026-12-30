@@ -103,6 +103,15 @@ against both the new proposal and the saved proposal's contents. The split
 stays in `waiting-max-size` pending an operator decision
 ([freshness tests](../tests/test_linear_split.py)).
 
+An ordinary size approval never grants consent to split. The
+[dispatcher](../lib/dispatch/plan.py) records one split fingerprint per repository,
+ticket and plan comment in `linear_split_decisions`. The claim takes the same
+SQLite write lock as an as-is resume and requires the newest plan to remain
+parked with no active harness job. A matching retry returns `partial`. A different
+fingerprint leaves the decision unchanged. Once claimed, an as-is approval for
+that plan records `size-approval-stale` without requesting another size review
+([decision and replay tests](../tests/test_linear_split_handoff.py)).
+
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
 A material finding is `already-satisfied` only when independent rechecks pass
 on every exposed head at the current intent revision. The record links each
