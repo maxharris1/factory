@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable, Mapping
 from dataclasses import FrozenInstanceError, asdict, replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -12,13 +13,19 @@ from lib.dispatch.types import ForeignTicketError
 from lib.factory_md import FactoryConfig
 from lib.github_actions import GitHubAdapterError
 from lib.intake_live import (
+    LINEAR_BLOCKS_QUERY,
     LINEAR_ISSUE_CREATE_MUTATION,
+    LINEAR_ISSUE_RELATION_CREATE_MUTATION,
+    LINEAR_RELATIONS_MAX_PAGES,
     LINEAR_RELATIONS_QUERY,
+    LINEAR_SPLIT_CHILDREN_MAX_PAGES,
+    LINEAR_SPLIT_CHILDREN_QUERY,
     LinearIntakeClient,
     LinearWriteRefused,
     LinearWriteUnconfirmed,
 )
 from lib.outbound import mask
+from lib.ownership import RELEASED
 from lib.poll.errors import PollSourceError, RetryablePollSourceError
 from lib.linear_split import (
     LinearChildMarker,
@@ -41,6 +48,8 @@ from lib.linear_split import (
 )
 from lib.orch_yml import Approvals, Intake, Project
 from lib.split_coverage import CoverageReport
+from lib.write_gate import WriteGate
+from tests.test_write_gate import Database, shared_config
 
 FINGERPRINT = "0123456789abcdef" * 4
 SOURCE = "0b7c1f5e-8f5d-4c1e-9a53-2f8f6f0f7a11"
@@ -678,15 +687,144 @@ def test_linear_team_scope_fails_closed_on_a_missing_or_duplicate_name(
 
 def test_split_reads_send_only_queries() -> None:
     first = _changed(SOURCE_REPLY, "issue.inverseRelations", _page(more=True, cursor="rel-1"))
-    source = FakeSource(first, _relation_page(), SCOPE_REPLY)
+    source = FakeSource(first, _relation_page(), SCOPE_REPLY, {"issues": _page()}, _relation_page())
     client = LinearIntakeClient(source, REPOS)
 
     client.linear_split_source(ISSUE_ID, COMMENT_ID)
     client.linear_team_scope(TEAM_ID)
+    client.linear_split_children(SOURCE)
+    client.linear_blocks(ISSUE_ID)
 
     queries = [document["query"] for document in source.documents]
-    assert len(queries) == 3
+    assert len(queries) == 5
     assert all(query.startswith("query") and "mutation" not in query for query in queries)
+
+
+def test_linear_split_children_reads_every_marked_issue_including_archived() -> None:
+    first, second, last = (copy.deepcopy(GRAPHQL) for _ in range(3))
+    second.update(id="child-uuid-2", assignee=None, description=None)
+    last.update(id="child-uuid-3", title=" Last ")
+    source = FakeSource(
+        {"issues": _page(first, second, more=True, cursor="child-1")}, {"issues": _page(last)},
+    )
+
+    returned = LinearIntakeClient(source, REPOS).linear_split_children(SOURCE)
+
+    assert len(returned) == 3
+    assert all(got is sent for got, sent in zip(returned, (first, second, last)))
+    assert verify_linear_child(SPEC, returned[0], MARKER, _project()) == BRANCH
+    assert source.documents == [
+        {"query": LINEAR_SPLIT_CHILDREN_QUERY, "variables": {"marker": child_marker_prefix(SOURCE), "after": after}}
+        for after in (None, "child-1")
+    ]
+    assert "includeArchived: true" in LINEAR_SPLIT_CHILDREN_QUERY
+    assert "filter: { description: { contains: $marker } }" in LINEAR_SPLIT_CHILDREN_QUERY
+    assert (
+        "nodes { id identifier title description gitBranchName: branchName "
+        "project { id } team { id } assignee { id } }"
+    ) in LINEAR_SPLIT_CHILDREN_QUERY
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["first-page", "later-page"])
+@pytest.mark.parametrize(("path", "value"), [
+    ("issues", None),
+    ("issues.nodes", None),
+    ("issues.nodes", [None]),
+    ("issues.pageInfo", None),
+    ("issues.pageInfo.hasNextPage", None),
+    ("issues.pageInfo.hasNextPage", "true"),
+    ("issues.pageInfo", {"hasNextPage": True}),
+    ("issues.pageInfo", {"hasNextPage": True, "endCursor": " "}),
+    ("issues.pageInfo", {"hasNextPage": True, "endCursor": 7}),
+])
+def test_linear_split_children_fails_closed_on_a_malformed_page(path: str, value: object, later: bool) -> None:
+    bad = _changed({"issues": _page(GRAPHQL)}, path, value)
+    before = [{"issues": _page(GRAPHQL, more=True, cursor="child-1")}] if later else []
+    source = FakeSource(*before, bad, {"issues": _page()})
+    with pytest.raises(GitHubAdapterError):
+        LinearIntakeClient(source, REPOS).linear_split_children(SOURCE)
+    assert len(source.documents) == len(before) + 1
+
+
+def test_linear_split_children_fails_closed_past_the_page_cap() -> None:
+    pages = [
+        {"issues": _page(GRAPHQL, more=True, cursor=f"child-{page}")}
+        for page in range(LINEAR_SPLIT_CHILDREN_MAX_PAGES + 1)
+    ]
+    source = FakeSource(*pages)
+    with pytest.raises(GitHubAdapterError, match="pages"):
+        LinearIntakeClient(source, REPOS).linear_split_children(SOURCE)
+    assert len(source.documents) == LINEAR_SPLIT_CHILDREN_MAX_PAGES
+
+
+@pytest.mark.parametrize(("source_id", "error"), [(None, TypeError), ("", ValueError), ("a b", ValueError)])
+def test_linear_split_children_rejects_an_unusable_source_id_unsent(
+    source_id: object, error: type[Exception],
+) -> None:
+    source = FakeSource()
+    with pytest.raises(error):
+        LinearIntakeClient(source, REPOS).linear_split_children(source_id)
+    assert source.documents == []
+
+
+def _blocker(issue_id: object, kind: object = "blocks") -> dict:
+    return {"type": kind, "issue": {"id": issue_id}}
+
+
+def test_linear_blocks_reads_every_blocks_relation_page() -> None:
+    first = {"issue": {"id": ISSUE_ID, "inverseRelations": _page(
+        _blocker("blocker-1"), _blocker("other-1", kind="related"), more=True, cursor="rel-1",
+    )}}
+    source = FakeSource(first, _relation_page(_blocker("blocker-2"), _blocker("blocker-1")))
+
+    assert LinearIntakeClient(source, REPOS).linear_blocks(ISSUE_ID) == ("blocker-1", "blocker-2")
+    assert source.documents == [
+        {"query": LINEAR_BLOCKS_QUERY, "variables": {"issue": ISSUE_ID, "after": after}}
+        for after in (None, "rel-1")
+    ]
+    assert "nodes { type issue { id } }" in LINEAR_BLOCKS_QUERY
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["first-page", "later-page"])
+@pytest.mark.parametrize(("path", "value"), [
+    ("issue", None),
+    ("issue.id", "issue-uuid-2"),
+    ("issue.inverseRelations", None),
+    ("issue.inverseRelations.nodes", None),
+    ("issue.inverseRelations.nodes", [None]),
+    ("issue.inverseRelations.pageInfo", None),
+    ("issue.inverseRelations.pageInfo.hasNextPage", None),
+    ("issue.inverseRelations.pageInfo", {"hasNextPage": True, "endCursor": None}),
+    ("issue.inverseRelations.pageInfo", {"hasNextPage": True, "endCursor": " "}),
+    ("issue.inverseRelations.nodes", [_blocker("blocker-1", kind=None)]),
+    ("issue.inverseRelations.nodes", [{"type": "blocks", "issue": None}]),
+    ("issue.inverseRelations.nodes", [{"type": "blocks", "issue": {}}]),
+    ("issue.inverseRelations.nodes", [_blocker(" ")]),
+    ("issue.inverseRelations.nodes", [_blocker(7)]),
+])
+def test_linear_blocks_fails_closed_on_a_malformed_reply(path: str, value: object, later: bool) -> None:
+    first = {"issue": {"id": ISSUE_ID, "inverseRelations": _page(more=True, cursor="rel-1")}}
+    before = [first] if later else []
+    source = FakeSource(*before, _changed(_relation_page(_blocker("blocker-1")), path, value), _relation_page())
+    with pytest.raises(GitHubAdapterError):
+        LinearIntakeClient(source, REPOS).linear_blocks(ISSUE_ID)
+    assert len(source.documents) == len(before) + 1
+
+
+def test_linear_blocks_fails_closed_past_the_page_cap() -> None:
+    page = {"issue": {"id": ISSUE_ID, "inverseRelations": _page(_blocker("b"), more=True, cursor="rel")}}
+    source = FakeSource(*[page] * (LINEAR_RELATIONS_MAX_PAGES + 1))
+    with pytest.raises(GitHubAdapterError, match="pages"):
+        LinearIntakeClient(source, REPOS).linear_blocks(ISSUE_ID)
+    assert len(source.documents) == LINEAR_RELATIONS_MAX_PAGES
+
+
+@pytest.mark.parametrize("issue_id", [None, "", " "])
+def test_linear_blocks_rejects_an_unusable_issue_id_unsent(issue_id: object) -> None:
+    source = FakeSource()
+    with pytest.raises(GitHubAdapterError):
+        LinearIntakeClient(source, REPOS).linear_blocks(issue_id)
+    assert source.documents == []
 
 
 def test_linear_write_outcomes_are_frozen() -> None:
@@ -812,6 +950,22 @@ def test_create_linear_issue_is_unconfirmed_without_success_and_an_issue_id(repl
     assert len(source.documents) == 1
 
 
+def _create_issue(client: LinearIntakeClient) -> object:
+    return client.create_linear_issue("team-1", "project-1", "user-1", "state-1", ("label-1",), "Title", "Body")
+
+
+def _create_blocks(client: LinearIntakeClient) -> object:
+    return client.create_linear_blocks("blocker-1", "blocked-1")
+
+
+WRITES = pytest.mark.parametrize(
+    ("write", "operation"),
+    [(_create_issue, "issueCreate"), (_create_blocks, "issueRelationCreate")],
+    ids=["issue", "blocks"],
+)
+
+
+@WRITES
 @pytest.mark.parametrize(
     ("exc", "expected_type"),
     [
@@ -833,16 +987,16 @@ def test_create_linear_issue_is_unconfirmed_without_success_and_an_issue_id(repl
         "value",
     ],
 )
-def test_create_linear_issue_classifies_a_raised_request(
+def test_linear_write_classifies_a_raised_request(
+    write: Callable[[LinearIntakeClient], Any], operation: str,
     exc: Exception, expected_type: type[LinearWriteRefused | LinearWriteUnconfirmed],
 ) -> None:
     source = FakeSource(exc)
-    client = LinearIntakeClient(source, REPOS)
 
-    result = client.create_linear_issue("team-1", "project-1", "user-1", "state-1", ("label-1",), "Title", "Body")
+    result = write(LinearIntakeClient(source, REPOS))
 
     assert type(result) is expected_type
-    assert result.operation == "issueCreate"
+    assert result.operation == operation
     assert not isinstance(result, Mapping)
     assert len(source.documents) == 1
     if expected_type is LinearWriteRefused:
@@ -852,9 +1006,135 @@ def test_create_linear_issue_classifies_a_raised_request(
         assert "secret-echo" not in result.reason
 
 
-def test_create_linear_issue_does_not_swallow_base_exceptions() -> None:
-    source = FakeSource(KeyboardInterrupt())
+@WRITES
+def test_linear_write_does_not_swallow_base_exceptions(
+    write: Callable[[LinearIntakeClient], object], operation: str,
+) -> None:
+    with pytest.raises(KeyboardInterrupt):
+        write(LinearIntakeClient(FakeSource(KeyboardInterrupt()), REPOS))
+
+
+RELATION = {
+    "id": "relation-1", "type": "blocks", "issue": {"id": "blocker-1"}, "relatedIssue": {"id": "blocked-1"},
+}
+
+
+def test_create_linear_blocks_sends_one_blocks_relation_and_returns_its_id() -> None:
+    source = FakeSource({"issueRelationCreate": {"success": True, "issueRelation": RELATION}})
+
+    assert _create_blocks(LinearIntakeClient(source, REPOS)) == "relation-1"
+    assert source.documents == [{
+        "query": LINEAR_ISSUE_RELATION_CREATE_MUTATION,
+        "variables": {"issueId": "blocker-1", "relatedIssueId": "blocked-1"},
+    }]
+    assert LINEAR_ISSUE_RELATION_CREATE_MUTATION.startswith("mutation")
+    assert (
+        "issueRelationCreate(input: { issueId: $issueId, relatedIssueId: $relatedIssueId, type: blocks })"
+    ) in LINEAR_ISSUE_RELATION_CREATE_MUTATION
+
+
+@pytest.mark.parametrize(("blocker_id", "blocked_id", "error"), [
+    (None, "blocked-1", TypeError),
+    ("blocker-1", 7, TypeError),
+    (" ", "blocked-1", ValueError),
+    ("blocker-1", "", ValueError),
+    ("same-1", "same-1", ValueError),
+])
+def test_create_linear_blocks_rejects_unusable_endpoints_unsent(
+    blocker_id: object, blocked_id: object, error: type[Exception],
+) -> None:
+    source = FakeSource()
+    with pytest.raises(error):
+        LinearIntakeClient(source, REPOS).create_linear_blocks(blocker_id, blocked_id)
+    assert source.documents == []
+
+
+CONFIRMED = {"issueRelationCreate": {"success": True, "issueRelation": RELATION}}
+
+
+@pytest.mark.parametrize("reply", [
+    _changed(CONFIRMED, "issueRelationCreate.success", False),
+    _changed(CONFIRMED, "issueRelationCreate.success", "true"),
+    _without(CONFIRMED, "issueRelationCreate.success"),
+    _changed(CONFIRMED, "issueRelationCreate.issueRelation", None),
+    _without(CONFIRMED, "issueRelationCreate.issueRelation"),
+    _without(CONFIRMED, "issueRelationCreate.issueRelation.id"),
+    _changed(CONFIRMED, "issueRelationCreate.issueRelation.id", " "),
+    _changed(CONFIRMED, "issueRelationCreate.issueRelation.id", 7),
+    _changed(CONFIRMED, "issueRelationCreate.issueRelation.type", "reply-echo"),
+    _changed(CONFIRMED, "issueRelationCreate.issueRelation.issue", None),
+    _changed(CONFIRMED, "issueRelationCreate.issueRelation.issue.id", "reply-echo"),
+    _changed(CONFIRMED, "issueRelationCreate.issueRelation.relatedIssue", None),
+    _changed(CONFIRMED, "issueRelationCreate.issueRelation.relatedIssue.id", "reply-echo"),
+    {"issueRelationCreate": {"success": True, "issueRelation": {
+        **RELATION, "issue": RELATION["relatedIssue"], "relatedIssue": RELATION["issue"],
+    }}},
+    _RawReply({}),
+    _RawReply({"data": CONFIRMED, "errors": [{"message": "reply-echo"}]}),
+], ids=[
+    "success-false", "success-string", "success-missing", "relation-none", "relation-missing",
+    "id-missing", "id-blank", "id-non-string", "wrong-type", "issue-none", "wrong-issue",
+    "related-none", "wrong-related", "swapped", "raw-empty", "raw-graphql-errors",
+])
+def test_create_linear_blocks_is_unconfirmed_without_a_matching_relation(reply: object) -> None:
+    source = FakeSource(reply)
+
+    result = _create_blocks(LinearIntakeClient(source, REPOS))
+
+    assert type(result) is LinearWriteUnconfirmed
+    assert result.operation == "issueRelationCreate"
+    assert "reply-echo" not in result.reason
+    assert len(source.documents) == 1
+
+
+class GatedSource(FakeSource):
+    def __init__(self, gate: WriteGate, *replies: object):
+        super().__init__(*replies)
+        self.gate = gate
+
+    def _linear_request(self, document: dict) -> Any:
+        self.gate.linear(document)
+        return super()._linear_request(document)
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Database:
+    return Database(tmp_path / "orch.db")
+
+
+@WRITES
+def test_linear_write_through_a_shared_repo_gate_is_refused_unsent(
+    write: Callable[[LinearIntakeClient], Any], operation: str, db: Database,
+) -> None:
+    source = GatedSource(WriteGate(db.connect, shared_config(linear=True)))
+
+    result = write(LinearIntakeClient(source, REPOS))
+
+    assert type(result) is LinearWriteRefused
+    assert result.operation == operation
+    assert "no ticket this Factory took is named" in result.reason
+    assert source.documents == []
+
+
+def test_create_linear_blocks_names_the_blocker_to_the_write_gate(db: Database) -> None:
+    db.row("LIN-7", linear_id="blocker-1")
+    db.row("LIN-8", state=RELEASED, linear_id="released-1", pr_number="13", ticket_id="13", branch="b-8")
+    source = GatedSource(WriteGate(db.connect, shared_config(linear=True)), CONFIRMED)
     client = LinearIntakeClient(source, REPOS)
 
-    with pytest.raises(KeyboardInterrupt):
-        client.create_linear_issue("team-1", "project-1", "user-1", "state-1", (), "Title", "Body")
+    refused = client.create_linear_blocks("released-1", "blocker-1")
+    assert type(refused) is LinearWriteRefused
+    assert "released-1" in refused.reason and "LIN-8 is released" in refused.reason
+    assert source.documents == []
+
+    assert client.create_linear_blocks("blocker-1", "blocked-1") == "relation-1"
+    assert len(source.documents) == 1
+
+
+def test_split_child_and_blocks_reads_pass_the_write_gate(db: Database) -> None:
+    gate = WriteGate(db.connect, shared_config(linear=True))
+    source = GatedSource(gate, {"issues": _page(GRAPHQL)}, _relation_page(_blocker("blocker-1")))
+    client = LinearIntakeClient(source, REPOS)
+
+    assert client.linear_split_children(SOURCE) == (GRAPHQL,)
+    assert client.linear_blocks(ISSUE_ID) == ("blocker-1",)
