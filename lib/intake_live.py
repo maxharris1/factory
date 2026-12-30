@@ -48,10 +48,13 @@ the branch ref, the draft PR, the PR labels, PR comments, Linear comments.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -100,12 +103,12 @@ LINEAR_HISTORY_MAX_PAGES = 20
 _HISTORY_FIELDS = "{ nodes { createdAt actor { id } toState { name } } pageInfo { hasNextPage endCursor } }"
 LINEAR_HISTORY_QUERY = (
     "query($issue: String!, $after: String) { issue(id: $issue) { "
-    f"history(first: {LINEAR_HISTORY_PAGE}, after: $after) {_HISTORY_FIELDS} }} }}"
+    f"id updatedAt history(first: {LINEAR_HISTORY_PAGE}, after: $after) {_HISTORY_FIELDS} }} }}"
 )
 # Linear's Issue field is branchName; it is read under the alias the poller
 # uses (poll_source.py LINEAR_ISSUE_QUERY), so the node key is gitBranchName.
 _LINEAR_INTAKE_SELECTION = (
-    "{ nodes { id identifier title description url gitBranchName: branchName priority createdAt "
+    "{ nodes { id identifier title description url gitBranchName: branchName priority createdAt updatedAt "
     "project { id } assignee { id } creator { id } "
     "labels(first: 20) { nodes { name } } "
     f"history(first: 25) {_HISTORY_FIELDS} "
@@ -945,12 +948,29 @@ def _ref_status(node: object, linked_merged: bool) -> RefStatus:
     raise GitHubAdapterError("ref status is not readable")
 
 
+@dataclass(frozen=True)
+class _HistoryProgress:
+    """One revision's latest move so far. A cursor means the result is not usable yet."""
+
+    stamp: bytes
+    cursor: str | None
+    pages: int
+    latest: str | None
+    actor: str | None
+    expires: float
+
+
+_HISTORY_LIMIT = 2048
+_HISTORY_TTL = 10 * 60
+
+
 class LinearIntakeClient:
     """The feeder's Linear reads and comments, on the poller's Linear path."""
 
     def __init__(self, source: Any, repo_for_project: dict[str, str]):
         self.source = source
         self.repo_for_project = repo_for_project
+        self._histories: OrderedDict[tuple[str, str, str], _HistoryProgress] = OrderedDict()
 
     def _request(self, query: str, variables: dict[str, object]) -> dict[str, Any]:
         document = self.source._linear_request({"query": query, "variables": variables})
@@ -994,20 +1014,7 @@ class LinearIntakeClient:
             issue_id = node.get("id")
             if not isinstance(identifier, str) or not isinstance(issue_id, str):
                 continue
-            history_entries, history_complete = self._history(issue_id, node)
-            moves = [
-                entry
-                for entry in history_entries
-                if isinstance(entry, dict)
-                and ((entry.get("toState") or {}).get("name")) == state
-            ]
-            moves.sort(key=lambda entry: _text(entry.get("createdAt")))
-            if moves:
-                actor = (moves[-1].get("actor") or {}).get("id")
-            elif history_complete:
-                actor = (node.get("creator") or {}).get("id")
-            else:
-                actor = None
+            actor = self._intake_actor(repo, state, issue_id, node)
             priority = node.get("priority")
             project = (node.get("project") or {}).get("id")
             assignee = (node.get("assignee") or {}).get("id")
@@ -1056,23 +1063,78 @@ class LinearIntakeClient:
             f"Linear intake has over {LINEAR_INTAKE_MAX_PAGES} pages; not fed"
         )
 
-    def _history(self, issue_id: str, node: dict[str, Any]) -> tuple[list[object], bool]:
-        """All history entries needed to find who moved the issue to the intake state."""
-        connection = node.get("history") or {}
-        found: list[object] = []
-        for _ in range(LINEAR_HISTORY_MAX_PAGES):
-            if not isinstance(connection, dict):
-                return found, False
-            found.extend(connection.get("nodes") or [])
-            page = connection.get("pageInfo") or {}
-            if not isinstance(page, dict) or page.get("hasNextPage") is not True:
-                return found, True
-            cursor = page.get("endCursor")
-            if not isinstance(cursor, str) or not cursor:
-                return found, False
-            data = self._request(LINEAR_HISTORY_QUERY, {"issue": issue_id, "after": cursor})
-            connection = (data.get("issue") or {}).get("history")
-        return found, False
+    def _intake_actor(
+        self, repo: str, state: str, issue_id: str, node: dict[str, Any],
+    ) -> str | None:
+        """Resume history only after reading the current issue in this poll's listing.
+
+        Never cache an intake item or its blockers. A failed next request leaves
+        the last fully consumed page available, but the listing still fails.
+        """
+        connection = node.get("history")
+        version = node.get("updatedAt")
+        key = (repo, state, issue_id)
+        saved = self._histories.pop(key, None)
+        stamp = None
+        if isinstance(version, str) and version.strip():
+            identity = (version, node.get("identifier"), node.get("project"), node.get("assignee"),
+                        node.get("creator"), connection)
+            stamp = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).digest()
+
+        def incomplete() -> None:
+            self._histories.pop(key, None)
+            if stamp is not None:
+                raise GitHubAdapterError("Linear history is incomplete")
+
+        expires = time.monotonic() + _HISTORY_TTL
+        latest = actor = None
+        pages = 0
+        cursor = None
+        if saved and stamp == saved.stamp and time.monotonic() < saved.expires:
+            self._histories[key] = saved
+            expires = saved.expires
+            latest, actor, pages, cursor = saved.latest, saved.actor, saved.pages, saved.cursor
+        while not pages or cursor is not None:
+            if pages >= LINEAR_HISTORY_MAX_PAGES:
+                self._histories.pop(key, None)
+                raise GitHubAdapterError("Linear history exceeds the page limit")
+            if cursor is not None:
+                data = self._request(LINEAR_HISTORY_QUERY, {"issue": issue_id, "after": cursor})
+                issue = data.get("issue")
+                if not isinstance(issue, dict) or (stamp is not None and (
+                    issue.get("id") != issue_id or issue.get("updatedAt") != version
+                )):
+                    self._histories.pop(key, None)
+                    raise GitHubAdapterError("Linear issue changed during history pagination")
+                connection = issue.get("history")
+            if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
+                return incomplete()
+            for entry in connection["nodes"]:
+                if not isinstance(entry, dict):
+                    return incomplete()
+                if (entry.get("toState") or {}).get("name") == state:
+                    when = _text(entry.get("createdAt"))
+                    if not when:
+                        return incomplete()
+                    if latest is None or when >= latest:
+                        latest = when
+                        actor = (entry.get("actor") or {}).get("id")
+            pages += 1
+            page = connection.get("pageInfo", {})
+            if not isinstance(page, dict) or (stamp is not None and type(page.get("hasNextPage")) is not bool):
+                return incomplete()
+            cursor = None
+            if page.get("hasNextPage") is True:
+                cursor = page.get("endCursor")
+                if not isinstance(cursor, str) or not cursor:
+                    return incomplete()
+            if stamp is not None and (cursor is not None or pages > 1):
+                self._histories[key] = _HistoryProgress(
+                    stamp, cursor, pages, latest, actor, expires,
+                )
+                if len(self._histories) > _HISTORY_LIMIT:
+                    self._histories.popitem(last=False)
+        return actor if latest is not None else (node.get("creator") or {}).get("id")
 
     def _relations(self, issue_id: str, node: dict[str, Any]) -> list[object]:
         """Every inverse relation of the issue: the intake page, then the rest."""

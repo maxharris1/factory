@@ -218,3 +218,66 @@ def test_identical_allowlists_leave_room_for_dirty_discovery(
             sum(_linear_request_complexity(request["query"]) for request in requests)
             <= COMPLEXITY_LIMIT
         )
+
+
+def test_cold_intake_finishes_paginated_histories_across_budget_windows():
+    from lib.intake_live import LINEAR_HISTORY_QUERY
+    from tests.test_intake_live import linear_node
+
+    class LongHistory(Linear):
+        def __call__(self, url, headers, body, timeout):
+            request = json.loads(body)
+            query = request["query"]
+            if query not in (LINEAR_ASSIGNED_INTAKE_QUERY, LINEAR_HISTORY_QUERY):
+                return super().__call__(url, headers, body, timeout)
+            self.requests.append(request)
+            if query == LINEAR_HISTORY_QUERY:
+                identifier = request["variables"]["issue"]
+                issue = {"id": identifier, "updatedAt": version, "history": {
+                    "nodes": [{"createdAt": version, "toState": {"name": "In Progress"},
+                               "actor": {"id": "other" if identifier == "uuid-109" else "max"}}],
+                    "pageInfo": {"hasNextPage": False}}}
+                return HTTPResult(200, json.dumps({"data": {"issue": issue}}))
+            nodes = []
+            for number in range(101, 110):
+                node = linear_node(number)
+                node.update(updatedAt=version, project={"id": "proj-1"}, assignee={"id": "user-1"})
+                node["history"]["pageInfo"] = {"hasNextPage": True, "endCursor": "more"}
+                nodes.append(node)
+            return HTTPResult(200, json.dumps({"data": {"issues": {"nodes": nodes}}}))
+
+    version = "2026-12-01T00:00:00Z"
+    linear, clock = LongHistory(), Clock()
+    source, _ = source_for(replace(webhook_config(), poll_seconds=30), linear, clock=clock)
+    source.linear_dirty = FakeDirty()
+    source.active_tickets = lambda: frozenset((REPO, ticket) for ticket in TRACKED)
+    refs = tuple(TicketRef(REPO, ticket, "linear") for ticket in TRACKED)
+    projects = [f"proj-{i}" for i in range(7)]
+    allowed = {project: frozenset({"user-1"}) for project in projects[1:]}
+    client = LinearIntakeClient(source, dict.fromkeys(projects, REPO))
+    counts = []
+    for _ in range(5):
+        source.begin_cycle()
+        source.linear_states(refs)
+        if source._linear_due:
+            with source.discovery():
+                source.reserve_tracked_linear(len(refs))
+                try:
+                    items = client.linear_intake(frozenset(projects), "In Progress", allowed)
+                except PollSourceError as exc:
+                    assert "budget is exhausted" in str(exc)
+                    counts.append(0)
+                else:
+                    assert len(items) == 9 and items[-1].applied_by == "other"
+                    counts.append(len(items))
+            source.linear_candidates(LINEAR_HANDOFF_QUERY, exclude=frozenset(TRACKED), reserve=len(refs))
+        source.tracked_tickets(refs)
+        source.end_cycle()
+        requests = linear.take()
+        if any(intake_read(r) for r in requests):
+            assert sum(map(intake_read, requests)) == 2
+            assert any(r["variables"].get("id") in TRACKED for r in requests)
+        assert source._linear_requests <= REQUEST_LIMIT
+        assert source._linear_complexity <= COMPLEXITY_LIMIT
+        clock.now += 30
+    assert counts == [0, 9, 9]
