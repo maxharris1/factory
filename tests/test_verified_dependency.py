@@ -528,6 +528,7 @@ def test_ac3_not_wired_live():
         "lib/verified_dependency.py",
     }
     assert mentions("verified_dependency") == {
+        "lib/correction_gate.py",
         "lib/correction_input.py",
         "lib/dispatch/holds.py",
         "lib/feeder/runner.py",

@@ -56,6 +56,10 @@ def pair(consumer=C, *, prepared=None, **changes):
     return replace(PAIR, consumer=consumer, prepared=replace(prepared or PREPARED, **inner), **changes)
 
 
+SECOND = pair(C2, source=D, correction=E, correction_pr=78)
+NO_PLAN = {"plan_branch": None, "plan_source_sha": None, "plan_base_sha": None, "plan_files": None}
+
+
 def prepared(**changes):
     return replace(PAIR, prepared=replace(PREPARED, **changes))
 
@@ -85,6 +89,10 @@ def failed(reason, pairings, gated=GATED, consumers=(C,), **kwargs):
 MISSING = [
     failed("correction-unpaired", [], known_corrections=[B]),
     failed("correction-unpaired", [PAIR], BOTH, (C2,)),
+    failed("correction-unpaired", [PAIR], blocked(C, A, B, D), known_corrections=[D]),
+    failed("correction-unpaired", [PAIR, SECOND], blocked(C, A, B, E) | blocked(C2, D, E)),
+    failed("correction-unpaired", [], blocked(C, gh(0)), known_corrections=[gh(0)]),
+    failed("correction-unpaired", [PAIR, pair(C2, correction=gh(0))], GATED | blocked(D, gh(0)), (D,)),
     failed("correction-blocker-missing", [PAIR], ORDINARY),
     failed("correction-blocker-missing", [PAIR], GATED | blocked(C, A)),
     failed("correction-blocker-missing", [PAIR], GATED | blocked(C, B)),
@@ -141,6 +149,7 @@ STALE = [
     failed("correction-stale", [PAIR], results={(C, A): object()}),
 ]
 TWIN = Ref("github", "Org/Repo", C.key)
+SAME_BRANCH = Ref("linear", "org/repo", f"ISSUE-{B.key}")
 CONFLICTING = [
     failed("correction-conflict", [PAIR, pair(C2, correction=D)], BOTH | blocked(C2, A, D), (C, C2)),
     failed("correction-conflict", [PAIR, pair(C2, source=D)], BOTH | blocked(C2, D, B), (C, C2)),
@@ -150,6 +159,14 @@ CONFLICTING = [
         {"correction_pr": 78}, {"correction_head_sha": MOVED}, {"correction_artifact_digest": OTHER_DIGEST},
         {"prepared": replace(PREPARED, base_sha=MOVED, plan_base_sha=MOVED)},
     )),
+    *(failed("correction-conflict", [PAIR, replace(SECOND, **change)], GATED | blocked(C2, D, E), (C, C2)) for change in (
+        {"correction_pr": 77}, {"correction_pr": 77, "correction_head_sha": MOVED},
+    )),
+    failed(
+        "correction-conflict", [PAIR, pair(C2, source=D, correction=SAME_BRANCH, branch=PREPARED.branch, correction_pr=78)],
+        GATED | blocked(C2, D, SAME_BRANCH), (C, C2),
+    ),
+    failed("correction-conflict", [PAIR, pair(C2, prepared=replace(PREPARED, plan_base_sha=MOVED))], BOTH, (C, C2)),
     failed("correction-conflict", [PAIR], GATED | {TWIN: GATED[C]}, (C, TWIN)),
     failed("correction-conflict", [PAIR], results=verified(A) | {(TWIN, A): verified(A)[C, A]}),
 ]
@@ -174,6 +191,11 @@ def test_ac1_relationships_refuse_a_pairing_without_a_consumer(pairings):
     assert refused.value.reason == "correction-unpaired"
 
 
+OTHER_REPO = pair(
+    C2, source=replace(A, repo="org/other"), correction=replace(B, repo="org/other"), correction_head_sha=MOVED,
+)
+
+
 @pytest.mark.parametrize("pairings,gated,kwargs", [
     ([PAIR], GATED, {}),
     ([PAIR, copy.deepcopy(PAIR)], GATED, {}),
@@ -181,7 +203,13 @@ def test_ac1_relationships_refuse_a_pairing_without_a_consumer(pairings):
     ([PAIR], GATED | blocked(B, A), {}),
     ([PAIR], GATED | blocked(E, F) | blocked(F, E), {}),
     ([PAIR], GATED, {"results": verified(A) | verified(B)}),
-    ([prepared(plan_branch=None, plan_source_sha=None, plan_base_sha=None, plan_files=None)], GATED, {}),
+    ([prepared(**NO_PLAN)], GATED, {}),
+    ([PAIR, pair(C2, prepared=replace(PREPARED, **NO_PLAN))], BOTH, {}),
+    ([pair(C2, prepared=replace(PREPARED, **NO_PLAN)), PAIR], BOTH, {}),
+    ([PAIR, prepared(**NO_PLAN)], GATED, {}),
+    ([PAIR], blocked(C, A, B, F), {"known_corrections": [B, D]}),
+    ([PAIR, SECOND], GATED | blocked(C2, D, E), {}),
+    ([PAIR, OTHER_REPO], GATED | blocked(C2, OTHER_REPO.prepared.source, OTHER_REPO.prepared.correction), {}),
     ([prepared(source=Ref("linear", "Org/Repo", A.key.lower()))], GATED, {}),
 ])
 def test_ac1_relationships_resolve_one_valid_pairing(pairings, gated, kwargs):

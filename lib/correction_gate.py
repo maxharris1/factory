@@ -163,10 +163,28 @@ def _pairing_reasons(pairing: CorrectionPairing) -> set[CorrectionGateReason]:
     return found
 
 
+def _with_plan(pairing: CorrectionPairing) -> CorrectionPairing:
+    """Fill each omitted plan field with its bound value, so leaving one out is not a difference."""
+    prepared = pairing.prepared
+    if not isinstance(prepared, PreparedCorrection):
+        return pairing
+    return replace(pairing, prepared=replace(
+        prepared,
+        plan_branch=prepared.branch if prepared.plan_branch is None else prepared.plan_branch,
+        plan_source_sha=prepared.source_head_sha if prepared.plan_source_sha is None else prepared.plan_source_sha,
+        plan_base_sha=prepared.base_sha if prepared.plan_base_sha is None else prepared.plan_base_sha,
+        plan_files=prepared.files if prepared.plan_files is None else prepared.plan_files,
+    ))
+
+
 def _conflicts(left: CorrectionPairing, right: CorrectionPairing) -> bool:
-    if left.prepared.source != right.prepared.source and left.prepared.correction != right.prepared.correction:
+    same_repo = left.prepared.correction.repo == right.prepared.correction.repo
+    if not (
+        left.prepared.source == right.prepared.source or left.prepared.correction == right.prepared.correction
+        or same_repo and (left.correction_pr == right.correction_pr or left.prepared.branch == right.prepared.branch)
+    ):
         return False
-    return left.prepared != right.prepared or (
+    return _with_plan(left).prepared != _with_plan(right).prepared or (
         (left.correction_pr, left.correction_head_sha, left.correction_artifact_digest)
         != (right.correction_pr, right.correction_head_sha, right.correction_artifact_digest)
     )
@@ -207,9 +225,9 @@ def check_relationships(
         raise CorrectionRefused("correction-unpaired")
     canonical = [_canon_pairing(pairing) for pairing in pairings]
     linked = [pairing for pairing in canonical if _has_refs(pairing)]
-    known = {_canon_ref(ref) for ref in known_corrections} | {
-        _canon_ref(pairing.prepared.correction) for pairing in canonical
-        if isinstance(pairing.prepared, PreparedCorrection)
+    known = {_canon_ref(ref) or ref for ref in known_corrections} | {
+        pairing.prepared.correction for pairing in canonical
+        if isinstance(pairing.prepared, PreparedCorrection) and isinstance(pairing.prepared.correction, Ref)
     }
     names: dict[Ref, list[Ref]] = {}
     blockers: dict[Ref, set[Ref]] = {}
@@ -236,9 +254,10 @@ def check_relationships(
     for consumer in scope:
         found: set[CorrectionGateReason] = set()
         mine = [pairing for pairing in canonical if pairing.consumer == consumer]
-        if not mine:
+        paired = {pairing.prepared.correction for pairing in mine if _has_refs(pairing)}
+        if not mine or (blockers.get(consumer, set()) & known) - paired:
             found.add("correction-unpaired")
-        if len(names.get(consumer, ())) > 1 or any(pairing != mine[0] for pairing in mine):
+        if len(names.get(consumer, ())) > 1 or any(_with_plan(pairing) != _with_plan(mine[0]) for pairing in mine):
             found.add("correction-conflict")
         for pairing in mine:
             found |= _pairing_reasons(pairing)
