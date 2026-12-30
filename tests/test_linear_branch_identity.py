@@ -426,9 +426,9 @@ def test_the_driver_inbox_shows_the_hold_until_the_branch_is_fixed(tmp_path: Pat
     try:
         chrome.send("Page.enable", chrome.session)
         chrome.send("Page.navigate", chrome.session, url=f"http://127.0.0.1:{server.server_port}/inbox.html")
-        chrome.wait_for("!!document.querySelector('#in-owners button[data-owner=\"driver\"]')", "the inbox")
+        chrome.wait_for("document.getElementById('link-text')?.textContent === 'LIVE'", "the live inbox")
         chrome.run("document.querySelector('#in-owners button[data-owner=\"driver\"]').click(); true")
-        chrome.wait_for(f"!!{flag}", "the branch flag")
+        chrome.wait_for(f"!document.getElementById('in-driver').hidden && !!{flag}", "the branch flag on its tab")
         shown = chrome.run(f"{flag}.textContent")
         assert isinstance(shown, str) and board.key in shown
         assert str(validate_linear_branch("max/aut-7..x", issue_key=board.key)) in shown
@@ -436,7 +436,7 @@ def test_the_driver_inbox_shows_the_hold_until_the_branch_is_fixed(tmp_path: Pat
         board.intake(board.ticket)
         assert board.feed() == [board.key]
         publish()
-        chrome.wait_for(f"!{flag}", "the driver inbox without the flag, with no reload")
+        chrome.wait_for(f"!document.getElementById('in-driver').hidden && !{flag}", "the tab without it, no reload")
     finally:
         chrome.close()
         server.shutdown()
