@@ -38,18 +38,22 @@ from lib.outbound import mask
 from lib.ownership import RELEASED
 from lib.poll.errors import PollSourceError, RetryablePollSourceError
 from lib.linear_split import (
+    LINEAR_ISSUE_ID_QUERY,
     CreatedLinearChild,
     LinearChildMarker,
     LinearChildSpec,
     LinearIssueSnapshot,
     LinearPlanSnapshot,
+    LinearSplitClient,
     LinearSplitCreateResult,
     LinearSplitDecision,
     LinearSplitProposal,
     LinearSplitTarget,
+    NativeBlockerEdge,
     ReturnedLinearChild,
     SourceRevisionBinding,
     SplitDefect,
+    _resolve_external_blocker_id,
     child_marker,
     child_marker_prefix,
     create_linear_split_children,
@@ -1153,6 +1157,77 @@ def test_split_child_and_blocks_reads_pass_the_write_gate(db: Database) -> None:
     assert client.linear_blocks(ISSUE_ID) == ("blocker-1",)
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"issue": None},
+        {"issue": {"identifier": "AUT-6", "id": "reply-echo"}},
+        {"issue": {"identifier": "AUT-5", "id": " "}},
+        {"issue": {"identifier": "AUT-5", "id": " reply-echo "}},
+        {"issue": {"identifier": "AUT-5", "id": 5}},
+        {"issue": {"identifier": "AUT-5"}},
+        {"issue": {"id": "reply-echo"}},
+        {"issue": "reply-echo"},
+        _RawReply({"errors": ["reply-echo"], "data": {"issue": {"identifier": "AUT-5", "id": "ext-5"}}}),
+        _RawReply({}),
+        _RawReply(None),
+        None,
+        RuntimeError("secret-token"),
+    ],
+)
+def test_resolve_external_blocker_id_fails_closed(reply: object) -> None:
+    source = FakeSource(reply)
+    result = _resolve_external_blocker_id(LinearIntakeClient(source, REPOS), "AUT-5")
+
+    assert isinstance(result, SplitDefect)
+    assert (result.code, result.field) == ("unresolved-external-blocker", "external_blockers")
+    assert "reply-echo" not in result.message and "secret-token" not in result.message
+    if isinstance(reply, RuntimeError):
+        assert "RuntimeError" in result.message
+    assert source.documents == [{"query": LINEAR_ISSUE_ID_QUERY, "variables": {"issue": "AUT-5"}}]
+    assert _mutations(source) == []
+
+
+def test_resolve_external_blocker_id_reads_fresh_through_gate(db: Database) -> None:
+    assert callable(LinearSplitClient.linear_blocks)
+    assert callable(LinearSplitClient.create_linear_blocks)
+    source = GatedSource(
+        WriteGate(db.connect, shared_config(linear=True)),
+        {"issue": {"identifier": "AUT-5", "id": "ext-5"}},
+        {"issue": {"identifier": "AUT-5", "id": "ext-6"}},
+    )
+    client = LinearIntakeClient(source, REPOS)
+    bad = _resolve_external_blocker_id(client, "aut-5")
+    assert isinstance(bad, SplitDefect) and bad.code == "unresolved-external-blocker"
+    assert source.documents == []
+    assert _resolve_external_blocker_id(client, "AUT-5") == "ext-5"
+    assert _resolve_external_blocker_id(client, "AUT-5") == "ext-6"
+    assert len(source.documents) == 2
+
+
+@pytest.mark.parametrize("reply", [None, {"identifier": "AUT-6", "id": "ext-6"}, RuntimeError("secret-token")])
+def test_resolve_external_blocker_id_prefers_client_lookup(reply: object) -> None:
+    keys = []
+
+    class Client(LinearIntakeClient):
+        def linear_issue_id(self, key: str) -> object:
+            keys.append(key)
+            if len(keys) == 1:
+                return {"identifier": key, "id": "ext-5"}
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+    source = FakeSource()
+    client = Client(source, REPOS)
+    assert _resolve_external_blocker_id(client, "AUT-5") == "ext-5"
+    result = _resolve_external_blocker_id(client, "AUT-5")
+    assert isinstance(result, SplitDefect) and result.code == "unresolved-external-blocker"
+    assert "secret-token" not in result.message
+    assert keys == ["AUT-5", "AUT-5"]
+    assert source.documents == []
+
+
 @pytest.fixture(autouse=True)
 def _isolate_linear_split_coordination(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "orch-state"))
@@ -1314,6 +1389,34 @@ def test_create_inactive_by_default_stops_privately_with_zero_requests(kwargs: d
     assert result.stopped is not None
     assert (result.stopped.code, result.stopped.field) == ("adapter-inactive", "activate")
     assert source.documents == []
+
+
+@pytest.mark.parametrize(
+    "edge, field",
+    [
+        (NativeBlockerEdge("part-1", None, "part-9"), "blocked_part_id"),
+        (NativeBlockerEdge("part-9", None, "part-2"), "blocker_part_id"),
+        (NativeBlockerEdge(None, "aut-5", "part-2"), "blocker_issue_key"),
+        (NativeBlockerEdge(None, "AUT-0", "part-2"), "blocker_issue_key"),
+        (NativeBlockerEdge("part-2", None, "part-2"), "blocker_edges"),
+    ],
+)
+def test_create_rejects_invalid_blocker_edges_with_zero_requests(edge: NativeBlockerEdge, field: str) -> None:
+    _, _, target, proposal, decision, approvals = _create_fixture()
+    external = NativeBlockerEdge(None, "AUT-5", "part-1")
+    proposal = replace(proposal, blocker_edges=(*proposal.blocker_edges, external, edge))
+    source = FakeSource()
+
+    result = create_linear_split_children(
+        proposal, decision, client=LinearIntakeClient(source, REPOS), target=target, approvals=approvals, activate=True
+    )
+
+    assert source.documents == []
+    assert not result.ok and result.children == () and result.relations_added == ()
+    assert result.stopped is not None
+    code = "self-blocker-edge" if field == "blocker_edges" else "invalid-blocker-edge"
+    assert (result.stopped.code, result.stopped.field) == (code, field)
+    assert result.stopped.part_id == (None if field == "blocked_part_id" else "part-2")
 
 
 @pytest.mark.parametrize(
