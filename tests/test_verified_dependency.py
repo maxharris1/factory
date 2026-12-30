@@ -515,11 +515,13 @@ def test_ac3_evaluation_has_no_side_effects(monkeypatch):
 
 def test_ac3_not_wired_live():
     root = Path(verified_dependency.__file__).parents[1]
-    names = ("verified_review_heads", "evaluate_blocker_waits", "verified_dependency")
     files = [*(root / "lib").rglob("*.py"), *(path for path in (root / "bin").rglob("*") if path.is_file())]
-    mentions = {
-        path.relative_to(root).as_posix()
-        for path in files
-        if any(name in path.read_text(errors="ignore") for name in names)
-    }
-    assert mentions == {"lib/feeder_gates.py", "lib/verified_dependency.py"}
+    texts = {path.relative_to(root).as_posix(): path.read_text(errors="ignore") for path in files}
+
+    def mentions(*names):
+        return {path for path, text in texts.items() if any(name in text for name in names)}
+
+    evaluators = ("evaluate_blocker_waits", "evaluate_verified_dependency", "verify_review_target")
+    assert mentions("verified_review_heads", *evaluators) == {"lib/feeder_gates.py", "lib/verified_dependency.py"}
+    assert mentions("verified_dependency") == {"lib/feeder_gates.py", "lib/queue.py", "lib/verified_dependency.py"}
+    assert mentions("factory_review_evidence") == {"lib/queue.py"}

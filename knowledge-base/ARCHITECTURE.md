@@ -193,6 +193,13 @@ non-draft PR against the expected repository, number and base branch. It returns
 the full head and base commit IDs for further checks. A generic `started` state
 alone is insufficient ([target tests](../tests/test_verified_dependency.py)).
 
+`factory_review_evidence` in the [queue](../lib/queue.py) lets that check count a
+Factory approval when the PR has no native one. The verdict must be the handoff of a
+done review job on the same PR, from a trusted author, unedited, at the job's exact
+head, with `base_sha` in the job's detail and the approval accepted by the dispatcher.
+Review jobs do not record `base_sha` yet and nothing in production calls the adapter
+([adapter tests](../tests/test_verified_dependency_lifecycle.py)).
+
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
 the PR's own number if there is no such row. With `follow_up.max_depth` set, the
