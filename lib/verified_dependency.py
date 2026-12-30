@@ -231,6 +231,8 @@ def evaluate_verified_dependency(
         login = review.reviewer.strip().casefold()
         if not login or review.submitted_at is None or not isfinite(review.submitted_at):
             return _reject(policy, "incomplete-read", "Missing reviewer or invalid submission time")
+        if review.state != "COMMENTED" and review.state not in _REVIEW_TIE_PRIORITY:
+            return _reject(policy, "incomplete-read", "Unrecognized review state")
         if review.submitted_at > snapshot.read.read_at:
             return _reject(policy, "stale-read", "Review was submitted after the snapshot was read")
         if review.state in _REVIEW_TIE_PRIORITY:
