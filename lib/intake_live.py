@@ -17,10 +17,11 @@ Reads:
   `labeled` event for that label (`issues/<n>/events`). That lookup is cached
   on the issue's updated_at, which GitHub bumps on every label change;
 * linear_intake: issues in any of a repo's projects and in the workflow
-  state (assigned to a listed user, for a project with linear_assignees),
-  every page of them, and for each, who moved it there: the actor of the
-  latest history entry whose toState is that state, or the creator when the
-  issue was created in that state;
+  state (assigned to a listed user, for a project with linear_assignees;
+  projects with the same list share one query), every page of them, and for
+  each, who moved it there: the actor of the latest history entry whose
+  toState is that state, or the creator when the issue was created in that
+  state;
 * tree_paths: every file path at a commit, or under one folder of it
   (one recursive `git/trees` read of `<sha>` or `<sha>:<folder>`), and
   whether GitHub truncated it, to find the verify skill (#1029);
@@ -164,8 +165,9 @@ PULL_LANDING_QUERY = (
 PULL_COMMITS_PAGE = 250
 PULL_COMMITS_MAX_PAGES = 40
 _ISSUE_UNFINISHED = {"NOT_PLANNED": "closed as not planned", "DUPLICATE": "closed as duplicate"}
-# 40 pages of 50: past that the read fails, rather than feed from a partial
-# list that could hide an urgent ticket.
+# 40 pages of 50 for each group of projects read together: past that the whole
+# read fails, rather than feed from a partial list that could hide an urgent
+# ticket.
 LINEAR_INTAKE_MAX_PAGES = 40
 LINEAR_COMMENTS_QUERY = (
     "query($issue: String!) { issue(id: $issue) { comments(first: 100) "
@@ -973,16 +975,15 @@ class LinearIntakeClient:
             nodes.extend(
                 self._intake_nodes(LINEAR_INTAKE_QUERY, {"projects": open_projects, "state": state})
             )
-        allowlisted_projects = sorted(project_id for project_id in project_ids if project_id in assignees)
-        for project_id in allowlisted_projects:
+        groups: dict[frozenset[str], list[str]] = {}
+        for project_id in sorted(project_ids.intersection(assignees)):
+            if allowed := assignees[project_id]:
+                groups.setdefault(allowed, []).append(project_id)
+        for allowed, projects in groups.items():
             nodes.extend(
                 self._intake_nodes(
                     LINEAR_ASSIGNED_INTAKE_QUERY,
-                    {
-                        "projects": [project_id],
-                        "state": state,
-                        "assignees": sorted(assignees[project_id]),
-                    },
+                    {"projects": projects, "state": state, "assignees": sorted(allowed)},
                 )
             )
         found: list[IntakeIssue] = []
