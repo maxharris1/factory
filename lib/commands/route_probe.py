@@ -326,6 +326,10 @@ class _SafeParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise ProbeRefusal("usage")
 
+    def print_help(self, file: object = None) -> None:
+        """argparse would leave the text for Python to flush at exit, past main()'s error handling."""
+        _write(self.format_help())
+
 
 class _Once(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None) -> None:

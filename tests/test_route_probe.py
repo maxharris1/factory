@@ -822,3 +822,32 @@ def test_module_stdout_failure_is_bounded(tmp_path: Path) -> None:
     with _server(OK) as (port, _), open("/dev/full", "w") as full:
         ran = _run_module("--config", str(_config(tmp_path, local=f"http://127.0.0.1:{port}")), stdout=full)
     assert (ran.returncode, ran.stderr) == (2, "route_probe: error=internal\n")
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_module_help_write_failure_is_bounded(flag: str) -> None:
+    with open("/dev/full", "w") as full:
+        ran = _run_module(flag, stdout=full)
+    assert (ran.returncode, ran.stderr) == (2, "route_probe: error=internal\n")
+
+
+def test_module_help_to_a_closed_pipe_is_bounded() -> None:
+    reader, writer = os.pipe()
+    os.close(reader)
+    with open(writer, "w") as broken:
+        ran = _run_module("--help", stdout=broken)
+    assert (ran.returncode, ran.stderr) == (2, "route_probe: error=internal\n")
+
+
+def test_help_without_stdout_is_bounded(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # Python sets sys.stdout to None when it starts with that descriptor closed.
+    monkeypatch.setattr(sys, "stdout", None)
+    assert route_probe.main(["--help"]) == 2
+    assert capsys.readouterr().err == "route_probe: error=internal\n"
+
+
+def test_module_help_still_prints() -> None:
+    ran = _run_module("--help", stdout=subprocess.PIPE)
+    assert (ran.returncode, ran.stderr) == (0, "")
+    assert ran.stdout.startswith("usage: route_probe ") and ran.stdout.endswith("print one JSON line\n")
