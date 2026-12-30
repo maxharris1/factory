@@ -28,9 +28,20 @@ from lib.orch_yml import load_orch_yml
 Vantage = Literal["remote", "local"]
 Outcome = Literal["http_response", "redirect_refused", "oversize_body", "timeout", "tls_error", "transport_error"]
 HttpClass = Literal[
-    "none", "http_2xx", "http_3xx", "http_401", "http_403", "http_4xx", "http_503", "http_5xx", "http_other",
+    "none", "http_200", "http_2xx", "http_3xx", "http_401", "http_403", "http_4xx", "http_503", "http_5xx", "http_other",
 ]
+ServerSignal = Literal["none", "dashboard_server", "proxy_or_other"]
+Classification = Literal[
+    "valid_read", "auth_challenge", "service_unavailable", "timeout", "tls_error", "transport_error",
+    "redirect_refused", "oversize_body", "invalid_payload", "unexpected_http",
+]
+Freshness = Literal["fresh", "stale", "unknown"]
+PollerHealth = Literal["ok", "late", "stale", "unknown", "none"]
 
+STALE_AFTER_SECONDS = 180
+FUTURE_SKEW_SECONDS = 30
+_SNAPSHOT_SCHEMA = "factory-dashboard/v1"
+_UTC_STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", re.ASCII)
 BODY_CAP = 1024 * 1024
 CONFIG_CAP = 64 * 1024
 _HEADERS = (("Accept", "application/json"), ("User-Agent", "factory-route-probe"), ("Connection", "close"))
@@ -39,7 +50,7 @@ _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DNS_NAME = re.compile(rf"(?=.{{1,253}}\Z){_LABEL}(?:\.{_LABEL})*", re.ASCII)
 _AUTHORITY = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[0-9A-Za-z.-]+)(?::[0-9]+)?")
 _FORBIDDEN = re.compile(r"[%@?#\\\s]")
-_EXACT_CLASSES: dict[int, HttpClass] = {401: "http_401", 403: "http_403", 503: "http_503"}
+_EXACT_CLASSES: dict[int, HttpClass] = {200: "http_200", 401: "http_401", 403: "http_403", 503: "http_503"}
 _CLASSES: dict[int, HttpClass] = {2: "http_2xx", 3: "http_3xx", 4: "http_4xx", 5: "http_5xx"}
 _INTERIM_CAP = 10
 _APPROVAL = object()
@@ -63,7 +74,7 @@ _FIELDS = {
     "vantage": re.compile("|".join(get_args(Vantage))),
     "outcome": re.compile("|".join(get_args(Outcome))),
     "http_class": re.compile("|".join(get_args(HttpClass))),
-    "observed_at": re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", re.ASCII),
+    "observed_at": _UTC_STAMP,
 }
 
 
@@ -102,6 +113,20 @@ class Probe:
     http_class: HttpClass
     observed_at: str
     body: bytes = field(default=b"", repr=False)
+    server_signal: ServerSignal = "none"
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    vantage: Vantage
+    outcome: Classification
+    http_class: HttpClass
+    server_signal: ServerSignal
+    observed_at: str
+    snapshot_at: str | None = None
+    freshness: Freshness = "unknown"
+    freshness_age_seconds: int | None = None
+    poller_health: PollerHealth = "none"
 
 
 def _ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -145,7 +170,7 @@ def _read_text(path: str | Path) -> str:
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     found = dict(pairs)
     if len(found) != len(pairs):
-        raise ProbeRefusal("config_invalid")
+        raise ValueError("duplicate key")
     return found
 
 
@@ -282,14 +307,24 @@ def _strict_context() -> ssl.SSLContext:
     return context
 
 
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _server_signal(headers: http.client.HTTPMessage) -> ServerSignal:
+    values = [text for value in headers.get_all("Server", []) if (text := value.strip(" \t"))]
+    if not values:
+        return "none"
+    if len(values) == 1 and re.fullmatch(r"factory-dashboard(?:/[0-9A-Za-z._-]+)?", values[0]):
+        return "dashboard_server"
+    return "proxy_or_other"
+
+
 def fetch(origin: Origin, *, timeout: float) -> Probe:
     """Send one fixed GET. `timeout` bounds each socket operation, not the whole probe."""
     if type(origin) is not Origin:
         raise TypeError("fetch() needs an approved Origin")
-    observed_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    def probe(outcome: Outcome, http_class: HttpClass = "none", body: bytes = b"") -> Probe:
-        return Probe(origin.vantage, outcome, http_class, observed_at, body)
+    observed_at = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
 
     connection = (
         http.client.HTTPSConnection(origin.host, origin.port, timeout=timeout, context=_strict_context())
@@ -304,20 +339,99 @@ def fetch(origin: Origin, *, timeout: float) -> Probe:
         connection.endheaders()
         response = connection.getresponse()
         http_class = _EXACT_CLASSES.get(response.status) or _CLASSES.get(response.status // 100, "http_other")
+        signal = _server_signal(response.headers)
         if http_class == "http_3xx":
-            return probe("redirect_refused", http_class)
+            return Probe(origin.vantage, "redirect_refused", http_class, observed_at, server_signal=signal)
         body = response.read(BODY_CAP + 1)
         if len(body) > BODY_CAP:
-            return probe("oversize_body", http_class)
-        return probe("http_response", http_class, body)
+            return Probe(origin.vantage, "oversize_body", http_class, observed_at, server_signal=signal)
+        return Probe(origin.vantage, "http_response", http_class, observed_at, body, signal)
     except TimeoutError:
-        return probe("timeout")
+        return Probe(origin.vantage, "timeout", "none", observed_at)
     except ssl.SSLError:
-        return probe("tls_error")
+        return Probe(origin.vantage, "tls_error", "none", observed_at)
     except (OSError, http.client.HTTPException):
-        return probe("transport_error")
+        return Probe(origin.vantage, "transport_error", "none", observed_at)
     finally:
         connection.close()
+
+
+def _utc(value: object) -> datetime | None:
+    if isinstance(value, str) and _UTC_STAMP.fullmatch(value):
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(value)
+    return None
+
+
+def _reject_constant(_: str) -> NoReturn:
+    raise ValueError("non-standard JSON constant")
+
+
+def _snapshot(body: bytes) -> tuple[datetime, PollerHealth] | None:
+    try:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != _SNAPSHOT_SCHEMA:
+        return None
+    generated = _utc(data.get("generated_at"))
+    epoch = data.get("generated_at_epoch")
+    if generated is None or type(epoch) not in (int, float):
+        return None
+    second = int(generated.timestamp())
+    if not second <= epoch < second + 1:
+        return None
+
+    poller = data.get("poller", {})
+    if not isinstance(poller, dict):
+        return None
+    health = poller.get("health", {})
+    if not isinstance(health, dict):
+        return None
+    if "state" not in health:
+        return generated, "none"
+    state = health["state"]
+    if not isinstance(state, str):
+        return None
+    return generated, state if state in ("ok", "late", "stale") else "unknown"
+
+
+def classify(probe: Probe, *, stale_after: int = STALE_AFTER_SECONDS) -> ProbeResult:
+    observed = _utc(probe.observed_at)
+    if (
+        observed is None or probe.vantage not in _VANTAGES or probe.outcome not in get_args(Outcome)
+        or probe.http_class not in get_args(HttpClass) or probe.server_signal not in get_args(ServerSignal)
+    ):
+        raise ProbeRefusal("internal")
+
+    def result(outcome: Classification) -> ProbeResult:
+        return ProbeResult(probe.vantage, outcome, probe.http_class, probe.server_signal, probe.observed_at)
+
+    if probe.outcome != "http_response":
+        return result(probe.outcome)
+    if probe.http_class in ("http_401", "http_403"):
+        return result("auth_challenge")
+    if probe.http_class == "http_503":
+        return result("service_unavailable")
+    if probe.http_class != "http_200":
+        return result("unexpected_http")
+
+    snapshot = _snapshot(probe.body)
+    if snapshot is None:
+        return result("invalid_payload")
+    generated, health = snapshot
+    age = int((observed - generated).total_seconds())
+    freshness: Freshness
+    if health == "stale" or age > stale_after:
+        freshness = "stale"
+    elif age < -FUTURE_SKEW_SECONDS or health == "unknown":
+        freshness = "unknown"
+    else:
+        freshness = "fresh"
+    return ProbeResult(
+        probe.vantage, "valid_read", probe.http_class, probe.server_signal, probe.observed_at,
+        generated.isoformat().replace("+00:00", "Z"), freshness, age, health,
+    )
 
 
 class _SafeParser(argparse.ArgumentParser):
@@ -376,7 +490,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             origins = _origins(config=args.config, orch=args.orch, http_env=args.http_env)
             probes = [fetch(origin, timeout=_TIMEOUT) for origin in origins]
             _write(_render(probes, args.json))
-        return 0 if all((probe.outcome, probe.http_class) == ("http_response", "http_2xx") for probe in probes) else 1
+        complete = all(p.outcome == "http_response" and p.http_class in ("http_200", "http_2xx") for p in probes)
+        return 0 if complete else 1
     except ProbeRefusal as refusal:
         label = str(refusal) if str(refusal) in _LABELS else "internal"
     except KeyboardInterrupt:

@@ -1173,6 +1173,15 @@ terminal; an overlay cannot take it away. The
 [writer tests](../tests/test_orch_settings.py) cover conflicts, rollback,
 concurrent writers and a kill during the write.
 
+## Read a dashboard route probe
+
+The [route probe](../lib/commands/route_probe.py) reports HTTP 200 as
+`http_200` and other 2xx responses as `http_2xx`. A successful CLI exit means
+every configured route returned a complete 2xx response. Only a 200 can yield
+a `valid_read` from `classify()`. Check freshness separately for each vantage.
+The [probe tests](../tests/test_route_probe.py) cover stale poller reports,
+clock skew and the 180-second age limit.
+
 ## Refresh a live dashboard handler
 
 For explicitly authorized maintenance, a host administrator can run
