@@ -122,6 +122,9 @@ _PATH_TRAIL = "`'\")]>,;:.!?*"
 _PATH_WORDS = frozenset({"and", "or", "&"})
 _PARENS = re.compile(r"\([^)]*\)")
 _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
+_BOLD = re.compile(r"(?<![\w*/])\*\*(?=[^\s*/])(.*?\S)\*\*(?![\w*/])")
+_LABEL_CLOSE = re.compile(r"^(?:[*_]+(?=\s|$)|\*\*(?=[^\s*/]))")
+_QUOTE_EMPHASIS = re.compile(r"^\*+(?=[`'\"])|(?<=[`'\"])\*+$")
 _EXTENSIONLESS_FILES = frozenset({
     "makefile", "dockerfile", "procfile", "justfile", "vagrantfile",
     "gemfile", "rakefile", "brewfile", "caddyfile",
@@ -457,16 +460,68 @@ def _is_path_token(token: str) -> bool:
     return token.lower() in _EXTENSIONLESS_FILES
 
 
+def _token_path(token: str) -> str:
+    path = token.lstrip(_PATH_LEAD).rstrip(_PATH_TRAIL)
+    path = _LINE_SUFFIX.sub("", path)
+    while path.startswith("./"):
+        path = path[2:]
+    return path if _is_path_token(path) else ""
+
+
 def path_tokens(text: str) -> list[str]:
     """The paths `text` names, read token by token the way a `Touches:` line is."""
-    found: list[str] = []
-    for token in re.split(r"[,\s]+", text):
-        path = token.lstrip(_PATH_LEAD).rstrip(_PATH_TRAIL)
-        path = _LINE_SUFFIX.sub("", path)
-        while path.startswith("./"):
-            path = path[2:]
-        if _is_path_token(path):
-            found.append(path)
+    return [path for token in re.split(r"[,\s]+", text) if (path := _token_path(token))]
+
+
+def _token_globs(token: str, path: str) -> set[str]:
+    """The glob `token` spells, with the outer `*` and `?` that `path` lost, and `path` itself."""
+    previous = None
+    while token != previous:
+        previous = token
+        token = token.lstrip(_PATH_LEAD.replace("*", "")).rstrip(re.sub(r"[*?]", "", _PATH_TRAIL))
+        token = _QUOTE_EMPHASIS.sub("", token)
+    globs = {_LINE_SUFFIX.sub("", token)}
+    # `*/a.css` and `**/a.css` both read as `/a.css`, which names neither.
+    return globs if path.startswith("/") else globs | {path}
+
+
+def unbolded(text: str) -> str:
+    return _BOLD.sub(r"\1", text)
+
+
+def path_globs(text: str) -> list[str]:
+    """`path_tokens`, keeping each path's outer wildcards. Pass text through `unbolded` first."""
+    tokens = re.split(r"[,\s]+", text)
+    return [glob for token in tokens if (path := _token_path(token)) for glob in sorted(_token_globs(token, path))]
+
+
+def touches_globs(body: str) -> dict[str, set[str]]:
+    """The globs behind each `Touches:` path `parse_gate_lines` reads. The key `""` holds
+    those it reads no path from, such as `web*`."""
+    found: dict[str, set[str]] = {}
+    for line in _visible_gate_lines(body):
+        match = _GATE_LINE.match(line)
+        if match is None or match["kind"].lower() != "touches":
+            continue
+        label, colon, value = match["rest"].partition(":")
+        if not colon or label.strip("*_ \t"):
+            continue
+        parsed = _PARENS.sub(" ", _LEAD.sub("", value)).lstrip()
+        text = _PARENS.sub(" ", _LABEL_CLOSE.sub("", value))
+        start = len(text) - len(parsed)
+        if parsed[:1] in ("", ","):  # `_LEAD` also strips a whole first item, such as `*`.
+            start = len(text[:start].rstrip())
+        # NUL cannot occur in a parsed line, so it marks bold without moving any offset.
+        masked = _BOLD.sub("\0\0\\1\0\0", text)
+        for match in re.finditer(r"[^,\s]+", text):
+            if match.end() < start:
+                continue
+            path = _token_path(text[max(start, match.start()):match.end()])
+            token = masked[match.start():match.end()].replace("\0", "")
+            if path:
+                found.setdefault(path, set()).update(_token_globs(token, path))
+            elif "*" in token:
+                found.setdefault("", set()).update(_token_globs(token, "") - {""})
     return found
 
 

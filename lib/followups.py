@@ -28,8 +28,10 @@ from lib.feeder_gates import (
     github_ref,
     matches_at_or_under,
     parse_gate_lines,
+    path_globs,
     path_matches,
     path_tokens,
+    unbolded,
     unfenced_lines,
 )
 from lib.handoff import plan_estimate, plan_estimate_text
@@ -793,9 +795,9 @@ def _ungated(paragraphs: Iterable[str]) -> tuple[str, ...]:
     return tuple(text for text in paragraphs if not parse_gate_lines(text, ""))
 
 
-def _split_write_paths(part: SplitPart, *, include_goal: bool = False) -> tuple[str, ...]:
+def split_write_paths(part: SplitPart, *, include_goal: bool = False, as_globs: bool = False) -> tuple[str, ...]:
     """The paths the part writes: its `Touches:` field, else every path its prose names
-    except the read-only ones (see `_read_only_words`)."""
+    except the read-only ones (see `_read_only_words`). `as_globs` keeps the prose paths' outer wildcards."""
     if part.touches is not None:
         return part.touches
     fields = (
@@ -803,11 +805,15 @@ def _split_write_paths(part: SplitPart, *, include_goal: bool = False) -> tuple[
         if include_goal
         else (part.title, part.scope, *part.criteria)
     )
+    text = "\n".join(fields)
+    if as_globs:
+        text = unbolded(text)
+    read_paths = path_globs if as_globs else path_tokens
     named: list[str] = []
-    for sentence in _SENTENCE_END.split("\n".join(fields)):
+    for sentence in _SENTENCE_END.split(text):
         words = sentence.split()
         read_only = _read_only_words(words)
-        named += [path for i, word in enumerate(words) if i not in read_only for path in path_tokens(word)]
+        named += [path for i, word in enumerate(words) if i not in read_only for path in read_paths(word)]
     return tuple(dict.fromkeys(named))
 
 
@@ -898,7 +904,7 @@ def _split_write_set(
     *,
     include_goal: bool = False,
 ) -> tuple[str, ...]:
-    return tuple(path for path in _split_write_paths(part, include_goal=include_goal) if path_matches(parent, path))
+    return tuple(path for path in split_write_paths(part, include_goal=include_goal) if path_matches(parent, path))
 
 
 def missing_qa_parts(
@@ -913,7 +919,7 @@ def missing_qa_parts(
         write_paths = (
             _split_write_set(part, parent_touches, include_goal=True)
             if parent_touches
-            else _split_write_paths(part, include_goal=True)
+            else split_write_paths(part, include_goal=True)
         )
         if any(matches_at_or_under(qa_paths, path) for path in write_paths) and not any(
             qa_tag(criterion) is not None for criterion in part.criteria
