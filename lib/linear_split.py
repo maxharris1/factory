@@ -12,18 +12,25 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from lib.evidence.criteria import CriteriaEvidence, Criterion, criteria_evidence
 from lib.factory_md import RECOMMENDED_MAX_DEPTH, effective_estimate, padded_estimate, padding_text
-from lib.feeder.template import BODY_LIMIT, parse_intake, ui_surface_warnings
-from lib.feeder_gates import github_refs, matches_at_or_under, parse_gate_lines, path_matches, unfenced_lines
+from lib.feeder.template import BODY_LIMIT, parse_intake
+from lib.feeder_gates import (
+    GateLines,
+    github_refs,
+    matches_at_or_under,
+    parse_gate_lines,
+    path_matches,
+    unfenced_lines,
+)
 from lib.followups import (
     HEADING,
+    SplitPart,
     approved_design_refs,
+    missing_qa_parts,
     split_bounds,
     split_criteria,
     split_design_ref_field,
     split_goal,
-    split_risk,
     split_scope,
-    split_touches,
 )
 from lib.handoff import plan_deletions, plan_estimate
 from lib.intent_snapshot import freeze
@@ -61,8 +68,13 @@ _SPLIT_DEPENDS = re.compile(
     re.IGNORECASE,
 )
 _SPLIT_CRITERION = re.compile(r"ac-[1-9][0-9]*:.*\w", re.IGNORECASE)
-_SPLIT_REQUIRES = re.compile(r"(?:[-*+]\s+)?(?:\*\*|__)?requires(?:\*\*|__)?\s*:", re.IGNORECASE)
-_AC_LABEL = re.compile(r"^(?:\*\*|__|`)?ac-\d+(?:\*\*|__|`)?\s*:\s*", re.IGNORECASE)
+_SPLIT_RESTRICTION = re.compile(
+    r"(?:(?:[-*+]|\d+[.)])\s+)?"
+    r"(?P<field>(?:[*_]+\s*)?(?P<name>touches|risk|requires|design\s+ref)[\s*_]*:(?P<value>.*))",
+    re.IGNORECASE,
+)
+_RISK_WORD = re.compile(r"[\s*_`]*(low|high)(?![a-z0-9-])", re.IGNORECASE)
+_AC_LABEL = re.compile(r"(?P<mark>[*_`]*)\s*ac-\d+", re.IGNORECASE)
 _CLOSED_STATE_TYPES = frozenset(("completed", "canceled"))
 _MARKDOWN_ACTIVE = re.compile(r"[\\`*_\[\]<>&#~]")
 _T = TypeVar("_T")
@@ -622,15 +634,23 @@ def over_size_summary(
     return None, (SplitDefect("not-oversized", f"the plan fits: {reason}", field="estimate"),)
 
 
-def _extract_requires(lines: Iterable[str]) -> tuple[tuple[str, ...], list[str]]:
-    found: list[str] = []
+def _extract_restrictions(lines: Iterable[str]) -> tuple[list[re.Match[str]], list[str]]:
+    found: list[re.Match[str]] = []
     rest: list[str] = []
     for line in lines:
-        match = _SPLIT_REQUIRES.match(line)
+        match = _SPLIT_RESTRICTION.match(line)
         if match:
-            found.append(f"Requires: {line[match.end():]}")
+            found.append(match)
         rest.append("" if match else line)
-    return tuple(sorted(parse_gate_lines("\n".join(found), "").requires)), rest
+    return found, rest
+
+
+def _restriction_values(found: Iterable[re.Match[str]], name: str, group: str = "value") -> list[str]:
+    return [match[group] for match in found if " ".join(match["name"].lower().split()) == name]
+
+
+def _restriction_gates(found: Iterable[re.Match[str]], name: str) -> GateLines:
+    return parse_gate_lines("\n".join(f"{name}: {value}" for value in _restriction_values(found, name)), "")
 
 
 def _parse_depends(
@@ -687,9 +707,14 @@ def parse_linear_split_parts(plan_text: str) -> tuple[tuple[RawSplitPart, ...], 
     if len(blocks) < 2:
         defects.append(SplitDefect("too-few-parts", f"the proposed split has {len(blocks)} parts; it needs at least 2"))
     for number, (title, block) in enumerate(blocks, 1):
-        requires, block = _extract_requires(block)
+        restrictions, block = _extract_restrictions(block)
+        indented = [line.strip() for line in block if line[:1].isspace()]
         scope, block = split_scope(block)
         criteria, block = split_criteria(block)
+        prose = "\n".join((scope, *criteria))
+        restrictions += _extract_restrictions(line for line in indented if line not in prose)[0]
+        risks = map(_RISK_WORD.match, _restriction_values(restrictions, "risk"))
+        touches = _restriction_gates(restrictions, "touches").touches
         estimate = plan_estimate("\n".join(block))
         depends_on_parts, external_blockers, depends_problems = _parse_depends(block, number, len(blocks))
         problems: list[tuple[str, str, str]] = []
@@ -714,12 +739,12 @@ def parse_linear_split_parts(plan_text: str) -> tuple[tuple[RawSplitPart, ...], 
                 estimate=estimate,
                 depends_on_parts=depends_on_parts,
                 external_blockers=external_blockers,
-                risk=split_risk(block),
+                risk=next((risk[1].lower() for risk in risks if risk), None),
                 goal=split_goal(block),
                 scope=scope,
-                touches=split_touches(block),
-                requires=requires,
-                design_refs=split_design_ref_field(block),
+                touches=tuple(sorted(touches)) if _restriction_values(restrictions, "touches") else None,
+                requires=tuple(sorted(_restriction_gates(restrictions, "requires").requires)),
+                design_refs=split_design_ref_field(_restriction_values(restrictions, "design ref", "field")),
             )
         )
     return ((), tuple(defects)) if defects else (tuple(parts), ())
@@ -1685,6 +1710,8 @@ def _globs_contained(
 def _touch_within_parent(child: str, parent_touches: tuple[str, ...]) -> bool:
     if child in parent_touches:
         return True
+    if ".." in child.split("/"):
+        return False
     if _is_valid_literal_path(child):
         return path_matches(parent_touches, child)
     child_globs = _pattern_globs(child)
@@ -1961,22 +1988,37 @@ def _restriction_defects(
             message = f"{item.part_id} names design refs the parent does not approve: {', '.join(unapproved)}"
             defects.append(SplitDefect("unapproved-design-ref", message, part_id=item.part_id, field="design_refs"))
 
-    risks = {item.part_id: item.part.risk for item in ordered}
+    parts = {item.part_id: item.part for item in ordered}
     qa_paths = () if target.factory.qa is None else target.factory.qa.paths
     for child in children:
-        if risks[child.part_id] == "low" and child.risk == "high":
+        part = parts[child.part_id]
+        if part.risk == "low" and child.risk == "high":
             message = f"{child.part_id} says `Risk: low`, but the parent is high risk and its paths are not low risk"
             defects.append(SplitDefect("risk-downgrade", message, part_id=child.part_id, field="risk"))
-        qa_criteria = parse_intake(child.body, ()).qa_criteria
-        defects += [
-            SplitDefect("qa-paths-without-qa", f"{child.part_id}: {warning}", part_id=child.part_id, field="criteria")
-            for warning in ui_surface_warnings(child.body, child.touches, qa_paths, qa_criteria)
-        ]
+        # `matches_at_or_under` reads `dir/` as everything below it, but not `dir/**`.
+        touches = tuple(re.sub(r"(?<=/)\*\*.*", "", path) for path in child.touches)
+        writes = SplitPart(
+            part.title, part.criteria, part.estimate, None, scope=part.scope, goal=part.goal, touches=touches or None
+        )
+        if missing_qa_parts((writes,), qa_paths):
+            message = f"{child.part_id} covers `qa.paths` ({', '.join(qa_paths)}) but has no `qa:` criterion"
+            defects.append(SplitDefect("qa-paths-without-qa", message, part_id=child.part_id, field="criteria"))
     return tuple(defects)
 
 
+def _without_label(criterion: str) -> str:
+    match = _AC_LABEL.match(criterion)
+    if match is None:
+        return criterion
+    rest = criterion[match.end() :]
+    if match["mark"]:
+        rest = rest.replace(match["mark"], "", 1)
+    before, colon, text = rest.partition(":")
+    return text.strip() if colon and not before.strip() else criterion
+
+
 def _requirement_ids(criteria: Iterable[str]) -> tuple[str, ...]:
-    unlabelled = tuple(Criterion("", _AC_LABEL.sub("", criterion)) for criterion in criteria)
+    unlabelled = tuple(Criterion("", _without_label(criterion)) for criterion in criteria)
     evidence = CriteriaEvidence("", None, "issue", None, "", unlabelled, None)
     return tuple(requirement.id for requirement in freeze(evidence).requirements)
 

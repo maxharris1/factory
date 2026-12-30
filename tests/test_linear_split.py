@@ -2103,6 +2103,36 @@ def test_parse_linear_split_parts_keeps_indented_and_bold_prose_in_the_criterion
     assert part.risk is None
 
 
+@pytest.mark.parametrize("before", ["- ac-1: works\n", "Scope: Only A.\n- One item\n", "Estimate: 5\n"])
+@pytest.mark.parametrize(
+    "label", ["{}:", "**{}**:", "**{}:**", "__{}__:", "__{}:__", "** {} **:", "{} :", "- **{}**:", "1. {}:", "- {}:"]
+)
+def test_parse_linear_split_parts_reads_each_restriction_label(label, before):
+    values = {"Touches": "lib/api.py", "Risk": "low", "Requires": "docker", "Design ref": "docs/a.md"}
+    fields = "".join(f"{label.format(name)} {value}\n" for name, value in values.items())
+    part = _first_part(f"{before}{fields}- ac-2: more\nEstimate: 5\nDepends on: none\n")
+    assert (part.touches, part.risk) == (("lib/api.py",), "low")
+    assert (part.requires, part.design_refs) == (("docker",), ("docs/a.md",))
+    assert part.scope.rstrip() == ("Only A.\n- One item" if before.startswith("Scope") else "")
+    assert part.criteria == (("ac-1: works", "ac-2: more") if before.startswith("- ac-1") else ("ac-2: more",))
+
+
+def test_parse_linear_split_parts_reads_indented_restrictions_outside_criteria():
+    part = _first_part(
+        "Estimate: 5\n  **Touches**: lib/api.py\n  Risk: low\nDepends on: none\n- ac-1: works\n  Touches: in prose\n"
+    )
+    assert (part.touches, part.risk) == (("lib/api.py",), "low")
+    assert part.criteria == ("ac-1: works Touches: in prose",)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("**low**", "low"), ("`high`.", "high"), ("low (docs only)", "low"), ("lower", None), ("medium", None)],
+)
+def test_parse_linear_split_parts_reads_the_risk_word(value, expected):
+    assert _first_part(f"- ac-1: works\nRisk: {value}\nEstimate: 5\nDepends on: none\n").risk == expected
+
+
 def test_parse_linear_split_parts_rejects_non_text():
     with pytest.raises(TypeError):
         parse_linear_split_parts(None)
@@ -4223,6 +4253,15 @@ ANCESTRY_CYCLE = {
 }
 
 
+def _qa_surface(path):
+    qa = QaConfig((), QaLane("qa", "claude"), "default", paths=("lib/dashboard_static/**",))
+    return {
+        "source": {"description": E2E_SOURCE_BODY.replace("docs/export.md", path)},
+        "plan": _edited_plan(("docs/export.md", path)),
+        "target": {"factory": _policy_factory(qa=qa)},
+    }
+
+
 @pytest.mark.parametrize(
     "changed, codes, coverage",
     [
@@ -4315,6 +4354,34 @@ ANCESTRY_CYCLE = {
             ["qa-paths-without-qa"],
             CoverageReport(),
         ),
+        (
+            {"plan": _edited_plan(("Touches: docs/export.md", "**Touches**: docs/export.md, lib/other.py"))},
+            ["touches-widened"],
+            CoverageReport(),
+        ),
+        (
+            {
+                "source": {"description": E2E_SOURCE_BODY.replace("docs/export.md", "docs/")},
+                "plan": _edited_plan(("docs/export.md", "docs/export.md, docs/../lib/other.py")),
+            },
+            ["touches-widened"],
+            CoverageReport(),
+        ),
+        (
+            {"plan": _edited_plan(("Touches: lib/export.py", "**Risk**: low\nTouches: lib/export.py"))},
+            ["risk-downgrade"],
+            CoverageReport(),
+        ),
+        (_qa_surface("lib/dashboard_static/"), ["qa-paths-without-qa"], CoverageReport()),
+        (_qa_surface("lib/**"), ["qa-paths-without-qa"], CoverageReport()),
+        (
+            {
+                "source": {"description": re.sub("Touches: .*\n", "", E2E_SOURCE_BODY)},
+                "plan": _edited_plan(("Document the format", "Document web/a.tsx"), ("Touches: docs/export.md\n", "")),
+            },
+            ["qa-paths-without-qa"],
+            CoverageReport(),
+        ),
         ({"target": {"factory": _policy_factory(tickets="github")}}, ["tickets-not-linear"], CoverageReport()),
         ({"source": {"repo": "maxharris1/other"}}, ["repo-mismatch"], CoverageReport()),
         ({"source": {"project_id": None}}, ["unconfigured-project", "assignee-not-taker"], CoverageReport()),
@@ -4369,6 +4436,12 @@ ANCESTRY_CYCLE = {
         "unapproved-design-ref",
         "risk-downgrade",
         "qa-paths-without-qa",
+        "touches-widened-bold-label",
+        "touches-widened-parent-segment",
+        "risk-downgrade-bold-label",
+        "qa-directory-without-qa",
+        "qa-glob-without-qa",
+        "qa-prose-path-without-qa",
         "tickets-not-linear",
         "repo-mismatch",
         "unconfigured-project-none",
@@ -4399,6 +4472,16 @@ def test_preview_linear_split_fails_closed(changed, codes, coverage):
     assert "`waiting-max-size`" in preview
 
 
+BOLD_CRITERIA = (
+    "**ac-4:** Keep the original file.",
+    "**ac-4**: Keep the original file.",
+    "__ac-4:__ Keep the original file.",
+    "`ac-4:` Keep the original file.",
+    "**ac-4: Keep the original file.**",
+    "**ac-4: Keep** the original file.",
+)
+
+
 @pytest.mark.parametrize(
     "changed",
     [
@@ -4408,10 +4491,28 @@ def test_preview_linear_split_fails_closed(changed, codes, coverage):
                 (GUIDE_CRITERION, f"{GUIDE_CRITERION}\n- ac-2: The export names its schema version")
             ),
         },
+        *(
+            {
+                "source": {"description": f"{E2E_SOURCE_BODY}- {criterion}\n"},
+                "plan": _edited_plan((GUIDE_CRITERION, f"{GUIDE_CRITERION}\n- ac-4: Keep the original file.")),
+            }
+            for criterion in BOLD_CRITERIA
+        ),
         {"source": {"repo": "MaxHarris1/Factory"}},
         {"plan": _edited_plan(("Touches: docs/export.md", "Risk: low\nTouches: docs/export.md"))},
+        {"plan": _edited_plan(("Touches: docs/export.md", "**Risk**: low\n**Touches**: docs/export.md"))},
+        _qa_surface("lib/dashboard_api.py"),
+        _qa_surface("lib/*.py"),
     ],
-    ids=["renumbered-untagged-criterion", "repo-case", "low-risk-docs-part"],
+    ids=[
+        "renumbered-untagged-criterion",
+        *BOLD_CRITERIA,
+        "repo-case",
+        "low-risk-docs-part",
+        "bold-labels-inside-the-parent",
+        "file-beside-qa-paths",
+        "glob-beside-qa-paths",
+    ],
 )
 def test_preview_linear_split_accepts_compatible_variants(changed):
     result = preview_linear_split(*_preview_inputs(**changed))
@@ -4518,18 +4619,25 @@ def test_module_is_pure():
         "graphlib": {"CycleError", "TopologicalSorter"},
         "lib.evidence.criteria": {"CriteriaEvidence", "Criterion", "criteria_evidence"},
         "lib.factory_md": {"RECOMMENDED_MAX_DEPTH", "effective_estimate", "padded_estimate", "padding_text"},
-        "lib.feeder.template": {"BODY_LIMIT", "parse_intake", "ui_surface_warnings"},
-        "lib.feeder_gates": {"github_refs", "matches_at_or_under", "parse_gate_lines", "path_matches", "unfenced_lines"},
+        "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
+        "lib.feeder_gates": {
+            "GateLines",
+            "github_refs",
+            "matches_at_or_under",
+            "parse_gate_lines",
+            "path_matches",
+            "unfenced_lines",
+        },
         "lib.followups": {
             "HEADING",
+            "SplitPart",
             "approved_design_refs",
+            "missing_qa_parts",
             "split_bounds",
             "split_criteria",
             "split_design_ref_field",
             "split_goal",
-            "split_risk",
             "split_scope",
-            "split_touches",
         },
         "lib.handoff": {"plan_deletions", "plan_estimate"},
         "lib.intent_snapshot": {"freeze"},
