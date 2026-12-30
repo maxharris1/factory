@@ -18,7 +18,7 @@ from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.followups import SplitPart, split_issue
 from lib.handoff import plan_estimate
-from lib.initiative_requirements import Initiative
+from lib.initiative_requirements import Exclusion, Initiative
 from lib.journeys import Journey
 from lib.linear_split import (
     DECISION_STATE,
@@ -32,6 +32,7 @@ from lib.linear_split import (
     LinearSplitTarget,
     NativeBlockerEdge,
     OrderedSplitPart,
+    ParentConstraints,
     RawSplitPart,
     SourceRevisionBinding,
     SplitDefect,
@@ -42,6 +43,7 @@ from lib.linear_split import (
     canonical_target_policy,
     order_linear_split_parts,
     over_size_summary,
+    parent_constraints,
     parse_linear_split_parts,
     proposal_fingerprint,
     render_linear_child_body,
@@ -2903,6 +2905,138 @@ def test_split_depths_ignores_a_cycle_the_source_cannot_reach():
     assert split_depths("LIN-3", target) == ((1, 2, 5), ())
 
 
+PARENT_BODY = """Risk: low
+Touches: lib/b.py, lib/a.py
+Requires: docker
+Features: replay, new:upload-file
+Design ref: https://figma.com/a, docs/d.png, d~x.png, none
+
+## Goal
+- Export files
+- Import files
+
+## Out of scope
+- Rollout
+- Docs
+"""
+
+
+def _parent(description=PARENT_BODY, target=None, **source):
+    return parent_constraints(
+        _make_issue_snapshot(description=description, **source), target or _policy_target()
+    )
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [
+        {"project_id": "proj-a", "team_id": "team-1", "assignee_id": "user-1"},
+        {"project_id": None, "team_id": None, "assignee_id": None},
+    ],
+    ids=["set", "unset"],
+)
+def test_parent_constraints_copies_source_ids(ids):
+    parent = _parent(**ids)
+    assert {name: getattr(parent, name) for name in ids} == ids
+
+
+@pytest.mark.parametrize(
+    "source_branch, line, project_id, project, expected",
+    [
+        ("source", "Target branch: line\n", "proj-b", {}, "source"),
+        (None, "Target branch: line\n", "proj-b", {}, "line"),
+        ("", "Target branch: line\n", "proj-b", {}, "line"),
+        (None, "", "proj-b", {}, "dev"),
+        (None, "", "proj-z", {"factory_ref": "ref"}, None),
+        (None, "", "proj-b", {"factory_ref": "ref", "intake": None}, None),
+        (None, "", None, {"factory_ref": "ref"}, None),
+    ],
+    ids=["source", "intake", "blank-source", "base-branches", "unmapped", "no-project-intake", "no-project-id"],
+)
+def test_parent_constraints_target_branch_chain(source_branch, line, project_id, project, expected):
+    target = _policy_target(project=_policy_project(**project))
+    parent = _parent(line + PARENT_BODY, target, target_branch=source_branch, project_id=project_id)
+    assert parent.target_branch == expected
+
+
+def test_parent_constraints_labels_casefold_sorted():
+    labels = ("Backend", "api", "backend", "API")
+    assert {_parent(labels=order).labels for order in permutations(labels)} == {("API", "Backend")}
+
+
+@pytest.mark.parametrize(
+    "exclusions, expected",
+    [
+        (None, ("Rollout", "Docs")),
+        ((), ("Rollout", "Docs")),
+        (("New secrets", "Rollout", "Analytics"), ("Rollout", "Docs", "New secrets", "Analytics")),
+    ],
+    ids=["no-initiative", "no-exclusions", "merged"],
+)
+def test_parent_constraints_out_of_scope_merges_initiative_exclusions(exclusions, expected):
+    initiative = None
+    if exclusions is not None:
+        records = tuple(Exclusion(f"ex-{index}", text, ISSUE) for index, text in enumerate(exclusions))
+        initiative = Initiative("init-1", 2, (), (), (), records)
+    assert _parent(target=_policy_target(initiative=initiative)).out_of_scope == expected
+
+
+def test_parent_constraints_touches_and_requires_from_gate_lines():
+    parent = _parent()
+    assert (parent.touches, parent.requires) == (("lib/a.py", "lib/b.py"), ("docker",))
+    parent = _parent("Risk: low\n")
+    assert (parent.touches, parent.requires) == ((), ())
+
+
+@pytest.mark.parametrize(
+    "description, labels, expected",
+    [
+        ("Risk: low\n", (), "low"),
+        ("Risk: high\n", (), "high"),
+        ("No risk stated\n", (), "high"),
+        ("Risk: medium\n", (), "high"),
+        ("Risk: low\n", ("risk:high",), "high"),
+    ],
+    ids=["low", "high", "missing", "invalid", "label-raises"],
+)
+def test_parent_constraints_risk(description, labels, expected):
+    assert _parent(description, labels=labels).risk == expected
+
+
+def test_parent_constraints_drops_unapproved_design_refs():
+    assert parse_intake(PARENT_BODY, ()).design_refs == ("https://figma.com/a", "docs/d.png", "d~x.png", "none")
+    assert _parent().design_refs == ("https://figma.com/a", "docs/d.png")
+
+
+def test_parent_constraints_journeys_and_goal_from_intake():
+    parent = _parent()
+    assert parent.journeys == (Journey("replay"), Journey("upload-file", new=True))
+    assert parent.goal == ("Export files", "Import files")
+
+
+def test_parent_constraints_is_frozen_and_validated():
+    parent = _parent(labels=("api",))
+    with pytest.raises(FrozenInstanceError):
+        parent.risk = "high"
+    assert isinstance(replace(parent, labels=["api"]).labels, tuple)
+    with pytest.raises(ValueError, match="risk"):
+        replace(parent, risk="medium")
+    with pytest.raises(ValueError, match="target_branch"):
+        replace(parent, target_branch="")
+    with pytest.raises(TypeError, match="labels"):
+        ParentConstraints(None, None, None, None, "high", labels="api")
+
+
+@pytest.mark.parametrize(
+    "source, target, match",
+    [(object(), _policy_target(), "source"), (_make_issue_snapshot(), object(), "target")],
+    ids=["source", "target"],
+)
+def test_parent_constraints_rejects_invalid_input(source, target, match):
+    with pytest.raises(TypeError, match=match):
+        parent_constraints(source, target)
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -2935,6 +3069,7 @@ def test_module_is_pure():
         "lib.feeder_gates": {"github_refs", "parse_gate_lines", "unfenced_lines"},
         "lib.followups": {
             "HEADING",
+            "approved_design_refs",
             "split_bounds",
             "split_criteria",
             "split_design_ref_field",

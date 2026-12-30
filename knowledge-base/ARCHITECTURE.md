@@ -193,6 +193,16 @@ non-draft PR against the expected repository, number and base branch. It returns
 the full head and base commit IDs for further checks. A generic `started` state
 alone is insufficient ([target tests](../tests/test_verified_dependency.py)).
 
+`factory_review_evidence` in the [queue](../lib/queue.py) lets that check count a
+Factory approval when the PR has no native one. The verdict must be the handoff of a
+done review job on the same PR, from a trusted author, unedited, at the job's exact
+head, with `base_sha` in the job's detail. The approval must be handled and still in force:
+one that waits for an OK (including `after:` ships), or that the owner reopened, does not
+count. Only harnesses that started a writing job count as writers, and a report-only
+evidence check never blocks. Review jobs do not record `base_sha` yet and nothing in
+production calls the adapter
+([adapter tests](../tests/test_verified_dependency_lifecycle.py)).
+
 The offline [correction helper](../lib/correction_input.py) is disabled by default.
 It requires private operator authorization and a successful decision for the same
 source policy. It binds the source head, trusted base, artifact digest and allowed
@@ -200,6 +210,14 @@ paths with blob digests to one correction branch in the same repository. This
 in-memory binding grants no consumer eligibility, review credit or integration
 rights. A human must reconcile any replacement with the original PR
 ([binding tests](../tests/test_correction_input.py)).
+
+Its default-off `plan_correction_files` helper validates a complete manifest and
+base tree before returning an immutable in-memory file plan for a test-only
+materializer, rejecting incomplete reads, manifest mismatches, unsafe or git
+metadata paths, non-added or non-`100644` entries, non-text blobs, digest
+mismatches, and exact, ancestor, or case/Unicode collisions. The plan grants no
+consumer eligibility, review credit or integration rights
+([correction tests](../tests/test_correction_input.py)).
 
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
