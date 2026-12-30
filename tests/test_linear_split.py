@@ -1510,9 +1510,12 @@ def test_canonical_target_policy():
             "intake": {
                 "linear_assignees": {"proj-a": ["u3"], "proj-b": ["u1", "u2"]},
                 "base_branches": {"proj-a": "main", "proj-b": "dev"},
+                "linear_state": None,
+                "natural_linear_state": None,
             },
         },
         "target_child_state": "Todo",
+        "target_child_state_type": None,
         "ancestry": {"LIN-1": [], "LIN-10": [["LIN-10", "LIN-1", "split"], ["LIN-10", "LIN-2", "followup"]]},
         "deferrals": [["alpha", DECISION_URL, FOLLOW_UP], ["later", DECISION_URL, FOLLOW_UP]],
         "initiative": {"id": "init-1", "version": 2},
@@ -1525,8 +1528,13 @@ def test_canonical_target_policy_defaults():
     policy = canonical_target_policy(bare)
     _assert_strict_json_types(policy)
     assert policy["factory"] | {"hold_paths": [], "qa_paths": [], "split_max_depth": None} == policy["factory"]
-    assert policy["project"]["intake"] == {"linear_assignees": {}, "base_branches": {}}
-    assert (policy["target_child_state"], policy["initiative"]) == (None, None)
+    assert policy["project"]["intake"] == {
+        "linear_assignees": {},
+        "base_branches": {},
+        "linear_state": None,
+        "natural_linear_state": None,
+    }
+    assert (policy["target_child_state"], policy["target_child_state_type"], policy["initiative"]) == (None, None, None)
     assert (policy["ancestry"], policy["deferrals"]) == ({}, [])
 
     same = replace(
@@ -1567,6 +1575,7 @@ def test_canonical_target_policy_defaults():
         (_policy_target(project=_policy_project(intake=Intake(base_branches=()))), TypeError),
         (_policy_target(project=_policy_project(intake=Intake(base_branches={1: "main"}))), TypeError),
         (_policy_target(target_child_state=1), TypeError),
+        (_policy_target(target_child_state_type=1), TypeError),
         (_policy_target(deferrals=(Deferral("later", None, FOLLOW_UP),)), TypeError),
         (_policy_target(initiative=object()), TypeError),
     ],
@@ -1711,7 +1720,10 @@ def test_proposal_fingerprint_is_order_invariant():
         _edit_project(shared_repo=False),
         _edit_intake(linear_assignees={"proj-a": frozenset(("u3",)), "proj-b": frozenset(("u1",))}),
         _edit_intake(base_branches={"proj-a": "main", "proj-b": "main"}),
+        _edit_intake(linear_state="Ready"),
+        _edit_intake(natural_linear_state="Natural"),
         {"target": _policy_target(target_child_state=None)},
+        {"target": _policy_target(target_child_state_type="completed")},
         {"target": _policy_target(ancestry={"LIN-10": (LinearAncestryEdge("LIN-10", "LIN-1"),), "LIN-1": ()})},
         {"target": _policy_target(deferrals=(Deferral("later", DECISION_URL, FOLLOW_UP),))},
         {"target": _policy_target(initiative=None)},
@@ -3623,7 +3635,7 @@ Estimate: 60
 
 - ac-1: Write the export file (req: export) proof: unit
 
-Touches: lib/export.py, tests/test_export.py, lib/other.py
+Touches: lib/export.py, tests/test_export.py
 Depends on: none
 Estimate: 240
 
@@ -3642,7 +3654,7 @@ def _e2e_inputs():
         description=E2E_SOURCE_BODY,
         project_id="proj-a",
         team_id="team-1",
-        assignee_id="user-1",
+        assignee_id="u3",
         labels=("backend", "api"),
         target_branch="stack/parent",
     )
@@ -3685,7 +3697,7 @@ def test_build_linear_child_specs_end_to_end_on_an_oversized_plan():
         ("part-3", "Upload exports", 3, 200),
     ]
     for child in children:
-        assert (child.project_id, child.team_id, child.assignee_id) == ("proj-a", "team-1", "user-1")
+        assert (child.project_id, child.team_id, child.assignee_id) == ("proj-a", "team-1", "u3")
         assert child.target_branch == "stack/parent"
         assert child.labels == ("api", "backend")
         assert child.out_of_scope == ("Rollout", "New secrets")
@@ -4064,9 +4076,10 @@ def test_preview_linear_split_end_to_end_on_an_oversized_plan():
         (3, "part-3", "Upload exports", 200),
     ]
     for child in children:
-        assert (child.project_id, child.team_id, child.assignee_id) == ("proj-a", "team-1", "user-1")
+        assert (child.project_id, child.team_id, child.assignee_id) == ("proj-a", "team-1", "u3")
         assert (child.target_branch, child.labels) == ("stack/parent", ("api", "backend"))
         assert child.out_of_scope == ("Rollout", "New secrets")
+        assert parse_intake(child.body, ()).out_of_scope == ("Rollout", "New secrets")
     assert [(child.touches, child.risk, child.requires, child.journeys) for child in children] == [
         (("lib/export.py", "tests/test_export.py"), "high", (), ()),
         (("docs/export.md",), "low", (), ()),
@@ -4273,6 +4286,64 @@ ANCESTRY_CYCLE = {
             ["not-oversized", "split-depth-exceeded", "coverage-gap"],
             CoverageReport(missing=("guide",)),
         ),
+        (
+            {"source": {"description": E2E_SOURCE_BODY + "- ac-4: The export names its schema version\n"}},
+            ["orphaned-criterion"],
+            CoverageReport(),
+        ),
+        ({"source": {"description": "Type: nonsense\n" + E2E_SOURCE_BODY}}, ["parent-intake-defect"], CoverageReport()),
+        (
+            {"plan": _edited_plan(("tests/test_export.py", "tests/test_export.py, lib/other.py"))},
+            ["touches-widened"],
+            CoverageReport(),
+        ),
+        (
+            {"plan": _edited_plan(("Touches: docs/export.md", "Touches: docs/export.md\nDesign ref: docs/design.md"))},
+            ["unapproved-design-ref"],
+            CoverageReport(),
+        ),
+        (
+            {"plan": _edited_plan(("Touches: lib/export.py", "Risk: low\nTouches: lib/export.py"))},
+            ["risk-downgrade"],
+            CoverageReport(),
+        ),
+        (
+            {
+                "source": {"description": E2E_SOURCE_BODY.replace("docs/export.md", "docs/export.md, web/export.tsx")},
+                "plan": _edited_plan(("docs/export.md", "docs/export.md, web/export.tsx")),
+            },
+            ["qa-paths-without-qa"],
+            CoverageReport(),
+        ),
+        ({"target": {"factory": _policy_factory(tickets="github")}}, ["tickets-not-linear"], CoverageReport()),
+        ({"source": {"repo": "maxharris1/other"}}, ["repo-mismatch"], CoverageReport()),
+        ({"source": {"project_id": None}}, ["unconfigured-project", "assignee-not-taker"], CoverageReport()),
+        ({"source": {"project_id": "proj-z"}}, ["unconfigured-project", "assignee-not-taker"], CoverageReport()),
+        ({"source": {"assignee_id": "user-1"}}, ["assignee-not-taker"], CoverageReport()),
+        ({"source": {"state_type": "completed"}}, ["source-closed"], CoverageReport()),
+        ({"source": {"state_type": "canceled"}}, ["source-closed"], CoverageReport()),
+        (
+            {"source": {"identifier": "lin-10"}},
+            ["invalid-source-key", *["child-body-invalid"] * 3],
+            None,
+        ),
+        ({"plan": _edited_plan(("Depends on: none", "Depends on: #12"))}, ["github-blocker-ref"], None),
+        (
+            {"target": {"project": _edit_intake(linear_state="todo")["target"].project}},
+            ["child-state-intake"],
+            CoverageReport(),
+        ),
+        (
+            {"target": {"project": _edit_intake(natural_linear_state="Todo")["target"].project}},
+            ["child-state-intake"],
+            CoverageReport(),
+        ),
+        ({"target": {"target_child_state_type": "completed"}}, ["child-state-closed"], CoverageReport()),
+        (
+            {"source": {"description": "Target branch: other\n" + E2E_SOURCE_BODY}},
+            ["target-branch-mismatch"],
+            CoverageReport(),
+        ),
     ],
     ids=[
         "not-oversized",
@@ -4292,6 +4363,25 @@ ANCESTRY_CYCLE = {
         "unknown-outcome",
         "invalid-deferral",
         "every-stage",
+        "orphaned-untagged-criterion",
+        "parent-intake-defect",
+        "touches-widened",
+        "unapproved-design-ref",
+        "risk-downgrade",
+        "qa-paths-without-qa",
+        "tickets-not-linear",
+        "repo-mismatch",
+        "unconfigured-project-none",
+        "unconfigured-project-unknown",
+        "assignee-not-taker",
+        "source-completed",
+        "source-canceled",
+        "invalid-source-key",
+        "github-blocker-ref",
+        "child-state-intake",
+        "child-state-natural-intake",
+        "child-state-closed",
+        "target-branch-mismatch",
     ],
 )
 def test_preview_linear_split_fails_closed(changed, codes, coverage):
@@ -4307,6 +4397,26 @@ def test_preview_linear_split_fails_closed(changed, codes, coverage):
     preview = render_private_preview(result)
     assert "## Rejected\n" in preview
     assert "`waiting-max-size`" in preview
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {
+            "source": {"description": E2E_SOURCE_BODY + "- ac-4: The export names its schema version\n"},
+            "plan": _edited_plan(
+                (GUIDE_CRITERION, f"{GUIDE_CRITERION}\n- ac-2: The export names its schema version")
+            ),
+        },
+        {"source": {"repo": "MaxHarris1/Factory"}},
+        {"plan": _edited_plan(("Touches: docs/export.md", "Risk: low\nTouches: docs/export.md"))},
+    ],
+    ids=["renumbered-untagged-criterion", "repo-case", "low-risk-docs-part"],
+)
+def test_preview_linear_split_accepts_compatible_variants(changed):
+    result = preview_linear_split(*_preview_inputs(**changed))
+
+    assert (result.ok, result.defects) == (True, ())
 
 
 def _sliced_initiative(slice_ids=("part-1", "part-2", "part-3"), *, guide_owner="part-2", guide_proofs=("docs",)):
@@ -4406,9 +4516,9 @@ def test_module_is_pure():
     allowed_symbols = {
         "dataclasses": {"asdict", "dataclass", "replace"},
         "graphlib": {"CycleError", "TopologicalSorter"},
-        "lib.evidence.criteria": {"criteria_evidence"},
+        "lib.evidence.criteria": {"CriteriaEvidence", "Criterion", "criteria_evidence"},
         "lib.factory_md": {"RECOMMENDED_MAX_DEPTH", "effective_estimate", "padded_estimate", "padding_text"},
-        "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
+        "lib.feeder.template": {"BODY_LIMIT", "parse_intake", "ui_surface_warnings"},
         "lib.feeder_gates": {"github_refs", "matches_at_or_under", "parse_gate_lines", "path_matches", "unfenced_lines"},
         "lib.followups": {
             "HEADING",

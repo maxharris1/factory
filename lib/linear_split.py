@@ -10,9 +10,9 @@ from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from lib.evidence.criteria import criteria_evidence
+from lib.evidence.criteria import CriteriaEvidence, Criterion, criteria_evidence
 from lib.factory_md import RECOMMENDED_MAX_DEPTH, effective_estimate, padded_estimate, padding_text
-from lib.feeder.template import BODY_LIMIT, parse_intake
+from lib.feeder.template import BODY_LIMIT, parse_intake, ui_surface_warnings
 from lib.feeder_gates import github_refs, matches_at_or_under, parse_gate_lines, path_matches, unfenced_lines
 from lib.followups import (
     HEADING,
@@ -62,6 +62,8 @@ _SPLIT_DEPENDS = re.compile(
 )
 _SPLIT_CRITERION = re.compile(r"ac-[1-9][0-9]*:.*\w", re.IGNORECASE)
 _SPLIT_REQUIRES = re.compile(r"(?:[-*+]\s+)?(?:\*\*|__)?requires(?:\*\*|__)?\s*:", re.IGNORECASE)
+_AC_LABEL = re.compile(r"^(?:\*\*|__|`)?ac-\d+(?:\*\*|__|`)?\s*:\s*", re.IGNORECASE)
+_CLOSED_STATE_TYPES = frozenset(("completed", "canceled"))
 _MARKDOWN_ACTIVE = re.compile(r"[\\`*_\[\]<>&#~]")
 _T = TypeVar("_T")
 
@@ -230,6 +232,7 @@ class LinearSplitTarget:
     factory: FactoryConfig
     project: Project
     target_child_state: str | None = None
+    target_child_state_type: str | None = None
     ancestry: Mapping[str, tuple[LinearAncestryEdge, ...]] = MappingProxyType({})
     initiative: Initiative | None = None
     deferrals: tuple[Deferral, ...] = ()
@@ -1354,9 +1357,14 @@ def canonical_target_policy(target: LinearSplitTarget) -> dict[str, Any]:
             "intake": {
                 "linear_assignees": {key: _sorted_set(users, "linear_assignees") for key, users in assignees.items()},
                 "base_branches": {key: _require_str(branch, "base_branches") for key, branch in branches.items()},
+                **{
+                    name: None if intake is None else _checked_attr(intake, name, _optional_str)
+                    for name in ("linear_state", "natural_linear_state")
+                },
             },
         },
         "target_child_state": _optional_str(target.target_child_state, "target_child_state"),
+        "target_child_state_type": _optional_str(target.target_child_state_type, "target_child_state_type"),
         "ancestry": {
             key: sorted({(edge.child_key, edge.parent_key, edge.kind) for edge in edges})
             for key, edges in _sorted_mapping(target.ancestry, "ancestry").items()
@@ -1892,6 +1900,97 @@ def _coverage_gap_message(coverage: CoverageReport) -> str:
     return f"the split does not cover its requirements: {named}"
 
 
+def _target_defects(source: LinearIssueSnapshot, target: LinearSplitTarget) -> tuple[SplitDefect, ...]:
+    project, intake = target.project, target.project.intake
+    defects: list[SplitDefect] = []
+
+    def reject(code: str, message: str, field: str) -> None:
+        defects.append(SplitDefect(code, message, field=field))
+
+    if target.factory.tickets != "linear":
+        reject("tickets-not-linear", f"the factory takes {target.factory.tickets!r} tickets, not Linear", "tickets")
+    if source.repo.casefold() != project.repo.casefold():
+        reject("repo-mismatch", f"the source is in {source.repo!r} and the target is {project.repo!r}", "repo")
+    if source.project_id is None or source.project_id not in project.linear_project_ids:
+        message = f"Linear project {source.project_id!r} is not configured for {project.repo}"
+        reject("unconfigured-project", message, "project_id")
+    takers = project.linear_takers(source.project_id)
+    if takers is not None and source.assignee_id not in takers:
+        message = f"assignee {source.assignee_id!r} is not one this factory takes tickets from in the project"
+        reject("assignee-not-taker", message, "assignee_id")
+    if source.state_type in _CLOSED_STATE_TYPES:
+        reject("source-closed", f"{source.identifier} is already {source.state_type}", "state_type")
+    if not _LINEAR_KEY.fullmatch(source.identifier):
+        reject("invalid-source-key", f"{source.identifier!r} is not a Linear issue key", "identifier")
+
+    child_state = target.target_child_state
+    intake_states = () if intake is None else (intake.linear_state, intake.natural_linear_state)
+    if child_state is not None and child_state.casefold() in {state.casefold() for state in intake_states if state}:
+        message = f"child state {child_state!r} is an intake state, so children would start before a decision"
+        reject("child-state-intake", message, "target_child_state")
+    if target.target_child_state_type in _CLOSED_STATE_TYPES:
+        message = f"child state {child_state!r} is a {target.target_child_state_type} state"
+        reject("child-state-closed", message, "target_child_state_type")
+
+    described = parse_intake(source.description, source.labels).target_branch
+    if source.target_branch and described and source.target_branch != described:
+        message = f"the source targets {source.target_branch!r} but its description says {described!r}"
+        reject("target-branch-mismatch", message, "target_branch")
+    return tuple(defects)
+
+
+def _restriction_defects(
+    source: LinearIssueSnapshot,
+    ordered: Sequence[OrderedSplitPart],
+    children: Sequence[LinearChildSpec],
+    constraints: ParentConstraints,
+    target: LinearSplitTarget,
+) -> tuple[SplitDefect, ...]:
+    defects = [
+        SplitDefect("parent-intake-defect", f"{defect.code}: {defect.reason}", field="description")
+        for defect in parse_intake(source.description, source.labels).defects
+    ]
+    approved = set(approved_design_refs(constraints.design_refs))
+    for item in ordered:
+        touches, _ = _narrow_touches(item.part.touches, constraints.touches)
+        widened = sorted(set(item.part.touches or ()) - set(touches))
+        if touches and widened:
+            message = f"{item.part_id} touches paths outside the parent's `Touches:`: {', '.join(widened)}"
+            defects.append(SplitDefect("touches-widened", message, part_id=item.part_id, field="touches"))
+        if unapproved := [ref for ref in item.part.design_refs or () if ref not in approved]:
+            message = f"{item.part_id} names design refs the parent does not approve: {', '.join(unapproved)}"
+            defects.append(SplitDefect("unapproved-design-ref", message, part_id=item.part_id, field="design_refs"))
+
+    risks = {item.part_id: item.part.risk for item in ordered}
+    qa_paths = () if target.factory.qa is None else target.factory.qa.paths
+    for child in children:
+        if risks[child.part_id] == "low" and child.risk == "high":
+            message = f"{child.part_id} says `Risk: low`, but the parent is high risk and its paths are not low risk"
+            defects.append(SplitDefect("risk-downgrade", message, part_id=child.part_id, field="risk"))
+        qa_criteria = parse_intake(child.body, ()).qa_criteria
+        defects += [
+            SplitDefect("qa-paths-without-qa", f"{child.part_id}: {warning}", part_id=child.part_id, field="criteria")
+            for warning in ui_surface_warnings(child.body, child.touches, qa_paths, qa_criteria)
+        ]
+    return tuple(defects)
+
+
+def _requirement_ids(criteria: Iterable[str]) -> tuple[str, ...]:
+    unlabelled = tuple(Criterion("", _AC_LABEL.sub("", criterion)) for criterion in criteria)
+    evidence = CriteriaEvidence("", None, "issue", None, "", unlabelled, None)
+    return tuple(requirement.id for requirement in freeze(evidence).requirements)
+
+
+def _orphaned_criteria(criteria: Iterable[str], children: Sequence[LinearChildSpec]) -> tuple[SplitDefect, ...]:
+    untagged = [criterion for criterion in criteria if not claims_from_criteria("parent", (criterion,))]
+    carried = _requirement_ids(item for child in children for item in parse_intake(child.body, ()).criteria)
+    return tuple(
+        SplitDefect("orphaned-criterion", f"no part carries the parent criterion {criterion!r}", field="criteria")
+        for criterion, requirement_id in zip(untagged, _requirement_ids(untagged), strict=True)
+        if requirement_id not in carried
+    )
+
+
 def preview_linear_split(
     source: LinearIssueSnapshot, plan: LinearPlanSnapshot, target: LinearSplitTarget
 ) -> LinearSplitPreviewResult:
@@ -1914,7 +2013,9 @@ def preview_linear_split(
     if depths is not None and depths[0] >= depths[2]:
         message = f"{source.identifier} is at split depth {depths[0]} and the limit is {depths[2]}"
         defects.append(SplitDefect("split-depth-exceeded", message, field="ancestry"))
+    defects += _target_defects(source, target)
 
+    ordered: tuple[OrderedSplitPart, ...] = ()
     children: tuple[LinearChildSpec, ...] = ()
     edges: tuple[NativeBlockerEdge, ...] = ()
     coverage: CoverageReport | None = None
@@ -1925,10 +2026,12 @@ def preview_linear_split(
         defects += order_defects
         children, build_defects = build_linear_child_specs(source, plan, target, ordered, constraints)
         defects += build_defects
+    defects += _restriction_defects(source, ordered, children, constraints, target)
     if children:
         coverage = _split_coverage(criteria, children, target)
         if not coverage.ok:
             defects.append(SplitDefect("coverage-gap", _coverage_gap_message(coverage), field="coverage"))
+        defects += _orphaned_criteria(criteria, children)
 
     if defects or summary is None or depths is None or coverage is None:
         return LinearSplitPreviewResult(
