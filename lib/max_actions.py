@@ -16,11 +16,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import secrets
 import sqlite3
+import stat
 from collections.abc import Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, get_args
 
 from lib.dashboard_config import GITHUB_LOGIN, is_approver
@@ -388,6 +392,89 @@ class OperatorActionReceipt:
         if data["binding_key"] != binding.binding_key:
             raise ValueError("binding key mismatch")
         return cls(binding, **{key: data[key] for key in _SUBMISSION_FIELDS})
+
+
+_BINDING_KEY = re.compile(r"[0-9a-f]{64}")
+_MAX_RECEIPT_BYTES = 16 * 1024
+_ROOT_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class ReceiptStoreError(Exception):
+    pass
+
+
+def _require_private(info: os.stat_result) -> None:
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ReceiptStoreError("receipt store has a foreign owner or loose mode")
+
+
+class PrivateReceiptStore:
+    def __init__(self, root: str | os.PathLike[str]) -> None:
+        self._root = Path(root)
+
+    @contextmanager
+    def _open_root(self) -> Iterator[int]:
+        fd = os.open(self._root, _ROOT_FLAGS)
+        try:
+            _require_private(os.fstat(fd))
+            yield fd
+        finally:
+            os.close(fd)
+
+    def write(self, receipt: OperatorActionReceipt) -> None:
+        key = receipt.binding.binding_key
+        content = json.dumps(receipt.as_dict(), sort_keys=True, separators=(",", ":")).encode("ascii")
+        temp = f".{key}.{secrets.token_hex(6)}.tmp"
+        try:
+            with suppress(FileExistsError):
+                os.mkdir(self._root, 0o700)
+            with self._open_root() as root:
+                fd = os.open(temp, _CREATE_FLAGS, 0o600, dir_fd=root)
+                try:
+                    with open(fd, "wb") as file:
+                        os.fchmod(fd, 0o600)
+                        file.write(content)
+                        file.flush()
+                        os.fsync(fd)
+                    os.replace(temp, f"{key}.json", src_dir_fd=root, dst_dir_fd=root)
+                except BaseException:
+                    with suppress(FileNotFoundError):
+                        os.unlink(temp, dir_fd=root)
+                    raise
+                os.fsync(root)
+        except OSError as error:
+            raise ReceiptStoreError("receipt write failed") from error
+
+    def read(self, binding_key: str) -> OperatorActionReceipt | None:
+        if not isinstance(binding_key, str) or not _BINDING_KEY.fullmatch(binding_key):
+            raise ReceiptStoreError("invalid binding key")
+        try:
+            with self._open_root() as root:
+                fd = os.open(f"{binding_key}.json", _READ_FLAGS, dir_fd=root)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ReceiptStoreError("receipt is not a regular file")
+                    _require_private(info)
+                    with open(fd, "rb", closefd=False) as file:
+                        content = file.read(_MAX_RECEIPT_BYTES + 1)
+                finally:
+                    os.close(fd)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise ReceiptStoreError("receipt read failed") from error
+        if len(content) > _MAX_RECEIPT_BYTES:
+            raise ReceiptStoreError("receipt is too large")
+        try:
+            receipt = OperatorActionReceipt.from_dict(json.loads(content))
+        except (ValueError, RecursionError):
+            raise ReceiptStoreError("receipt content is invalid") from None
+        if receipt.binding.binding_key != binding_key:
+            raise ReceiptStoreError("receipt belongs to another binding")
+        return receipt
 
 
 def is_authorized_actor(actor: str, *, approver: str | None, approvals: Approvals | None) -> bool:
