@@ -388,6 +388,55 @@ def _permissions(directory: Path) -> str:
     ).stdout
 
 
+@AS_MAC
+@pytest.mark.parametrize(
+    ("link", "target"),
+    [
+        pytest.param("npm/_cacache", "outside", id="npm-store"),
+        pytest.param("npm/_cacache/index-v5/c9", "outside", id="npm-index-folder"),
+        pytest.param("npm/_cacache/index-v5/c9/7a/entry", "outside/entry", id="npm-index-file"),
+        pytest.param("npm/_cacache/tmp", "removed", id="npm-dangling"),
+        pytest.param("npm/_logs", "outside", id="npm-logs"),
+        pytest.param("uv/wheels-v5/pypi", "outside", id="uv-folder"),
+        pytest.param("deno/dep_analysis_cache_v2", "outside/entry", id="deno-database"),
+    ],
+)
+def test_a_mac_refuses_a_link_that_takes_writes_out_of_a_cache(tmp_path: Path, run, link: str, target: str) -> None:
+    environ = _usable(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    (outside / "entry").write_text("mine", encoding="utf-8")
+    (outside / "entry").chmod(0o600)
+    before = _permissions(outside)
+    path = Path(environ[SHARED_CACHE_ENV]).resolve() / link
+    path.parent.mkdir(parents=True)
+    path.symlink_to(tmp_path / target)
+    env, log = run(environ)
+    [variable] = [name for name, sub in SHARED_CACHES.items() if sub == link.split("/")[0]]
+    assert env == _under(environ, (variable,))
+    [line] = log.splitlines()
+    assert f"{path} is a link; {variable} left unset" in line
+    assert _permissions(outside) == before
+
+
+@AS_MAC
+def test_a_mac_keeps_caches_with_the_links_their_tools_make(tmp_path: Path, run) -> None:
+    environ = _usable(tmp_path)
+    root = Path(environ[SHARED_CACHE_ENV])
+    (tmp_path / "package").mkdir()
+    (root / "uv" / "archive-v0" / "a1").mkdir(parents=True)
+    for link, target in {
+        "uv/wheels-v5/pypi/pluggy/1.7.0": "../../../archive-v0/a1",
+        "uv/wheels-v5/pypi/pluggy/1.6.0": "../../../archive-v0/pruned",
+        "uv/environments-v2/tool/bin/python": sys.executable,
+        "npm/_npx/0a1b/node_modules/local": tmp_path / "package",
+        "ms-playwright/chromium-1/mac/A.framework/Versions/Current": ".",
+    }.items():
+        (root / link).parent.mkdir(parents=True, exist_ok=True)
+        (root / link).symlink_to(target)
+    assert run(environ) == (_under(environ), "")
+
+
 @ROOTLESS
 @UNREPAIRED
 @AS_MAC

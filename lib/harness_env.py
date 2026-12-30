@@ -171,8 +171,14 @@ BEGIN {{
 {{ report(); split("", got); type = substr($0, 1, 1); at = index($0, root); path = at ? substr($0, at) : "" }}
 END {{ report() }}
 """.split())
+# $0 is the cache folder. A tool may link inside its cache, as uv does, and to files
+# deep in it that it only reads. Any other link sends writes where nothing is checked.
 _MAC_UNWRITABLE_SH = (
-    'for p; do { [ -w "$p" ] && { [ ! -d "$p" ] || [ -x "$p" ]; }; } || [ ! -e "$p" ] || '
+    'root=$0; cd -P -- "$0" 2>/dev/null && root=$PWD; for p; do if [ -L "$p" ]; then '
+    'if [ -d "$p" ]; then cd -P -- "$p" 2>/dev/null && case $PWD in ("$root"|"$root"/*) continue ;; esac; '
+    'else case ${p#"$0"/} in (_cacache/index-*|_cacache/content-*) ;; (*/*/*) continue ;; esac; fi; '
+    "printf '%s is a link\\n' \"$p\"; exit 1; fi; "
+    '{ [ -w "$p" ] && { [ ! -d "$p" ] || [ -x "$p" ]; }; } || [ ! -e "$p" ] || '
     "{ printf '%s is not writable\\n' \"$p\"; exit 1; }; done"
 )
 # $1 is a cache folder and $2 the find option that limits its depth, if any.
@@ -193,8 +199,8 @@ _MAC_SHARE_SH = (
     f"_orch_each d /bin/chmod +a# 0 {shlex.quote(_MAC_DIR_ACL[0])}; "
     'l=$(_orch_unshared "$1" "$2" | LC_ALL=C sed -n "s/^d//p"); '
     "[ -z \"$l\" ] || { printf '%s cannot be shared' \"${l%%[[:cntrl:]]*}\"; return 0; }; fi; "
-    'l=$(/usr/bin/find "$1" $2 "(" -type d -o -type f ")" '
-    f"-exec /bin/sh -c {shlex.quote(_MAC_UNWRITABLE_SH)} sh {{}} + 2>/dev/null); "
+    'l=$(/usr/bin/find "$1" $2 "(" -type d -o -type f -o -type l ! -path "*/node_modules/*" ")" '
+    f'-exec /bin/sh -c {shlex.quote(_MAC_UNWRITABLE_SH)} "$1" {{}} + 2>/dev/null); '
     "printf %s \"${l%%[[:cntrl:]]*}\"; }; "
 )
 
