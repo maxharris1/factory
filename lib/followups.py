@@ -32,7 +32,7 @@ from lib.feeder_gates import (
     path_tokens,
     unfenced_lines,
 )
-from lib.handoff import plan_estimate
+from lib.handoff import plan_estimate, plan_estimate_text
 from lib.journeys import Journey, qa_tag
 from lib.markdown_fences import non_fenced_lines
 
@@ -402,6 +402,48 @@ def slice_sections(
         if section is not None:
             close(section)
     return tuple((heading, found[heading]) for heading in headings if found.get(heading))
+
+
+BREAKDOWN_KEYS = ("production", "tests", "fixtures", "docs")
+_BREAKDOWN_WORD = re.compile(rf"({'|'.join(BREAKDOWN_KEYS)})=(0|[1-9][0-9]{{0,8}})")
+
+
+@dataclass(frozen=True)
+class Breakdown:
+    counts: tuple[tuple[str, int], ...]
+    problem: str | None = None
+
+    @property
+    def total(self) -> int:
+        return sum(count for _, count in self.counts)
+
+
+def plan_breakdown(plan_text: str) -> Breakdown:
+    """The estimate by BREAKDOWN_KEYS, from the Breakdown: line under the plan's
+    own Estimate:, <key>=<n> words, each key at most once, that sum to plan_estimate.
+    fixtures includes snapshots; docs includes every other line. No size check uses it."""
+    label, _, words = _line_under_own_estimate(plan_text).partition(":")
+    if label != "Breakdown":
+        return Breakdown((), "none given")
+    found: dict[str, int] = {}
+    for word in words.split():
+        match = _BREAKDOWN_WORD.fullmatch(word)
+        if match is None or match.group(1) in found:
+            return Breakdown((), "malformed")
+        found[match.group(1)] = int(match.group(2))
+    if not found:
+        return Breakdown((), "malformed")
+    breakdown = Breakdown(tuple((key, found[key]) for key in BREAKDOWN_KEYS if key in found))
+    return breakdown if breakdown.total == plan_estimate(plan_text) else replace(breakdown, problem="inconsistent")
+
+
+def _line_under_own_estimate(plan_text: str) -> str:
+    """Past blank and Deletions: lines. Code blocks and the proposed split are not the plan's own."""
+    lines = list(unfenced_lines(plan_text))
+    bounds = _split_bounds(lines)
+    own = iter([line.strip() for line in lines[: bounds[0] if bounds else None]])
+    next((line for line in own if plan_estimate_text(line) is not None), None)
+    return next((line for line in own if line and not line.startswith("Deletions:")), "")
 
 
 def _split_bounds(lines: list[str]) -> tuple[int, int] | None:

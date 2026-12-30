@@ -53,6 +53,7 @@ class PacketRefused(ValueError):
         super().__init__(reason if field is None else f"{field}: {reason}")
         self.reason = reason
         self.field = field
+        self.__suppress_context__ = True
 
 
 @dataclass(frozen=True)
@@ -71,9 +72,12 @@ def generate_synthetic_example(contract: str, *, seed: int = 0, version: int = 1
     _check_contract(contract)
     if type(seed) is not int or seed < 0:
         raise PacketRefused("invalid seed", "seed")
+    material: str | None = None
     try:
         material = f"v{version}:{contract}:{seed}"
     except ValueError:
+        material = None
+    if material is None:
         raise PacketRefused("invalid seed", "seed") from None
     digest = hashlib.sha256(material.encode("ascii")).digest()
     base = _LABEL_BASES[digest[2] % len(_LABEL_BASES)]
@@ -159,9 +163,13 @@ def check_binding(
 def _parse(text: str) -> dict[str, object]:
     if not isinstance(text, str):
         raise PacketRefused("not text")
+    parse_failed = False
+    packet: object = None
     try:
         packet = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_refuse_constant)
     except (ValueError, RecursionError):
+        parse_failed = True
+    if parse_failed:
         raise PacketRefused("not strict JSON") from None
     if not isinstance(packet, dict):
         raise PacketRefused("not an object")
@@ -188,10 +196,13 @@ def _version_spec(version: object) -> VersionSpec:
 def _scan_public(value: str, field_name: str) -> None:
     if len(value) > MAX_SCAN_LEN:
         raise PacketRefused("too long", field_name)
+    refused_reason: str | None = None
     try:
         scan_public_text(value, field_name=field_name)
     except ArtifactRefused as exc:
-        raise PacketRefused(exc.reason, field_name) from None
+        refused_reason = exc.reason
+    if refused_reason is not None:
+        raise PacketRefused(refused_reason, field_name) from None
 
 
 def _check_contract(value: object) -> None:
@@ -244,7 +255,9 @@ def _matches(pattern: re.Pattern[str], value: object) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def _same(left: str, right: str) -> bool:
+def _same(left: object, right: object) -> bool:
+    if not (isinstance(left, str) and isinstance(right, str)):
+        return False
     return hmac.compare_digest(left.encode("utf-8", "surrogatepass"), right.encode("utf-8", "surrogatepass"))
 
 
