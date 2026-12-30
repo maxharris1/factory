@@ -1328,6 +1328,41 @@ def test_changed_side_that_is_ready_again_is_still_drift():
         assert len(desk.port.requests) == 1
 
 
+def test_drift_after_one_action_holds_every_action_on_that_side():
+    sha = "c" * 40
+    repinned = {
+        "policy": replace(POLICY, expected_source_sha=sha),
+        "dependency_evidence": replace(
+            GOOD,
+            pull_request=replace(GOOD.pull_request, head_sha=sha),
+            reviews=replace(GOOD.reviews, reviews=tuple(replace(r, head_sha=sha) for r in GOOD.reviews.reviews)),
+            checks=replace(GOOD.checks, checks=tuple(replace(c, head_sha=sha) for c in GOOD.checks.checks)),
+            contract_artifact=replace(GOOD.contract_artifact, head_sha=sha),
+        ),
+    }
+    changes = [(name, replace(with_record(name, source_revision=sha), **repinned)) for name in SIDES]
+    changes.append(("linear", with_receipt("linear", branch="sent-11-branch-v2")))
+    for (tracker, side), first, state in product(changes, ACTIONS, ("acknowledged", "intended")):
+        desk, changed = Desk(), {tracker: side}
+        assert getattr(preview(**changed), tracker).status == "ready"
+        desk.ledger.fail_next = ["acknowledged"] if state == "intended" else []
+        desk.submit(tracker, first)
+        original = desk.entry(tracker, first)
+        assert original.state == state
+        for action, call in product(ACTIONS, (desk.reconcile, desk.submit)):
+            assert (action, call(tracker, action, **changed).decision) == (action, "needs_operator")
+        assert desk.ledger.entries == {original.key: original}
+        assert desk.port.requests == [native_request(tracker, first)]
+        assert desk.submit(OTHER[tracker], first, **changed).decision == "applied"
+
+
+def test_unchanged_side_submits_every_action_in_turn():
+    for tracker in SIDES:
+        desk = Desk()
+        assert [desk.submit(tracker, action).decision for action in ACTIONS] == ["applied"] * len(ACTIONS)
+        assert desk.port.requests == APPLIED[tracker][1]
+
+
 def test_refused_or_unrecorded_intent_never_reaches_the_port():
     for tracker in SIDES:
         desk, changed = Desk(), {tracker: with_record(tracker, source_repo=OTHER_REPO)}

@@ -188,7 +188,7 @@ class LedgerEntry:
 
 
 class CoordinationLedger(Protocol):
-    """Raises LedgerError when it cannot answer. The caller serializes submit_side calls that share a key."""
+    """Raises LedgerError when it cannot answer. The caller serializes submit_side calls for the same side."""
 
     def get(self, key: str) -> LedgerEntry | None: ...
 
@@ -252,8 +252,9 @@ def reconcile_side(
     fresh: ReleasePair, tracker: Tracker, action: IntakeAction, *,
     statuses: Mapping[Ref, RefStatus], now: float, ledger: CoordinationLedger, native: NativeReader,
 ) -> Reconciliation:
-    """Decide one side's action from its own ledger entry and native state. Never submits.
+    """Decide one side's action from that side's ledger entries and native state. Never submits.
 
+    Any recorded action whose fingerprint differs from the side's current one holds all of the side's actions.
     `allow_submit` means only that no earlier attempt bars the action. `reasons` are the side's current waits.
     """
     side = _named_side(fresh, tracker, action)
@@ -270,7 +271,7 @@ def submit_side(
     preview: ReleasePreview, statuses: Mapping[Ref, RefStatus], now: float,
     port: IntakePort, ledger: CoordinationLedger, native: NativeReader,
 ) -> Reconciliation:
-    """Run intake_side unless an earlier attempt at this side's action was posted, is uncertain or has drifted."""
+    """Run intake_side unless the side has drifted or an earlier attempt at this action was posted or is uncertain."""
     before = reconcile_side(fresh, tracker, action, statuses=statuses, now=now, ledger=ledger, native=native)
     if before.decision != "allow_submit":
         return before
@@ -298,11 +299,12 @@ class _LedgeredPort:
 def _reconcile(
     side: ReleaseSide, action: IntakeAction, fingerprint: str, ledger: CoordinationLedger, native: NativeReader,
 ) -> ReconcileDecision:
-    entry = ledger.get(_ledger_key(side, action))
+    entries = {name: ledger.get(_ledger_key(side, name)) for name in get_args(IntakeAction)}
+    if any(entry is not None and entry.fingerprint != fingerprint for entry in entries.values()):
+        return "needs_operator"
+    entry = entries[action]
     if entry is None:
         return "allow_submit"
-    if entry.fingerprint != fingerprint:
-        return "needs_operator"
     if entry.state == "acknowledged":
         return "suppress_duplicate"
     try:
