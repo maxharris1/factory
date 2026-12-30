@@ -94,6 +94,15 @@ usable record needs a fresh review too. If the source issue cannot be read, the
 dispatcher builds nothing and reads the approval again on the next poll
 ([size tests](../tests/test_plan_size.py)).
 
+The offline [Linear split preview](../lib/linear_split.py) checks the source
+revision against the caller's expectations and the plan's captured fields.
+The source update time must describe the content revision. It may equal the
+plan's creation time. A later update or an edited plan invalidates the preview.
+`verify_proposal_freshness` reruns the preview and checks the saved fingerprint
+against both the new proposal and the saved proposal's contents. The split
+stays in `waiting-max-size` pending an operator decision
+([freshness tests](../tests/test_linear_split.py)).
+
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
 A material finding is `already-satisfied` only when independent rechecks pass
 on every exposed head at the current intent revision. The record links each
