@@ -29,6 +29,7 @@ from lib.linear_split import (
     LinearSplitProposal,
     LinearSplitTarget,
     NativeBlockerEdge,
+    RawSplitPart,
     SourceRevisionBinding,
     SplitDefect,
     _nonempty,
@@ -36,6 +37,7 @@ from lib.linear_split import (
     _require_nonempty,
     _to_jsonable,
     canonical_target_policy,
+    parse_linear_split_parts,
     proposal_fingerprint,
     render_linear_child_body,
 )
@@ -401,6 +403,7 @@ def test_validation_helpers():
         (_make_split_target(), "target_child_state", "Backlog"),
         (NativeBlockerEdge("part-1", None, "part-2"), "blocked_part_id", "part-3"),
         (_make_child_spec(), "title", "Changed"),
+        (RawSplitPart(1, "Parse", ("ac-1: a",), 5), "title", "Changed"),
         (_make_revision_binding(), "plan_sha256", "c" * 64),
         (_make_proposal(), "fingerprint", "e" * 64),
         (SplitDefect("too-deep", "Split is too deep"), "code", "other"),
@@ -413,6 +416,7 @@ def test_validation_helpers():
         "LinearSplitTarget",
         "NativeBlockerEdge",
         "LinearChildSpec",
+        "RawSplitPart",
         "SourceRevisionBinding",
         "LinearSplitProposal",
         "SplitDefect",
@@ -1735,6 +1739,345 @@ def test_proposal_fingerprint_rejects_invalid_inputs(edit, exc_type):
         proposal_fingerprint(**_fingerprint_inputs(**edit))
 
 
+def test_raw_split_part_collections_are_normalized_and_detached():
+    criteria, depends, blockers = ["ac-1: a"], [2, 3], ["ABC-1"]
+    touches, requires, refs = ["lib/a.py"], ["docker"], ["docs/a.md"]
+    part = RawSplitPart(
+        1, "Parse", criteria, 0, depends, blockers, touches=touches, requires=requires, design_refs=refs
+    )
+    for values in (criteria, depends, blockers, touches, requires, refs):
+        values.clear()
+    assert part == RawSplitPart(
+        1,
+        "Parse",
+        ("ac-1: a",),
+        0,
+        (2, 3),
+        ("ABC-1",),
+        touches=("lib/a.py",),
+        requires=("docker",),
+        design_refs=("docs/a.md",),
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, exc_type",
+    [
+        ({"source_part_index": 0}, ValueError),
+        ({"source_part_index": True}, TypeError),
+        ({"title": "  "}, ValueError),
+        ({"criteria": ()}, ValueError),
+        ({"criteria": ("ac-1: a", " ")}, ValueError),
+        ({"criteria": "ac-1: a"}, TypeError),
+        ({"estimate": -1}, ValueError),
+        ({"estimate": None}, TypeError),
+        ({"depends_on_parts": (0,)}, ValueError),
+        ({"depends_on_parts": ("2",)}, TypeError),
+        ({"depends_on_parts": (1,)}, ValueError),
+        ({"external_blockers": ("abc-1",)}, ValueError),
+        ({"external_blockers": ("#12",)}, ValueError),
+        ({"risk": "medium"}, ValueError),
+        ({"risk": 1}, TypeError),
+        ({"goal": ""}, ValueError),
+        ({"scope": None}, TypeError),
+        ({"touches": "lib/a.py"}, TypeError),
+        ({"requires": None}, TypeError),
+        ({"design_refs": (1,)}, TypeError),
+    ],
+)
+def test_raw_split_part_rejects_invalid(overrides, exc_type):
+    valid = {"source_part_index": 1, "title": "Parse", "criteria": ("ac-1: a",), "estimate": 5}
+    RawSplitPart(**valid)
+    with pytest.raises(exc_type):
+        RawSplitPart(**valid | overrides)
+
+
+FULL_SPLIT_PLAN = """## Plan
+
+```markdown
+## Proposed split
+### Decoy
+- ac-1: decoy
+Estimate: 1
+Depends on: #1
+```
+
+Estimate: 900
+
+## Proposed split
+
+Three parts.
+
+### Parse the plan ###
+Goal: Read raw parts.
+Risk: high
+Touches: `lib/b.py`, lib/a.py
+Design ref: docs/design.md, https://example.com/spec
+Scope: Only the parser.
+- No ordering.
+Requires: Docker, gpu
+- ac-1: review: parses headings
+  and keeps wrapped lines
+  - with nested items
+- ac-2: rejects bad input
+  Requires: stays in the criterion
+- **Requires:** docker
+```
+### Fenced heading
+Depends on: #99
+```
+Estimate: 120
+Depends on: part 3
+
+### Order the parts
+#### Scope
+Topological order.
+
+Design ref: none
+- ac-1: orders parts
+Requires: gpu
+Estimate: 0. Depends on: none.
+
+### Wire it up
+- ac-1: wires it
+Estimate: 40
+Depends on: ABC-12, parts 2 and 1, AND-1 & part 2, and ABC-12.
+
+## Tradeoff
+### Not a part
+"""
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_parse_linear_split_parts_reads_every_field(newline):
+    assert parse_linear_split_parts(FULL_SPLIT_PLAN.replace("\n", newline)) == (
+        (
+            RawSplitPart(
+                source_part_index=1,
+                title="Parse the plan",
+                criteria=(
+                    "ac-1: review: parses headings and keeps wrapped lines - with nested items",
+                    "ac-2: rejects bad input Requires: stays in the criterion",
+                ),
+                estimate=120,
+                depends_on_parts=(3,),
+                risk="high",
+                goal="Read raw parts.",
+                scope="Only the parser.\n- No ordering.",
+                touches=("lib/a.py", "lib/b.py"),
+                requires=("docker",),
+                design_refs=("docs/design.md", "https://example.com/spec"),
+            ),
+            RawSplitPart(
+                source_part_index=2,
+                title="Order the parts",
+                criteria=("ac-1: orders parts",),
+                estimate=0,
+                scope="Topological order.",
+                design_refs=(),
+            ),
+            RawSplitPart(
+                source_part_index=3,
+                title="Wire it up",
+                criteria=("ac-1: wires it",),
+                estimate=40,
+                depends_on_parts=(1, 2),
+                external_blockers=("ABC-12", "AND-1"),
+            ),
+        ),
+        (),
+    )
+
+
+VALID_FIELDS = "- ac-1: works\nEstimate: 5\nDepends on: none\n"
+
+
+def _split_plan(first: str, second: str = f"### B\n{VALID_FIELDS}") -> str:
+    return f"## Proposed split\n{first}\n{second}"
+
+
+@pytest.mark.parametrize(
+    "plan, expected",
+    [
+        ("", [("no-proposed-split", None)]),
+        ("## Plan\nEstimate: 5\n", [("no-proposed-split", None)]),
+        (f"```\n{_split_plan(f'### A{chr(10)}{VALID_FIELDS}')}```\n", [("no-proposed-split", None)]),
+        ("## Proposed split\n\nNone.\n", [("too-few-parts", None)]),
+        (_split_plan(""), [("too-few-parts", None)]),
+        (_split_plan(f"### ##\n{VALID_FIELDS}"), [("missing-title", "title")]),
+        (_split_plan(f"###\n{VALID_FIELDS}", f"### B\n{VALID_FIELDS}### C\n{VALID_FIELDS}"), [("missing-title", "title")]),
+        (_split_plan("### A\nEstimate: 5\nDepends on: none\n"), [("missing-criteria", "criteria")]),
+        (_split_plan("### A\n- ac-1: works\nDepends on: none\n"), [("missing-estimate", "estimate")]),
+        (_split_plan("### A\n- ac-1: works\nEstimate: 1,000\nDepends on: none\n"), [("missing-estimate", "estimate")]),
+        (_split_plan("### A\n- ac-1: works\nEstimate: 5\n"), [("missing-depends-on", "depends_on")]),
+        (
+            _split_plan("### A\nEstimate: 5\n", "### B\n- ac-1: works\nEstimate: 5\nDepends on: #7, part 2, part 9, x\n"),
+            [
+                ("missing-criteria", "criteria"),
+                ("missing-depends-on", "depends_on"),
+                ("github-blocker-ref", "depends_on"),
+                ("self-dependency", "depends_on"),
+                ("unknown-part-ref", "depends_on"),
+                ("malformed-depends-on", "depends_on"),
+            ],
+        ),
+    ],
+    ids=[
+        "empty-plan",
+        "no-split",
+        "fenced-split",
+        "no-parts",
+        "one-part",
+        "closing-hashes-only-title",
+        "bare-hashes-title",
+        "no-criteria",
+        "no-estimate",
+        "invalid-estimate",
+        "no-depends-on",
+        "every-defect-in-source-order",
+    ],
+)
+def test_parse_linear_split_parts_reports_defects(plan, expected):
+    parts, defects = parse_linear_split_parts(plan)
+    assert parts == ()
+    assert [(defect.code, defect.field) for defect in defects] == expected
+
+
+@pytest.mark.parametrize(
+    "value, code",
+    [
+        ("", "malformed-depends-on"),
+        ("none, part 2", "malformed-depends-on"),
+        ("part 2,", "malformed-depends-on"),
+        ("part 2 and", "malformed-depends-on"),
+        ("part 02", "malformed-depends-on"),
+        ("parts 1-2", "malformed-depends-on"),
+        ("abc-12", "malformed-depends-on"),
+        ("ABC-0", "malformed-depends-on"),
+        ("the parser", "malformed-depends-on"),
+        ("part 2\nDepends on: none", "malformed-depends-on"),
+        ("part 0", "unknown-part-ref"),
+        ("3", "unknown-part-ref"),
+        pytest.param(f"part {'9' * 5000}", "unknown-part-ref", id="huge-part-number"),
+        ("part 1", "self-dependency"),
+        ("#12", "github-blocker-ref"),
+        ("PR #12", "github-blocker-ref"),
+        ("owner/repo#12", "github-blocker-ref"),
+        ("https://github.com/owner/repo/issues/12", "github-blocker-ref"),
+        ("https://github.com/owner/repo/pull/12", "github-blocker-ref"),
+    ],
+)
+def test_parse_linear_split_parts_rejects_dependency(value, code):
+    plan = _split_plan(f"### A\n- ac-1: works\nEstimate: 5\nDepends on: {value}\n")
+    parts, defects = parse_linear_split_parts(plan)
+    assert parts == ()
+    assert [(defect.code, defect.field, defect.part_id) for defect in defects] == [(code, "depends_on", None)]
+    assert defects[0].message.startswith("part 1 ('A') ")
+
+
+def _first_part(fields: str) -> RawSplitPart:
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{fields}"))
+    assert defects == ()
+    return parts[0]
+
+
+DEPENDS_PROSE = [
+    "Goal: Show what this task depends on: ABC-404",
+    "Risk: low, though it depends on: ABC-404",
+    "Whatever this depends on: ABC-404",
+    "- This depends on: ABC-404",
+    "Estimate: 5 unless the work depends on: ABC-404",
+]
+
+
+@pytest.mark.parametrize("prose", DEPENDS_PROSE)
+def test_parse_linear_split_parts_ignores_prose_dependencies(prose):
+    fields = f"{prose}\n- ac-1: works\nEstimate: 5\n"
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{fields}"))
+    assert parts == ()
+    assert [(defect.code, defect.field) for defect in defects] == [("missing-depends-on", "depends_on")]
+    part = _first_part(f"{fields}Depends on: part 2\n")
+    assert (part.depends_on_parts, part.external_blockers) == ((2,), ())
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Depends on: ABC-12",
+        "- Depends on: ABC-12.",
+        "1. depends on: ABC-12",
+        "**Depends on:** ABC-12",
+        "- **Depends on**: ABC-12",
+        "__Depends on:__ ABC-12",
+        "Estimate: 5. Depends on: ABC-12",
+        "Estimate: 5 Depends on: ABC-12",
+        "Estimate: 5 lines. Depends on: ABC-12",
+        "Estimate: 5 (docs 2), **Depends on:** ABC-12",
+    ],
+)
+def test_parse_linear_split_parts_reads_declared_dependency(line):
+    estimate = "" if line.startswith("Estimate") else "Estimate: 5\n"
+    part = _first_part(f"- ac-1: works\n{estimate}{line}\n")
+    assert (part.criteria, part.estimate, part.external_blockers) == (("ac-1: works",), 5, ("ABC-12",))
+
+
+def test_parse_linear_split_parts_rejects_two_dependencies_after_one_estimate():
+    parts, defects = parse_linear_split_parts(
+        _split_plan("### A\n- ac-1: works\nEstimate: 5. Depends on: part 2. Depends on: none\n")
+    )
+    assert parts == ()
+    assert [defect.code for defect in defects] == ["malformed-depends-on"]
+
+
+@pytest.mark.parametrize(
+    "criteria",
+    [
+        "- ac-1:",
+        "- ac-1:\n**Risk:** high",
+        "- ac-1:\n  -",
+        "- ac-TBD: works",
+        "- ac-0: works",
+        "- ac-1x: works",
+        "- ac-1: works\n- ac-2:",
+        "- ac-1: works\n- ac-TBD: later",
+    ],
+)
+def test_parse_linear_split_parts_rejects_criterion_without_number_or_text(criteria):
+    parts, defects = parse_linear_split_parts(_split_plan(f"### A\n{criteria}\nEstimate: 5\nDepends on: none\n"))
+    assert parts == ()
+    assert [(defect.code, defect.field) for defect in defects] == [("missing-criteria", "criteria")]
+
+
+@pytest.mark.parametrize("criterion", ["- ac-1:\n  works", "- ac-1:\nworks", "- AC-1: works", "- ac-10: works"])
+def test_parse_linear_split_parts_accepts_numbered_criterion_with_text(criterion):
+    (text,) = _first_part(f"{criterion}\nEstimate: 5\nDepends on: none\n").criteria
+    assert text.endswith(": works")
+
+
+@pytest.mark.parametrize("before", ["- ac-1: works\n", "- ac-1: works\n  and wraps\n", "Scope: Only A.\n"])
+def test_parse_linear_split_parts_keeps_bold_fields_after_multiline_text(before):
+    part = _first_part(
+        f"{before}**Risk:** high\n**Touches:** lib/api.py\n**Goal:** Ship it.\n"
+        "**Design ref** : docs/a.md\n**Depends on:** ABC-12\n- ac-2: more\nEstimate: 5\n"
+    )
+    assert (part.risk, part.touches, part.goal) == ("high", ("lib/api.py",), "Ship it.")
+    assert (part.design_refs, part.external_blockers) == (("docs/a.md",), ("ABC-12",))
+    assert part.scope == ("Only A." if before.startswith("Scope") else "")
+    assert part.criteria[-1] == "ac-2: more"
+    assert not any("Risk" in criterion for criterion in part.criteria)
+
+
+def test_parse_linear_split_parts_keeps_indented_and_bold_prose_in_the_criterion():
+    part = _first_part("- ac-1: works\n  **Risk:** stays here\n**Riskier** text\nEstimate: 5\nDepends on: none\n")
+    assert part.criteria == ("ac-1: works **Risk:** stays here **Riskier** text",)
+    assert part.risk is None
+
+
+def test_parse_linear_split_parts_rejects_non_text():
+    with pytest.raises(TypeError):
+        parse_linear_split_parts(None)
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -1750,12 +2093,25 @@ def test_module_is_pure():
         "typing",
         "lib.feeder.template",
         "lib.feeder_gates",
+        "lib.followups",
+        "lib.handoff",
         "lib.split_coverage",
     }
     allowed_symbols = {
         "dataclasses": {"asdict", "dataclass"},
         "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
-        "lib.feeder_gates": {"parse_gate_lines"},
+        "lib.feeder_gates": {"github_refs", "parse_gate_lines", "unfenced_lines"},
+        "lib.followups": {
+            "HEADING",
+            "split_bounds",
+            "split_criteria",
+            "split_design_ref_field",
+            "split_goal",
+            "split_risk",
+            "split_scope",
+            "split_touches",
+        },
+        "lib.handoff": {"plan_estimate"},
         "lib.split_coverage": {"Claim", "CoverageReport", "Deferral"},
         "types": {"MappingProxyType"},
     }
