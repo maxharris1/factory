@@ -2,6 +2,11 @@ import ast
 import hashlib
 import json
 import re
+import socket
+import sqlite3
+import subprocess
+import urllib.request
+from contextlib import closing
 from dataclasses import FrozenInstanceError, asdict, replace
 from enum import StrEnum
 from http import HTTPStatus
@@ -13,7 +18,7 @@ from typing import NamedTuple
 import pytest
 from markdown_it import MarkdownIt
 
-from lib.dispatch.plan import PlanCoordinator
+from lib.dispatch.plan import PlanCoordinator, pending_split_plans
 from lib.factory_md import RECOMMENDED_MAX_DEPTH, FactoryConfig, HoldConfig, QaConfig, QaLane
 from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import parse_gate_lines
@@ -64,6 +69,8 @@ from lib.split_coverage import (
     claims_from_child,
     claims_from_criteria,
 )
+from tests.test_dispatcher import job_count
+from tests.test_plan_size import SPLIT_BODY, SplitFlow, estimated, size_wakes
 
 ISSUE = "https://github.com/maxharris1/factory/issues/7929"
 DECISION_URL = f"{ISSUE}#issuecomment-1"
@@ -4869,6 +4876,131 @@ def test_verify_proposal_freshness_accepts_unchanged_and_reordered_inputs():
     assert verify_proposal_freshness(proposal, source=reordered, plan=captured, target=_shuffled_target(target)) == ()
     with pytest.raises(TypeError, match="proposal"):
         verify_proposal_freshness(None, source=source, plan=plan, target=target)
+
+
+class _Sandbox(NamedTuple):
+    root: Path
+    db: Path
+    calls: list[str]
+
+    def snapshot(self):
+        with closing(sqlite3.connect(self.db)) as connection:
+            rows = tuple(connection.iterdump())
+        paths = {
+            str(path.relative_to(self.root)): (
+                path.stat().st_mtime_ns,
+                hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None,
+            )
+            for path in (self.root, *self.root.rglob("*"))
+        }
+        return rows, paths
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    db = tmp_path / "orch.db"
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT)")
+        connection.execute("INSERT INTO ticket_state VALUES ('maxharris1/factory', 'LIN-10', 'waiting-max')")
+    calls = []
+
+    def deny(name):
+        def denied(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"{name} is blocked")
+
+        return denied
+
+    for module, name in (
+        (urllib.request, "urlopen"),
+        (socket, "create_connection"),
+        (subprocess, "run"),
+        (subprocess, "Popen"),
+    ):
+        monkeypatch.setattr(module, name, deny(name))
+    monkeypatch.setenv("ORCH_DB", str(db))
+    monkeypatch.chdir(tmp_path)
+    return _Sandbox(tmp_path, db, calls)
+
+
+@pytest.mark.parametrize(
+    "changed, ok",
+    [({}, True), ({"target": {"expected_source_revision": "old"}}, False)],
+    ids=["accepted", "rejected"],
+)
+def test_preview_linear_split_and_render_make_no_network_subprocess_or_state_writes(sandbox, changed, ok):
+    source, plan, target = inputs = _preview_inputs(**changed)
+    before = sandbox.snapshot(), repr(inputs)
+
+    result = preview_linear_split(source, plan, target)
+    preview = render_private_preview(result)
+    if ok:
+        assert verify_proposal_freshness(result.proposal, source=source, plan=plan, target=target) == ()
+        assert result.proposal.auto_create is False
+
+    assert (sandbox.snapshot(), repr(inputs)) == before
+    assert sandbox.calls == []
+    assert (result.ok, result.decision_state) == (ok, "waiting-max-size")
+    assert "`waiting-max-size`" in preview
+
+
+def test_isolation_guards_catch_network_subprocess_and_writes(sandbox):
+    for call in (
+        lambda: urllib.request.urlopen("https://api.linear.app/graphql"),
+        lambda: socket.create_connection(("api.linear.app", 443)),
+        lambda: subprocess.run(["git", "status"]),
+        lambda: subprocess.Popen(["gh", "issue", "create"]),
+    ):
+        with pytest.raises(AssertionError, match="is blocked"):
+            call()
+    assert sandbox.calls == ["urlopen", "create_connection", "run", "Popen"]
+
+    clean = sandbox.snapshot()
+    assert sandbox.snapshot() == clean
+    Path("proposal.md").write_text("proposal", encoding="utf-8")
+    with_file = sandbox.snapshot()
+    assert with_file[0] == clean[0] and with_file[1] != clean[1]
+    with closing(sqlite3.connect(sandbox.db)) as connection, connection:
+        connection.execute("UPDATE ticket_state SET workflow_state = 'planning'")
+    assert sandbox.snapshot()[0] != clean[0]
+
+
+def _plan_outcomes(flow):
+    with flow.queue.connect() as connection:
+        events = [row["outcome"] for row in connection.execute("SELECT outcome FROM plan_events")]
+        return events, pending_split_plans(connection, flow.snapshot().repo)
+
+
+def test_plan_coordinator_still_auto_splits_an_oversized_github_plan(tmp_path):
+    flow = SplitFlow(tmp_path, tickets="github", intake_label="factory:ready")
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert {number: labels for number, (_, _, labels) in flow.actions.issues.items()} == {
+        300: ("factory:ready",),
+        301: ("factory:ready",),
+    }
+    assert flow.state()["workflow_state"] == "abandoned"
+    assert "auto-split" in _plan_outcomes(flow)[0]
+    assert size_wakes(flow) == []
+    assert job_count(flow.queue, "build") == 0
+
+
+@pytest.mark.parametrize(
+    "plan_text", [estimated(300, SPLIT_BODY), E2E_PLAN], ids=["github-splittable", "preview-valid"]
+)
+def test_plan_coordinator_parks_an_oversized_linear_plan_without_children(tmp_path, plan_text):
+    flow = SplitFlow(tmp_path, tickets="linear", intake_label="factory:ready")
+
+    assert flow.plan("500", "ac=met", plan_text) == "waiting-max-size"
+    flow.poll()
+
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert (flow.actions.creates, flow.actions.issues) == (0, {})
+    events, pending = _plan_outcomes(flow)
+    assert "auto-split" not in events and pending == frozenset()
+    assert len(size_wakes(flow)) == 1
+    assert job_count(flow.queue, "build") == 0
 
 
 def test_module_is_pure():
