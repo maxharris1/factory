@@ -80,6 +80,11 @@ Each prerequisite keeps the source criterion ID and requirement tag and names a
 check that can run on its own revision. The [split tests](../tests/test_dispatch_split.py)
 trace those obligations and the integration proof into the filed tickets.
 
+A plan may add an optional `Breakdown:` line under its `Estimate:`. The
+[parser](../lib/followups.py) reads it only to explain a size stop in the private wake.
+The estimate, deletions and criteria alone decide the size
+([size tests](../tests/test_plan_size.py)).
+
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
 A material finding is `already-satisfied` only when independent rechecks pass
 on every exposed head at the current intent revision. The record links each
@@ -112,6 +117,12 @@ done once an issue trusted the same way names it in `Split from` and that issue 
 all its own parts are done. With no such replacement the parent stays open.
 While a ticket whose plan proposed a split still has a live PR, its issue stays open even
 if every filed part is done ([close tests](../tests/test_split_parent_close.py)).
+
+When the [feeder](../lib/feeder/runner.py) needs a new Linear branch, it uses the
+issue's `gitBranchName` verbatim for the branch, PR head and ownership record.
+If the name is missing, invalid or names a different ticket, strict intake leaves
+the ticket in `waiting-blocked` with the reason
+([branch and retry tests](../tests/test_linear_branch_identity.py)).
 
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against

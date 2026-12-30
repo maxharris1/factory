@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 import hashlib
 import json
+import logging
+import os
+import subprocess
+import traceback
+from pathlib import Path
 
 import pytest
 
+import lib.contract_packet as contract_packet
 from lib.artifact_store import ArtifactRefused, scan_public_text
 from lib.contract_packet import (
     VERSIONS,
@@ -306,3 +313,393 @@ def test_private_record_absent_from_public_packet():
         assert private not in packet
         assert private not in repr(record)
     assert not {field.name for field in dataclasses.fields(record)} & set(json.loads(packet))
+
+
+def _assert_no_sentinels(surface: str, sentinels: tuple[str, ...]) -> None:
+    lowered = surface.lower()
+    for sentinel in sentinels:
+        assert sentinel not in surface
+        assert sentinel.lower() not in lowered
+
+
+def _assert_refused_without_sentinels(fn, sentinels: tuple[str, ...]) -> PacketRefused:
+    with pytest.raises(PacketRefused) as exc_info:
+        fn()
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    assert exc.__suppress_context__ is True
+    formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    for surface in (
+        str(exc),
+        repr(exc),
+        " ".join(str(arg) for arg in exc.args),
+        exc.reason,
+        exc.field or "",
+        formatted,
+    ):
+        _assert_no_sentinels(surface, sentinels)
+    return exc
+
+
+def _assert_refused_in_recovery_without_sentinels(
+    fn, lookup_key: str, sentinels: tuple[str, ...],
+) -> PacketRefused:
+    try:
+        try:
+            {}[lookup_key]
+        except KeyError:
+            fn()
+    except PacketRefused as exc:
+        assert exc.__cause__ is None
+        assert exc.__suppress_context__ is True
+        formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        formatted_exc = traceback.format_exc()
+        for surface in (
+            str(exc),
+            repr(exc),
+            " ".join(str(arg) for arg in exc.args),
+            exc.reason,
+            exc.field or "",
+            formatted,
+            formatted_exc,
+        ):
+            _assert_no_sentinels(surface, sentinels)
+        return exc
+    raise AssertionError("expected PacketRefused")
+
+
+def test_sentinels_absent_from_public_output_errors_and_diagnostics(caplog, capsys):
+    caplog.set_level(logging.DEBUG)
+
+    upstream_key = "UPSTREAM-7891"
+    upstream_ref = "private-org/private-repo#94821"
+    private_repo = "private-org/private-evidence-repo"
+    private_consumer = "private-consumer-tracker-7905"
+    private_revision = "f9e8d7c6b5a493827160f9e8d7c6b5a493827160"
+    standalone_hash = "7b4c9e1d2f6a8035" * 4
+    private_line_a = "PRIVATE-BODY-SENTINEL-ALPHA-7905"
+    private_line_b = "PRIVATE-BODY-SENTINEL-OMEGA-99182"
+    private_bytes = (
+        f"{private_line_a}\n{upstream_key}\n{upstream_ref}\n{private_line_b}\n"
+    ).encode("utf-8")
+    private_text = private_bytes.decode("utf-8")
+    evidence_hex = hashlib.sha256(private_bytes).hexdigest()
+    evidence_digest = f"sha256:{evidence_hex}"
+    tailnet_sentinel = "sentinel-node-7905.tail9a8b7c.ts.net"
+    host_path_sentinel = "/home/sentinel-user-7905/private-vault/evidence.bin"
+    presigned_sentinel = "https://sentinel.example.invalid/blob?sig=sentinel7905"
+
+    sentinels = (
+        upstream_key,
+        upstream_ref,
+        private_repo,
+        private_consumer,
+        private_revision,
+        evidence_hex,
+        evidence_digest,
+        evidence_hex[:16],
+        standalone_hash,
+        private_line_a,
+        private_line_b,
+        private_text,
+        tailnet_sentinel,
+        host_path_sentinel,
+        presigned_sentinel,
+    )
+
+    example = generate_synthetic_example("issue-state", seed=7)
+    packet_text = export_packet(example, contract="issue-state")
+    verified = verify_packet(packet_text)
+    record = bind_private_record(
+        packet_text,
+        private_bytes,
+        source_repo=private_repo,
+        source_revision=private_revision,
+        consumer=private_consumer,
+    )
+    check_binding(
+        record,
+        packet_text,
+        private_bytes,
+        source_revision=private_revision,
+        consumer=private_consumer,
+    )
+
+    assert repr(record) == "PrivateEvidenceRecord()"
+    assert str(record) == "PrivateEvidenceRecord()"
+    for surface in (packet_text, json.dumps(verified, sort_keys=True), repr(record), str(record)):
+        _assert_no_sentinels(surface, sentinels)
+
+    class AliasKey(str):
+        def __hash__(self) -> int:
+            return hash("label")
+
+        def __eq__(self, other: object) -> bool:
+            return other == "label"
+
+    alias_example = dict(example)
+    alias_example[AliasKey(upstream_key)] = alias_example.pop("label")
+
+    refusal_calls = [
+        lambda: generate_synthetic_example(upstream_key),
+        lambda: generate_synthetic_example(upstream_ref),
+        lambda: generate_synthetic_example(private_revision),
+        lambda: generate_synthetic_example(standalone_hash),
+        lambda: generate_synthetic_example(tailnet_sentinel),
+        lambda: generate_synthetic_example(host_path_sentinel),
+        lambda: generate_synthetic_example(presigned_sentinel),
+        lambda: generate_synthetic_example([upstream_key]),
+        lambda: generate_synthetic_example("issue-state", seed=upstream_key),
+        lambda: generate_synthetic_example("issue-state", version=upstream_key),
+        lambda: export_packet(example, contract=upstream_key),
+        lambda: export_packet(example, contract=standalone_hash),
+        lambda: export_packet(example, contract=tailnet_sentinel),
+        lambda: export_packet(example, contract=host_path_sentinel),
+        lambda: export_packet(example, contract=presigned_sentinel),
+        lambda: export_packet(example, contract="issue-state", version=upstream_key),
+        lambda: export_packet([private_line_a], contract="issue-state"),
+        lambda: export_packet({**example, upstream_key: "syn-open"}, contract="issue-state"),
+        lambda: export_packet({**example, standalone_hash: "syn-open"}, contract="issue-state"),
+        lambda: export_packet(alias_example, contract="issue-state"),
+        lambda: export_packet({**example, "state": upstream_key}, contract="issue-state"),
+        lambda: export_packet({**example, "category": upstream_ref}, contract="issue-state"),
+        lambda: export_packet({**example, "label": evidence_hex}, contract="issue-state"),
+        lambda: export_packet({**example, "label": private_text}, contract="issue-state"),
+        lambda: export_packet({**example, "priority": upstream_key}, contract="issue-state"),
+        lambda: export_packet({**example, "actionable": private_line_b}, contract="issue-state"),
+        lambda: export_packet(example, contract="issue-state", digest=evidence_digest),
+        lambda: export_packet(example, contract="issue-state", origin=upstream_key),
+        lambda: export_packet(example, **{"contract": "issue-state", upstream_key: private_text}),
+        lambda: verify_packet(f"not-json {upstream_key} {standalone_hash} {private_line_a}"),
+        lambda: verify_packet(private_bytes),
+        lambda: verify_packet(f'{{"{upstream_key}": "{private_line_a}", "{upstream_key}": "{standalone_hash}"}}'),
+        lambda: verify_packet(_resigned(**{upstream_key: private_text})),
+        lambda: verify_packet(_resigned(schema=upstream_key)),
+        lambda: verify_packet(_resigned(origin=private_line_a)),
+        lambda: verify_packet(_resigned(contract=tailnet_sentinel)),
+        lambda: verify_packet(_resigned(contract=host_path_sentinel)),
+        lambda: verify_packet(_resigned(contract=presigned_sentinel)),
+        lambda: verify_packet(json.dumps({**verified, "digest": evidence_digest})),
+        lambda: verify_packet(json.dumps({**verified, "digest": upstream_key})),
+        lambda: verify_packet(_resigned(example=[private_line_b])),
+        lambda: verify_packet(_resigned(example={**example, upstream_key: private_line_a})),
+        lambda: verify_packet(_resigned(example={**example, "label": tailnet_sentinel})),
+        lambda: verify_packet(_resigned(example={**example, "label": host_path_sentinel})),
+        lambda: verify_packet(_resigned(example={**example, "label": presigned_sentinel})),
+        lambda: verify_packet(_resigned(example={**example, "state": upstream_ref})),
+        lambda: bind_private_record(
+            f"bad-{upstream_key}",
+            private_bytes,
+            source_repo=private_repo,
+            source_revision=private_revision,
+            consumer=private_consumer,
+        ),
+        lambda: bind_private_record(
+            packet_text,
+            private_text,
+            source_repo=private_repo,
+            source_revision=private_revision,
+            consumer=private_consumer,
+        ),
+        lambda: bind_private_record(
+            packet_text,
+            private_bytes,
+            source_repo=" ",
+            source_revision=private_revision,
+            consumer=private_consumer,
+        ),
+        lambda: bind_private_record(
+            packet_text,
+            private_bytes,
+            source_repo=private_repo,
+            source_revision=upstream_key,
+            consumer=private_consumer,
+        ),
+        lambda: bind_private_record(
+            packet_text,
+            private_bytes,
+            source_repo=private_repo,
+            source_revision=private_revision,
+            consumer="",
+        ),
+        lambda: check_binding(
+            upstream_key,
+            packet_text,
+            private_bytes,
+            source_revision=private_revision,
+            consumer=private_consumer,
+        ),
+        lambda: check_binding(
+            record,
+            f"bad-{private_line_a}",
+            private_bytes,
+            source_revision=private_revision,
+            consumer=private_consumer,
+        ),
+        lambda: check_binding(
+            record,
+            packet_text,
+            private_bytes,
+            source_revision=private_revision,
+            consumer=upstream_key,
+        ),
+        lambda: check_binding(
+            record,
+            packet_text,
+            private_bytes,
+            source_revision=REVISION,
+            consumer=private_consumer,
+        ),
+        lambda: check_binding(
+            record,
+            packet_text,
+            private_bytes + b"-extra",
+            source_revision=private_revision,
+            consumer=private_consumer,
+        ),
+        lambda: check_binding(
+            record,
+            _export(priority=OTHER_PRIORITY),
+            private_bytes,
+            source_revision=private_revision,
+            consumer=private_consumer,
+        ),
+    ]
+    for call in refusal_calls:
+        _assert_refused_without_sentinels(call, sentinels)
+        _assert_refused_in_recovery_without_sentinels(call, upstream_key, sentinels)
+
+    for call, expected in (
+        (lambda: verify_packet("null"), ("not an object", None)),
+        (lambda: verify_packet("{"), ("not strict JSON", None)),
+        (lambda: verify_packet(f'{{"contract": "{upstream_key}", "broken": '), ("not strict JSON", None)),
+        (lambda: generate_synthetic_example(tailnet_sentinel), ("private-tailnet-url-detected", "contract")),
+        (lambda: generate_synthetic_example("issue-state", seed=10**5000), ("invalid seed", "seed")),
+        (
+            lambda: export_packet({**example, "label": tailnet_sentinel}, contract="issue-state"),
+            ("private-tailnet-url-detected", "label"),
+        ),
+        (
+            lambda: export_packet({**example, "label": host_path_sentinel}, contract="issue-state"),
+            ("private-host-path-detected", "label"),
+        ),
+        (
+            lambda: export_packet({**example, "label": presigned_sentinel}, contract="issue-state"),
+            ("presigned-url-detected", "label"),
+        ),
+    ):
+        exc = _assert_refused_without_sentinels(call, sentinels)
+        assert (exc.reason, exc.field) == expected
+        recovery_exc = _assert_refused_in_recovery_without_sentinels(call, upstream_key, sentinels)
+        assert (recovery_exc.reason, recovery_exc.field) == expected
+
+    try:
+        {}[upstream_key]
+    except KeyError:
+        assert verify_packet(packet_text) == verified
+        assert generate_synthetic_example("issue-state", seed=7) == example
+
+    for bad_record, expected_field in (
+        (
+            PrivateEvidenceRecord(private_repo, private_revision, None, verified["digest"], evidence_digest),
+            "consumer",
+        ),
+        (
+            PrivateEvidenceRecord(private_repo, 123, private_consumer, verified["digest"], evidence_digest),
+            "source_revision",
+        ),
+        (
+            PrivateEvidenceRecord(private_repo, private_revision, private_consumer, b"bad", evidence_digest),
+            "digest",
+        ),
+        (
+            PrivateEvidenceRecord(private_repo, private_revision, private_consumer, verified["digest"], None),
+            "evidence",
+        ),
+    ):
+        exc = _assert_refused_without_sentinels(
+            lambda r=bad_record: check_binding(
+                r,
+                packet_text,
+                private_bytes,
+                source_revision=private_revision,
+                consumer=private_consumer,
+            ),
+            sentinels,
+        )
+        assert (exc.reason, exc.field) == ("does not match the private record", expected_field)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert caplog.records == []
+    assert caplog.text == ""
+
+
+def test_module_has_no_publish_path(monkeypatch):
+    source = Path(contract_packet.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    allowed_imports = {"hashlib", "hmac", "json", "re"}
+    allowed_from_imports = {
+        "__future__": {"annotations"},
+        "collections.abc": {"Mapping"},
+        "dataclasses": {"dataclass", "field"},
+        "types": {"MappingProxyType"},
+        "typing": {"NoReturn"},
+        "lib.artifact_store": {"ArtifactRefused", "scan_public_text"},
+    }
+    forbidden_call_names = {"open", "print", "exec", "eval", "__import__", "compile"}
+    forbidden_attr_calls = {
+        "publish", "upload", "send", "post", "put", "urlopen", "request", "write_text", "write_bytes", "Popen", "run",
+    }
+
+    seen_artifact_store_imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name in allowed_imports, f"unexpected import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "relative imports are disallowed"
+            assert node.module in allowed_from_imports, f"unexpected import-from module: {node.module}"
+            imported = {alias.name for alias in node.names}
+            assert "*" not in imported
+            assert imported <= allowed_from_imports[node.module], (
+                f"unexpected symbols from {node.module}: {imported - allowed_from_imports[node.module]}"
+            )
+            if node.module == "lib.artifact_store":
+                seen_artifact_store_imports |= imported
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden_call_names, f"forbidden call: {node.func.id}"
+            elif isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in forbidden_attr_calls, f"forbidden call: .{node.func.attr}"
+
+    assert seen_artifact_store_imports == {"ArtifactRefused", "scan_public_text"}
+
+    forbidden_public_tokens = ("publish", "upload", "send", "post", "http", "socket", "subprocess", "store", "write")
+    for name in vars(contract_packet):
+        if name.startswith("_"):
+            continue
+        assert not any(token in name.lower() for token in forbidden_public_tokens), f"unexpected public symbol: {name}"
+
+    def _forbid(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("subprocess or shell execution must not occur")
+
+    monkeypatch.setattr(subprocess, "run", _forbid)
+    monkeypatch.setattr(os, "popen", _forbid)
+
+    example = generate_synthetic_example("issue-state", seed=3)
+    packet_text = export_packet(example, contract="issue-state")
+    verify_packet(packet_text)
+    record = bind_private_record(
+        packet_text, EVIDENCE, source_repo=SOURCE_REPO, source_revision=REVISION, consumer=CONSUMER,
+    )
+    check_binding(record, packet_text, EVIDENCE, source_revision=REVISION, consumer=CONSUMER)
+    with pytest.raises(PacketRefused):
+        verify_packet("not-json")
+    with pytest.raises(PacketRefused):
+        export_packet({**example, "label": "node.ts.net"}, contract="issue-state")
+    with pytest.raises(PacketRefused):
+        check_binding(record, packet_text, EVIDENCE, source_revision=REVISION, consumer="other-consumer")
