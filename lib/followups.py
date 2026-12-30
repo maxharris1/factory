@@ -312,7 +312,7 @@ _PARENT_GOAL = re.compile(r"From #(?P<source>\d+) \((?P<label>[^()\n]+)\):\n\n(?
 INHERITED_LIMIT = 9_000
 SPLIT_DEPENDS_WORST = 9_999_999
 """The largest `Depends on:` issue a slice is sized for, so its sections do not depend on the numbers filed."""
-_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
 _SPLIT_FIELD = re.compile(
@@ -335,7 +335,7 @@ _MARKER_LINKS = frozenset(
     {"a", "an", "the", "this", "that", "for", "of", "in", "on", "to", "by", "with", "from", "at", "as", "is", "are",
      "and", "or", "&", "file", "files", "input", "inputs", "source", "sources"}
 )
-_SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
+SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
 _DESIGN_REF_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+$")
 _DESIGN_REF_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
@@ -378,7 +378,7 @@ def slice_sections(
             found.setdefault(section[0], "\n".join(section[2]).strip("\n").rstrip())
 
     for index, line in enumerate(lines):
-        match = None if index in code else _HEADING.match(line.strip())
+        match = None if index in code else HEADING.match(line.strip())
         if match is not None:
             level, key = len(match.group(1)), _heading_key(match.group(2))
             while cuts and level <= cuts[-1][1]:
@@ -440,16 +440,16 @@ def plan_breakdown(plan_text: str) -> Breakdown:
 def _line_under_own_estimate(plan_text: str) -> str:
     """Past blank and Deletions: lines. Code blocks and the proposed split are not the plan's own."""
     lines = list(unfenced_lines(plan_text))
-    bounds = _split_bounds(lines)
+    bounds = split_bounds(lines)
     own = iter([line.strip() for line in lines[: bounds[0] if bounds else None]])
     next((line for line in own if plan_estimate_text(line) is not None), None)
     return next((line for line in own if line and not line.startswith("Deletions:")), "")
 
 
-def _split_bounds(lines: list[str]) -> tuple[int, int] | None:
+def split_bounds(lines: list[str]) -> tuple[int, int] | None:
     start, level = -1, 0
     for index, line in enumerate(lines):
-        heading = _HEADING.match(line.strip())
+        heading = HEADING.match(line.strip())
         if level and heading and len(heading.group(1)) <= level:
             return start, index
         if not level and heading and heading.group(2).lower() == "proposed split":
@@ -459,7 +459,7 @@ def _split_bounds(lines: list[str]) -> tuple[int, int] | None:
 
 def _split_section(lines: Iterable[str]) -> list[str]:
     lines = list(lines)
-    bounds = _split_bounds(lines)
+    bounds = split_bounds(lines)
     return [] if bounds is None else lines[bounds[0]:bounds[1]]
 
 
@@ -481,15 +481,15 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
     raw = re.sub(r"\r\n?", "\n", plan_text or "").split("\n")
     code = _code_lines("\n".join(raw))
     unfenced = [(index, line) for index, line in enumerate(raw) if index not in code]
-    bounds = _split_bounds([line for _, line in unfenced])
+    bounds = split_bounds([line for _, line in unfenced])
     if bounds is None:
         return ()
     section = unfenced[bounds[0]:bounds[1]]
     end = unfenced[bounds[1]][0] if bounds[1] < len(unfenced) else len(raw)
-    child = len(_HEADING.match(section[0][1].strip()).group(1)) + 1
+    child = len(HEADING.match(section[0][1].strip()).group(1)) + 1
     blocks: list[tuple[str, list[str], int]] = []
     for index, line in section[1:]:
-        heading = _HEADING.match(line.strip())
+        heading = HEADING.match(line.strip())
         if heading and len(heading.group(1)) == child:
             blocks.append((heading.group(2), [], index))
         elif blocks:
@@ -498,8 +498,8 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
     texts = ["\n".join(raw[start + 1:stop]) for start, stop in zip(starts, starts[1:])]
     kept = {}
     for number, (title, block, _) in enumerate(blocks, 1):
-        scope, lines = _split_scope(block)
-        criteria, rest = _split_criteria(lines)
+        scope, lines = split_scope(block)
+        criteria, rest = split_criteria(lines)
         if criteria:
             kept[number] = (title, criteria, rest, scope)
     renumber = {old: new for new, old in enumerate(kept, 1)}
@@ -513,17 +513,17 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             criteria=criteria,
             estimate=plan_estimate("\n".join(lines)),
             depends=None if depends is None else tuple(renumber[number] for number in depends),
-            risk=_split_risk(lines),
+            risk=split_risk(lines),
             scope=scope,
-            design_refs=_split_design_ref_field(lines),
-            goal=_split_goal(lines),
-            touches=_split_touches(lines),
+            design_refs=split_design_ref_field(lines),
+            goal=split_goal(lines),
+            touches=split_touches(lines),
             sections=slice_sections(texts[old - 1], SLICE_SECTIONS),
         ))
     return tuple(parts) if len(parts) >= 2 else ()
 
 
-def _split_scope(lines: list[str]) -> tuple[str, list[str]]:
+def split_scope(lines: list[str]) -> tuple[str, list[str]]:
     for start, label in enumerate(lines):
         match = _SPLIT_SCOPE.match(label.rstrip())
         if not match:
@@ -533,7 +533,7 @@ def _split_scope(lines: list[str]) -> tuple[str, list[str]]:
         while end < len(lines):
             line = lines[end]
             item = _SPLIT_ITEM.match(line)
-            if _HEADING.match(line) or _SPLIT_FIELD.match(line):
+            if HEADING.match(line) or _SPLIT_FIELD.match(line):
                 break
             if item and not line[0].isspace() and _SPLIT_CRITERION.match(item.group(1)):
                 break
@@ -546,7 +546,7 @@ def _split_scope(lines: list[str]) -> tuple[str, list[str]]:
     return "", lines
 
 
-def _split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
+def split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
     criteria: list[str] = []
     rest: list[str] = []
     open_item = blank = False
@@ -563,7 +563,7 @@ def _split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
             blank = True
             rest.append(line)
             continue
-        ends = (item and not nested) or _HEADING.match(line.strip()) or _SPLIT_FIELD.match(line)
+        ends = (item and not nested) or HEADING.match(line.strip()) or _SPLIT_FIELD.match(line)
         if open_item and not ends and (not blank or line[:1].isspace()):
             criteria[-1] = f"{criteria[-1]} {line.strip()}"
         else:
@@ -574,7 +574,7 @@ def _split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
     return tuple(criteria), rest
 
 
-def _split_risk(lines: list[str]) -> str | None:
+def split_risk(lines: list[str]) -> str | None:
     for line in lines:
         match = _SPLIT_RISK.match(line.strip())
         if match:
@@ -583,7 +583,7 @@ def _split_risk(lines: list[str]) -> str | None:
     return None
 
 
-def _split_goal(lines: list[str]) -> str | None:
+def split_goal(lines: list[str]) -> str | None:
     for line in lines:
         match = _SPLIT_GOAL.match(line.strip())
         if match and match.group(1):
@@ -591,14 +591,14 @@ def _split_goal(lines: list[str]) -> str | None:
     return None
 
 
-def _split_touches(lines: list[str]) -> tuple[str, ...] | None:
+def split_touches(lines: list[str]) -> tuple[str, ...] | None:
     found = [line for line in lines if _SPLIT_TOUCHES.match(line.strip())]
     if not found:
         return None
     return tuple(sorted(parse_gate_lines("\n".join(found), "").touches))
 
 
-def _split_design_ref_field(lines: list[str]) -> tuple[str, ...] | None:
+def split_design_ref_field(lines: list[str]) -> tuple[str, ...] | None:
     found = False
     refs: list[str] = []
     for line in lines:
@@ -641,7 +641,7 @@ def unapproved_design_refs(part: SplitPart, parent: tuple[str, ...]) -> tuple[st
 
 def _split_depends(lines: list[str], number: int) -> tuple[int, ...] | None:
     for line in lines:
-        match = _SPLIT_DEPENDS.search(line)
+        match = SPLIT_DEPENDS.search(line)
         if match is None:
             continue
         value = match.group(1)
