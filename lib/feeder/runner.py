@@ -162,6 +162,7 @@ from lib.queue import (
     SQLiteJobQueue,
     VerifiedPin,
     _has_table,
+    pinned_blocked,
     rank,
     set_ticket_priority,
     stamp_pin,
@@ -3703,7 +3704,8 @@ class Feeder:
         reuse carries another open PR's commits (#205), when a green base
         has begun closing its main-fix issue, or when a verified feed would
         leave its configured base. A verified feed also raises it later, when
-        its proof expires before the pin, the brief or the go is written.
+        its proof expires before the pin, the brief or the go is written, or
+        when a pin an earlier try recorded would block the work's claim.
         """
         if pins:
             self._mark_verified(candidate)
@@ -3755,14 +3757,16 @@ class Feeder:
                 if wait is not None:
                     raise _Held(wait, number)
             branch_found = number is not None or self.github.branch_sha(repo, branch) is not None
-        if pins:
-            self._check_verified_base(candidate, row, base, tips, number)
+        feed_base = base
         if number is not None:
             tip = self.github.branch_sha(repo, branch) or branch
-            pull_base = self._pull_base(repo, issue.key, base, number, tip)
-            if pull_base != base:
-                base = pull_base
-                self._record(candidate, base_branch=base)
+            feed_base = self._pull_base(repo, issue.key, base, number, tip)
+        parent = self._stack_parent(row, repo, feed_base, tips)
+        if pins:
+            self._check_verified_base(candidate, feed_base, parent, number)
+        if feed_base != base:
+            base = feed_base
+            self._record(candidate, base_branch=base)
         if branch_found:
             wait = self._stack_hold(
                 repo, issue.key, base, branch, number,
@@ -3774,7 +3778,6 @@ class Feeder:
                 raise _Held(wait, number)
         self._start_feed(candidate, number)
         self._claim(issue, number, branch)
-        parent = self._stack_parent(row, repo, base, tips)
         risk = str(row["risk"])
         if risk not in ("low", "high"):
             raise ValueError(f"ticket risk {risk!r} is not low or high")
@@ -3867,7 +3870,8 @@ class Feeder:
                 risk=risk, state=state, visible=linear, template=template, qa=qa, parent=parent,
                 plan_mode=plan_mode, touches=candidate.lines.touches,
             )
-            _check_proof_fresh(pins, self.queue.now(), repo, number)
+            if accepted_go is None:
+                self._check_pins(pins, repo, ticket_id, number)
             brief_id = post(brief)
         else:
             state, risk, main_fix = _existing_decision(
@@ -3880,23 +3884,29 @@ class Feeder:
                 [FACTORY_LABEL, f"orch:state/{state}", *([MAIN_FIX_LABEL] if main_fix else [])],
             )
         if go_id is None:
-            _check_proof_fresh(pins, self.queue.now(), repo, number)
+            self._check_pins(pins, repo, ticket_id, number)
             self._go_published = True
             go_id = post(_go(issue, state=state, risk=risk, number=number, visible=linear))
         self._record(candidate, go_comment_id=go_id, state="fed", fed_at=now, error=None)
         return TicketRef(repo, ticket_id, issue.tracker)
 
     def _check_verified_base(
-        self, candidate: _Candidate, row: sqlite3.Row, base: str, tips: dict[str, str], number: int | None
+        self, candidate: _Candidate, base: str, parent: StackParent | None, number: int | None
     ) -> None:
-        """Hold a verified feed whose PR or recorded base is not the configured one, or is stacked."""
-        repo = candidate.project.repo
-        actual = base if number is None else self.github.pull_base(repo, number)
-        if actual != candidate.base:
-            raise _Held(Wait(f"verified feed needs its configured base {candidate.base}, not {actual}"), number)
-        parent = self._stack_parent(row, repo, actual, tips)
+        """Hold a verified feed whose base is not the configured one, or is stacked."""
+        if base != candidate.base:
+            raise _Held(Wait(f"verified feed needs its configured base {candidate.base}, not {base}"), number)
         if parent is not None:
             raise _Held(Wait(f"verified feed cannot stack on PR #{parent.pr}"), number)
+
+    def _check_pins(self, pins: Sequence[_PinDecision], repo: str, ticket_id: str, number: int) -> None:
+        """Hold a feed whose proof ran out, or whose recorded pins would block its claim."""
+        now = self.queue.now()
+        _check_proof_fresh(pins, now, repo, number)
+        with self.queue.connect() as connection:
+            blocked = (repo.lower(), ticket_id) in pinned_blocked(connection, now)
+        if blocked:
+            raise _Held(Wait("a recorded verified pin expired or went stale"), number)
 
     def _stamp(
         self, connection: sqlite3.Connection, pin: _PinDecision, repo: str, ticket_id: str, consumer: Ref

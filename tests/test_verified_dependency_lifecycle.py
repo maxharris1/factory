@@ -943,6 +943,32 @@ def test_verified_feed_refuses_its_own_pull_once_moved_off_the_base(tmp_path, mo
     assert intake.enroll() == ["TEAM-10"]
 
 
+def test_verified_feed_uses_the_pull_base_it_checked(tmp_path, monkeypatch):
+    """#43 is retargeted onto the upstream right after the feeder first reads its base."""
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    stacked_pulls_on(intake, "dev")
+    pull_base, reads = intake.github.pull_base, []
+
+    def retargeted(repo, number):
+        base = pull_base(repo, number)
+        reads.append(base)
+        intake.github.pulls[(repo, number)]["base"] = "max/team-7-work"
+        return base
+
+    monkeypatch.setattr(intake.github, "pull_base", retargeted)
+    assert intake.enroll() == []
+    assert reads == ["dev"]
+    assert intake.state("TEAM-10") == (
+        "waiting-blocked", f"waiting on #42 (branch {consumer('TEAM-10').branch} carries its commits)"
+    )
+    assert intake.enroll() == []
+    assert intake.state("TEAM-10") == (
+        "waiting-blocked", "verified feed needs its configured base dev, not max/team-7-work"
+    )
+    assert rows(intake.db)["TEAM-10"]["base_branch"] == "dev"
+    assert intake.pins() == ([], []) and intake.linear.posted == {}
+
+
 def test_verified_feed_reuses_its_own_pull_on_the_configured_base(tmp_path):
     ticket = consumer("TEAM-10", "TEAM-7")
     intake = Intake(tmp_path, ticket)
@@ -965,6 +991,29 @@ def test_verified_feed_never_stacks_on_a_target_branch_pull(tmp_path):
     assert intake.enroll(policies) == []
     assert intake.state("10") == ("waiting-blocked", "verified feed cannot stack on PR #42")
     assert intake.pins() == ([], []) and set(intake.github.pulls) == {("org/repo", 42)}
+
+
+def test_verified_feed_uses_the_stack_parent_it_checked(tmp_path, monkeypatch):
+    """A PR opens on the target branch right after the feed looks for one."""
+    body = "Work." + TEMPLATE.replace("Depends on: none", "Depends on: #7\nTarget branch: epic")
+    upstream = Ref("github", "org/repo", "7")
+    intake = Intake(tmp_path, issue(10, repo="org/repo", body=body, template=False), tracker="github")
+    intake.github.statuses = {upstream: RefStatus(Progress.OPEN)}
+    intake.github.branches[("org/repo", "epic")] = OTHER
+    find_pull, looks = intake.github.find_pull, []
+
+    def opened_after(repo, branch):
+        found = find_pull(repo, branch)
+        looks.extend([branch] if branch == "epic" else [])
+        if len(looks) == 2:  # the gates look first, then the feed
+            intake.github.pulls[("org/repo", 42)] = {"head": "epic", "base": "main", "title": "", "body": ""}
+        return found
+
+    monkeypatch.setattr(intake.github, "find_pull", opened_after)
+    policies = {(Ref("github", "org/repo", "10"), upstream): replace(POLICY, dependency=upstream)}
+    assert len(intake.enroll(policies)) == 1
+    row = rows(intake.db)["10"]
+    assert (row["base_branch"], row["stack_parent_pr"]) == ("epic", None)
 
 
 def advance_during(intake, monkeypatch, step, seconds):
@@ -1009,3 +1058,71 @@ def test_verified_feed_finishes_inside_its_proof_window(tmp_path, monkeypatch, s
     advance_during(intake, monkeypatch, step, 1)
     assert intake.enroll(SHORT) == ["TEAM-10"]
     assert len(intake.pins()[0]) == 1
+
+
+def retry_with(intake, *relation, pins=PINNED):
+    intake.linear.issues = [replace(consumer("TEAM-10"), blocked_by=relation)]
+    return intake.enroll(pins)
+
+
+PIN_HELD = ("waiting-blocked", "a recorded verified pin expired or went stale")
+
+
+@pytest.mark.parametrize("pins", [PINNED, {}], ids=["enrolled", "enrollment-gone"])
+@pytest.mark.parametrize("step, posted", [("comments", 0), ("brief", 1)])
+def test_retry_holds_while_an_expired_pin_remains(tmp_path, monkeypatch, step, posted, pins):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    advance_during(intake, monkeypatch, step, 3)
+    assert intake.enroll(SHORT) == []
+    for _ in range(2):
+        assert retry_with(intake, ("TEAM-7", "completed"), pins=pins) == []
+        assert intake.state("TEAM-10") == PIN_HELD
+    assert len(intake.linear.posted.get("uuid-TEAM-10", ())) == posted
+
+    assert retry_with(intake, ("TEAM-7", "started")) == ["TEAM-10"]
+    with intake.queue.connect() as db:
+        assert queue.pinned_blocked(db, intake.now[0]) == frozenset()
+
+
+def test_retry_holds_while_a_stale_pin_remains(tmp_path, monkeypatch):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    interrupt(intake, monkeypatch, "brief")
+    with intake.queue.connect() as db:
+        queue.mark_pin_stale(
+            db, "org/repo", "TEAM-10", "TEAM-7", at=intake.now[0], stage="recheck", reason_code="head-moved"
+        )
+    assert retry_with(intake, ("TEAM-7", "completed")) == []
+    assert intake.state("TEAM-10") == PIN_HELD and intake.linear.posted == {}
+
+
+def test_fresh_proof_for_one_blocker_does_not_hide_the_expired_pin_of_another(tmp_path, monkeypatch):
+    other = replace(UPSTREAM, key="TEAM-8")
+    both = {**SHORT, (ENROLLED, other): replace(POLICY, dependency=other, max_read_age_seconds=3)}
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7", "TEAM-8"))
+    advance_during(intake, monkeypatch, "comments", 3)
+    assert intake.enroll(both) == []
+    assert [pin["blocker"] for pin in intake.pins()[0]] == ["TEAM-7", "TEAM-8"]
+    assert retry_with(intake, ("TEAM-7", "completed"), ("TEAM-8", "started"), pins=both) == []
+    assert intake.state("TEAM-10") == PIN_HELD and intake.linear.posted == {}
+
+
+def test_retry_with_an_unexpired_pin_publishes_claimable_work(tmp_path, monkeypatch):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    interrupt(intake, monkeypatch, "brief")
+    assert retry_with(intake, ("TEAM-7", "completed")) == ["TEAM-10"]
+    intake.queue.enqueue(replace(REQUEST, repo="org/repo", ticket_id="TEAM-10"), dedupe_key="build")
+    assert intake.queue.claim(REQUEST.recipient).request.ticket_id == "TEAM-10"
+
+
+@pytest.mark.parametrize("brief_lost", [False, True])
+def test_resume_after_an_accepted_go_ignores_the_expired_pin(tmp_path, brief_lost):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    assert intake.enroll(SHORT) == ["TEAM-10"]
+    with intake.queue.connect() as db:
+        db.execute("UPDATE feeder_items SET state = 'error', go_comment_id = NULL WHERE issue = 'TEAM-10'")
+        if brief_lost:
+            db.execute("UPDATE feeder_items SET brief_comment_id = NULL WHERE issue = 'TEAM-10'")
+            del intake.linear.posted["uuid-TEAM-10"][0]
+    intake.now[0] += 3
+    assert retry_with(intake, ("TEAM-7", "completed")) == ["TEAM-10"]
+    assert len(intake.linear.posted["uuid-TEAM-10"]) == 2
