@@ -2847,6 +2847,124 @@ def _outcome_detail(outcome: object, prefix: str) -> str:
     return f"{prefix}{reason.strip()}"
 
 
+def _recheck_before_write(
+    proposal: LinearSplitProposal,
+    decision: LinearSplitDecision,
+    client: LinearSplitClient,
+    target: LinearSplitTarget,
+    approvals: Approvals,
+    part_id: str,
+) -> SplitDefect | None:
+    try:
+        source, plan = client.linear_split_source(proposal.binding.issue_id, proposal.binding.plan_comment_id)
+    except Exception as exc:
+        msg = f"could not re-read Linear split source ({type(exc).__name__})"
+        return SplitDefect("source-read-failed", msg, part_id=part_id, field="source")
+    if not isinstance(source, LinearIssueSnapshot) or not isinstance(plan, LinearPlanSnapshot):
+        return SplitDefect("source-read-failed", "linear_split_source returned unexpected snapshot types", part_id=part_id, field="source")
+    defects = decision_defects(decision, proposal, approvals) or verify_proposal_freshness(
+        proposal, source=source, plan=plan, target=target
+    )
+    return defects[0] if defects else None
+
+
+def _read_existing_blocks(client: LinearSplitClient, blocked_id: str, part_id: str) -> set[str] | SplitDefect:
+    def failed(reason: str) -> SplitDefect:
+        msg = f"could not read existing Linear blocks ({reason})"
+        return SplitDefect("blocks-read-failed", msg, part_id=part_id, field="blocker_edges")
+
+    try:
+        blocker_ids = client.linear_blocks(blocked_id)
+    except Exception as exc:
+        return failed(type(exc).__name__)
+    if not isinstance(blocker_ids, Sequence) or isinstance(blocker_ids, (str, bytes, bytearray)):
+        return failed("response is not a sequence")
+    if any(not _nonempty(blocker_id) or blocker_id != blocker_id.strip() for blocker_id in blocker_ids):
+        return failed("response has an invalid issue id")
+    return set(blocker_ids)
+
+
+def _create_blocks_relation(
+    client: LinearSplitClient, blocker_id: str, blocked_id: str, part_id: str
+) -> str | SplitDefect:
+    def defect(code: str, message: str) -> SplitDefect:
+        return SplitDefect(code, message, part_id=part_id, field="blocker_edges")
+
+    try:
+        outcome = client.create_linear_blocks(blocker_id, blocked_id)
+    except Exception as exc:
+        if _is_named_type(exc, "ForeignTicketError"):
+            return defect("write-refused", "Linear blocks relation was refused (ForeignTicketError)")
+        return defect("write-unconfirmed", f"Linear blocks relation was not confirmed ({type(exc).__name__})")
+    if isinstance(outcome, str) and outcome and outcome == outcome.strip():
+        return outcome
+    if _is_named_type(outcome, "LinearWriteRefused"):
+        return defect("write-refused", f"Linear blocks relation was refused{_outcome_detail(outcome, ': ')}")
+    if _is_named_type(outcome, "LinearWriteUnconfirmed"):
+        detail = _outcome_detail(outcome, " (")
+        return defect("write-unconfirmed", f"Linear blocks relation was not confirmed{detail}{')' if detail else ''}")
+    return defect("write-unconfirmed", f"Linear blocks relation returned unexpected {type(outcome).__name__}")
+
+
+def _add_native_blockers(
+    proposal: LinearSplitProposal,
+    decision: LinearSplitDecision,
+    resolved: Mapping[str, CreatedLinearChild],
+    *,
+    client: LinearSplitClient,
+    target: LinearSplitTarget,
+    approvals: Approvals,
+) -> LinearSplitCreateResult:
+    children = _ordered_children(proposal, resolved)
+    relations_added: list[str] = []
+
+    def stop(defect: SplitDefect) -> LinearSplitCreateResult:
+        return LinearSplitCreateResult(children=children, relations_added=tuple(relations_added), stopped=defect)
+
+    external_ids: dict[str, str] = {}
+    blockers_by_part: dict[str, list[str]] = {}
+    for edge in proposal.blocker_edges:
+        if edge.blocker_part_id is not None:
+            blocker_id = resolved[edge.blocker_part_id].linear_id
+        else:
+            key = edge.blocker_issue_key
+            assert key is not None
+            if key not in external_ids:
+                external_id = _resolve_external_blocker_id(client, key)
+                if isinstance(external_id, SplitDefect):
+                    return stop(external_id)
+                external_ids[key] = external_id
+            blocker_id = external_ids[key]
+        part_id = edge.blocked_part_id
+        if blocker_id == resolved[part_id].linear_id:
+            return stop(SplitDefect("self-blocker-edge", "a part cannot block itself", part_id, "blocker_edges"))
+        blockers_by_part.setdefault(part_id, []).append(blocker_id)
+
+    for child in children:
+        if child.part_id not in blockers_by_part:
+            continue
+        existing = _read_existing_blocks(client, child.linear_id, child.part_id)
+        if isinstance(existing, SplitDefect):
+            return stop(existing)
+        for blocker_id in blockers_by_part[child.part_id]:
+            if blocker_id in existing:
+                continue
+            if stale := _recheck_before_write(proposal, decision, client, target, approvals, child.part_id):
+                return stop(stale)
+            relation = _create_blocks_relation(client, blocker_id, child.linear_id, child.part_id)
+            if isinstance(relation, str):
+                relations_added.append(relation)
+                existing.add(blocker_id)
+                continue
+            if relation.code != "write-unconfirmed":
+                return stop(relation)
+            reconciled = _read_existing_blocks(client, child.linear_id, child.part_id)
+            if isinstance(reconciled, SplitDefect) or blocker_id not in reconciled:
+                return stop(relation)
+            existing |= reconciled
+    return LinearSplitCreateResult(children=children, relations_added=tuple(relations_added))
+
+
 def create_linear_split_children(
     proposal: LinearSplitProposal,
     decision: LinearSplitDecision,
@@ -2856,7 +2974,7 @@ def create_linear_split_children(
     approvals: Approvals,
     activate: bool = False,
 ) -> LinearSplitCreateResult:
-    """Reconcile existing marked children and create every missing child of one approved Linear split proposal.
+    """Reconcile and create every child of one approved Linear split proposal, then add its missing native blockers.
 
     Inactive by default (`activate=False`): returns a private stop defect and sends zero requests.
     """
@@ -2924,18 +3042,8 @@ def create_linear_split_children(
                     msg = f"another writer is already creating {child.part_id}"
                     return stop(SplitDefect("concurrent-child-create", msg, part_id=child.part_id, field="create"))
 
-                try:
-                    source, plan = client.linear_split_source(source_issue_id, proposal.binding.plan_comment_id)
-                except Exception as exc:
-                    msg = f"could not re-read Linear split source ({type(exc).__name__})"
-                    return stop(SplitDefect("source-read-failed", msg, part_id=child.part_id, field="source"))
-                if not isinstance(source, LinearIssueSnapshot) or not isinstance(plan, LinearPlanSnapshot):
-                    return stop(SplitDefect("source-read-failed", "linear_split_source returned unexpected snapshot types", part_id=child.part_id, field="source"))
-
-                if per_write_decision := decision_defects(decision, proposal, approvals):
-                    return stop(per_write_decision[0])
-                if freshness := verify_proposal_freshness(proposal, source=source, plan=plan, target=target):
-                    return stop(freshness[0])
+                if stale := _recheck_before_write(proposal, decision, client, target, approvals, child.part_id):
+                    return stop(stale)
 
                 write_inputs = _resolve_child_write_inputs(child, target, client)
                 if isinstance(write_inputs, SplitDefect):
@@ -3016,4 +3124,4 @@ def create_linear_split_children(
             if claimed_part_fd is not None:
                 os.close(claimed_part_fd)
 
-    return LinearSplitCreateResult(children=_ordered_children(proposal, resolved))
+    return _add_native_blockers(proposal, decision, resolved, client=client, target=target, approvals=approvals)
