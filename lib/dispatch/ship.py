@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from lib import protected_base
@@ -42,6 +43,7 @@ from lib.dispatch.types import (
     ShipRequest,
     TicketRef,
     TrackedTicket,
+    UnclaimedShipError,
 )
 from lib.queue import SQLiteJobQueue
 
@@ -277,45 +279,40 @@ class ShipCoordinator:
         comment_id: str,
         head: str,
         policy: str,
-    ) -> tuple[str, bool]:
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            existing = connection.execute(
-                """
-                SELECT head, policy, status FROM ship_intents
-                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
-                """,
-                (ticket.repo.lower(), ticket.ticket_id, comment_id),
-            ).fetchone()
-            if existing is not None:
-                if existing["head"] != head or existing["policy"] != policy:
-                    raise RuntimeError("ship intent does not match approval")
-                connection.commit()
-                return str(existing["status"]), True
-            connection.execute(
-                """
-                INSERT INTO ship_intents (
-                    repo, ticket_id, comment_id, head, policy, status
-                ) VALUES (?, ?, ?, ?, ?, 'pending')
-                """,
-                (
-                    ticket.repo.lower(),
-                    ticket.ticket_id,
-                    comment_id,
-                    head,
-                    policy,
-                ),
-            )
-            write_workflow_state(
-                connection,
-                ticket.repo,
-                ticket.ticket_id,
-                "ship",
-                source="ship-intent",
-                at=self.queue.now(),
-            )
-            connection.commit()
-        return "pending", False
+    ) -> None:
+        self.port.holds.require_fresh_pins(
+            ticket, lambda connection: self.claim_intent(connection, ticket, comment_id, head, policy)
+        )
+
+    def claim_intent(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment_id: str,
+        head: str,
+        policy: str,
+    ) -> None:
+        """Record, in the caller's transaction, that the ship may be sent from here on. A
+        later poll never sends a pending intent again, so claim it only once nothing but
+        the send is left."""
+        claimed = connection.execute(
+            """
+            INSERT OR IGNORE INTO ship_intents (
+                repo, ticket_id, comment_id, head, policy, status
+            ) VALUES (?, ?, ?, ?, ?, 'pending')
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, comment_id, head, policy),
+        ).rowcount
+        if claimed != 1:
+            raise UnclaimedShipError("ship intent already recorded")
+        write_workflow_state(
+            connection,
+            ticket.repo,
+            ticket.ticket_id,
+            "ship",
+            source="ship-intent",
+            at=self.queue.now(),
+        )
 
     def _hold_intent(
         self,
@@ -352,8 +349,13 @@ class ShipCoordinator:
         approval: tuple[str, Comment] | None = None,
         handoff_approval: tuple[str, str, int] | None = None,
     ) -> None:
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        """Record the ship done. One with nothing to send was never claimed, so its intent is
+        made here, once the verified pins are fresh. A merge already made is recorded regardless."""
+
+        def record(connection: sqlite3.Connection) -> None:
+            if not self._has_intent(connection, ticket, comment_id):
+                assert ticket.current_head is not None
+                self.claim_intent(connection, ticket, comment_id, ticket.current_head, ticket.factory.ship)
             shipped_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
@@ -375,6 +377,13 @@ class ShipCoordinator:
             self.port.clear_attention(
                 ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
             )
+
+        if state != "merged" and self.intent(ticket, comment_id) is None:
+            self.port.holds.require_fresh_pins(ticket, record)
+            return
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record(connection)
             connection.commit()
 
     def mark_intent_failed(
@@ -446,12 +455,13 @@ class ShipCoordinator:
         it is still green. A moved head or red CI spends the re-drive with
         no write. Pending CI or an unread head waits for a later poll.
 
-        The re-drive is claimed (eligible -> spent) before the adapter
-        runs, so a crash mid-handoff never repeats it. A retryable error
-        hands the claim back. Any other error keeps the intent failed and
-        records its safe detail; the ship-failed wake is once per comment,
-        so Grok keeps the wake from the first failure. Success completes
-        the intent, wakes done and lets T4 replay the state label.
+        The re-drive is claimed (eligible -> spent) in the transaction that
+        last finds the verified pins fresh, right before the adapter runs, so
+        a crash mid-handoff never repeats it and a refusal never spends it. A
+        retryable error hands the claim back. Any other error keeps the intent
+        failed and records its safe detail; the ship-failed wake is once per
+        comment, so Grok keeps the wake from the first failure. Success
+        completes the intent, wakes done and lets T4 replay the state label.
         """
         policy = ticket.factory.ship
         if policy not in ("handoff", "merge"):
@@ -528,6 +538,8 @@ class ShipCoordinator:
                 if was_capped:
                     self._tell_not_handed_off(ticket, _HELD)
                 continue
+            if self.port.holds.refuse_stale_pins(ticket):
+                continue
             if self.port._checks_unproven(ticket, head) or self.port._pre_ready_unmet(ticket, head):
                 continue
             if was_capped and self.port._objected_since(ticket, comment, head):
@@ -565,16 +577,16 @@ class ShipCoordinator:
             to_queue = ticket.factory.finish_line == "merge" and (
                 policy == "merge" or self.port._owner_drafted(ticket)
             )
-            if not self._set_redrive(ticket, comment_id, "spent", "eligible"):
-                continue
             if to_queue:
                 # #130: a watched ticket merges only through the queue.
                 self._complete_redrive(
-                    ticket, comment_id, "merge-queue", approval=(head, comment)
+                    ticket, comment_id, "merge-queue", approval=(head, comment), sent=False
                 )
                 continue
+            claim = partial(self._claim_redrive, ticket=ticket, comment_id=comment_id)
             try:
                 if policy == "handoff":
+                    self.port.holds.require_fresh_pins(ticket, claim)
                     try:
                         note = self.port._review_actions(ticket).handoff(ticket, head)
                     except AlreadyMergedShip:
@@ -586,7 +598,9 @@ class ShipCoordinator:
                 else:
                     note = None
                     if not self.port._review_actions(ticket).is_merged(ticket, head):
-                        self.port.holds.ship_head(ticket, head)
+                        self.port.holds.ship_head(ticket, head, claim)
+            except UnclaimedShipError:
+                raise
             except RetryableStateError:
                 self._set_redrive(ticket, comment_id, "eligible", "spent")
                 raise
@@ -595,7 +609,7 @@ class ShipCoordinator:
                 with self.connect() as connection:
                     connection.execute(
                         """
-                        UPDATE ship_intents SET error = ?
+                        UPDATE ship_intents SET error = ?, redrive = 'spent'
                         WHERE repo = ? AND ticket_id = ? AND comment_id = ?
                           AND status = 'failed'
                         """,
@@ -744,14 +758,16 @@ class ShipCoordinator:
         *,
         approval: tuple[str, Comment] | None = None,
         handoff_approval: tuple[str, str, int] | None = None,
+        sent: bool = True,
     ) -> None:
+        """Record the re-drive done. One with nothing to send is recorded only once the pins are fresh."""
         scope = (ticket.repo.lower(), ticket.ticket_id)
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+
+        def record(connection: sqlite3.Connection) -> None:
             shipped_head = self._intent_head(connection, ticket, comment_id)
             connection.execute(
                 """
-                UPDATE ship_intents SET status = 'completed', error = NULL
+                UPDATE ship_intents SET status = 'completed', error = NULL, redrive = 'spent'
                 WHERE repo = ? AND ticket_id = ? AND comment_id = ?
                   AND status = 'failed'
                 """,
@@ -788,7 +804,21 @@ class ShipCoordinator:
             self.port.clear_attention(
                 ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
             )
+
+        if not sent:
+            self.port.holds.require_fresh_pins(ticket, record)
+            return
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record(connection)
             connection.commit()
+
+    @staticmethod
+    def _has_intent(connection: sqlite3.Connection, ticket: TrackedTicket, comment_id: str) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM ship_intents WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+            (ticket.repo.lower(), ticket.ticket_id, comment_id),
+        ).fetchone() is not None
 
     def _intent_head(
         self,
@@ -871,7 +901,9 @@ class ShipCoordinator:
         ticket: TrackedTicket,
         *,
         reading_comment_id: str | None = None,
-    ) -> bool:
+    ) -> bool | None:
+        """Whether a building ticket was already handed off and is now recorded so. None
+        when it would be, but a stale verified pin refuses it."""
         if ticket.factory.ship != "handoff" or ticket.factory.finish_line == "merge":
             return False
         if ticket.draft is not False:
@@ -897,9 +929,15 @@ class ShipCoordinator:
             and bool(standing[1].get("head"))
             and self.port._approval_carries(ticket, standing[1]["head"], head)
         )
+        if self.port.holds.refuse_stale_pins(ticket):
+            return None
         self.port._write_state_label(ticket, "handed-off")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if self.port.holds.pins_lapsed(connection, ticket):
+                connection.rollback()
+                self.port._write_state_label(ticket, "building")
+                return None
             if approve is not None:
                 connection.execute(
                     """
@@ -1046,6 +1084,18 @@ class ShipCoordinator:
             ).rowcount
         return changed == 1
 
+    def _claim_redrive(self, connection: sqlite3.Connection, *, ticket: TrackedTicket, comment_id: str) -> None:
+        claimed = connection.execute(
+            """
+            UPDATE ship_intents SET redrive = 'spent'
+            WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+              AND status = 'failed' AND redrive = 'eligible'
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, comment_id),
+        ).rowcount
+        if claimed != 1:
+            raise UnclaimedShipError("ship re-drive already claimed")
+
     def discard_pending_intent(
         self,
         ticket: TrackedTicket,
@@ -1100,9 +1150,9 @@ class ShipCoordinator:
             ).fetchone()
         return row is not None
 
-    def prepare_external(self, request: ShipRequest) -> tuple[str, bool]:
+    def external_status(self, request: ShipRequest) -> str | None:
+        """The status recorded for this ok's ship, or None when it was never claimed."""
         with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
                 """
                 SELECT head, status FROM external_ship_intents
@@ -1110,26 +1160,26 @@ class ShipCoordinator:
                 """,
                 (request.repo.lower(), request.ticket_id, request.source_comment_id),
             ).fetchone()
-            if existing is not None:
-                connection.commit()
-                if existing["head"] != request.head:
-                    raise ShipError("ship intent does not match the request head")
-                return str(existing["status"]), False
-            connection.execute(
-                """
-                INSERT INTO external_ship_intents (
-                    repo, ticket_id, source_comment_id, head, status
-                ) VALUES (?, ?, ?, ?, 'pending')
-                """,
-                (
-                    request.repo.lower(),
-                    request.ticket_id,
-                    request.source_comment_id,
-                    request.head,
-                ),
-            )
-            connection.commit()
-        return "pending", True
+        if existing is None:
+            return None
+        if existing["head"] != request.head:
+            raise ShipError("ship intent does not match the request head")
+        return str(existing["status"])
+
+    def claim_external(self, connection: sqlite3.Connection, request: ShipRequest) -> None:
+        if not self._record_external(connection, request):
+            raise UnclaimedShipError("ship intent already recorded")
+
+    @staticmethod
+    def _record_external(connection: sqlite3.Connection, request: ShipRequest) -> bool:
+        return connection.execute(
+            """
+            INSERT OR IGNORE INTO external_ship_intents (
+                repo, ticket_id, source_comment_id, head, status
+            ) VALUES (?, ?, ?, ?, 'pending')
+            """,
+            (request.repo.lower(), request.ticket_id, request.source_comment_id, request.head),
+        ).rowcount == 1
 
     def finish_external(
         self,
@@ -1139,6 +1189,7 @@ class ShipCoordinator:
     ) -> None:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            self._record_external(connection, request)
             connection.execute(
                 """
                 UPDATE external_ship_intents SET status = ?, error = ?
@@ -1157,6 +1208,8 @@ class ShipCoordinator:
 
     def fail_external(self, request: ShipRequest, exc: Exception) -> None:
         """Record why the write failed. One that was refused before it was sent leaves nothing."""
+        if isinstance(exc, UnclaimedShipError):
+            return
         if not isinstance(exc, RetryableShipError):
             self.finish_external(request, "failed", safe_ship_error(exc))
             return
@@ -1361,17 +1414,19 @@ class ReviewShipper:
             if dispatcher._checks_unproven(ticket, head) or dispatcher._pre_ready_unmet(ticket, head):
                 raise RetryableStateError(f"review.pre_ready is not proven at {head}")
             self._check_stops(request, ticket, latest[0], ok)
-        status, fresh = dispatcher.ship.prepare_external(request)
-        if status == "pending":
+        status = dispatcher.ship.external_status(request)
+        fresh = status is None
+        if status in (None, "pending"):
+            claim = partial(dispatcher.ship.claim_external, request=request)
             if ship_mode(ticket.factory.ship) == "fast-forward":
-                self._fast_forward(request, ticket, fresh)
+                self._fast_forward(request, ticket, fresh, claim)
             elif dispatcher.review_actions.is_merged(ticket, head):
                 pass
             elif not fresh:
                 raise ShipError(f"ship of {head} has no recorded result")
             else:
                 try:
-                    dispatcher.holds.ship_head(ticket, head)
+                    dispatcher.holds.ship_head(ticket, head, claim)
                 except Exception as exc:
                     dispatcher.ship.fail_external(request, exc)
                     raise
@@ -1411,6 +1466,7 @@ class ReviewShipper:
         request: ShipRequest,
         ticket: TrackedTicket,
         fresh: bool,
+        claim: Callable[[sqlite3.Connection], None],
     ) -> None:
         """Confirm only when base_branch's tip is exactly request.head.
 
@@ -1431,7 +1487,7 @@ class ReviewShipper:
                 raise ShipError(
                     f"{branch} is {tip}, not {head}; the PR was merged another way"
                 )
-            self.dispatcher.holds.ship_head(ticket, head)
+            self.dispatcher.holds.ship_head(ticket, head, claim)
             try:
                 tip = actions.branch_tip(ticket, branch)
             except Exception as exc:

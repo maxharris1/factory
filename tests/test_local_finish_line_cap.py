@@ -429,7 +429,7 @@ def test_a_stopped_ship_that_broke_off_is_handed_off_after_the_ok(
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:
-        patch.setattr(board.actions, "is_merged", broken_off)
+        patch.setattr(board.actions, "merge", broken_off)
         with pytest.raises(KeyboardInterrupt):
             board.build_and_approve(pr)
     board.stop(pr, "comment")
@@ -448,13 +448,19 @@ def test_a_stored_ship_that_did_not_finish_becomes_a_handoff(
 ) -> None:
     world = World(tmp_path, text("finish_line: merge\n", ship))
 
-    def stop(*args: object, **kwargs: object) -> None:
-        if stored == "pending":
-            raise KeyboardInterrupt
+    def crash(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    def fail(*args: object, **kwargs: object) -> None:
         raise RetryableFailure("flaky")
 
     with monkeypatch.context() as patch:
-        patch.setattr(world.actions, "is_merged" if ship == "merge" else "await_approver", stop)
+        if ship == "merge":
+            patch.setattr(world.actions, "is_merged", fail)
+            if stored == "pending":
+                patch.setattr(world.dispatcher.ship, "mark_intent_failed", crash)
+        else:
+            patch.setattr(world.actions, "await_approver", crash)
         with contextlib.suppress(KeyboardInterrupt):
             world.review()
             world.polls(1)

@@ -6,8 +6,16 @@ from pathlib import Path
 import pytest
 
 from lib import queue
-from lib.dispatch.types import Comment, LabelEvent
-from lib.dispatcher import Dispatcher
+from lib.dispatch.types import (
+    CIResult,
+    Comment,
+    LabelEvent,
+    RetryableStateError,
+    ShipError,
+    ShipRequest,
+    VerifiedPinStaleError,
+)
+from lib.dispatcher import Dispatcher, ReviewShipper
 from lib.factory_md import HoldConfig
 from lib.feeder import Feeder, runner
 from lib.feeder.runner import VerifiedPins
@@ -28,7 +36,17 @@ from lib.verified_dependency import (
     evaluate_verified_dependency,
 )
 from tests.qa_support import REPO, TICKET, Harness, evidence_verdict, qa_config, qa_report, ready, scenarios, verdict
-from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
+from tests.merge_queue_support import Board
+from tests.test_dispatcher import (
+    READY,
+    TRUSTED_LOGINS,
+    VERDICT,
+    FakeGrokDelivery,
+    FakeReviewActions,
+    comment,
+    factory as factory_config,
+    ticket,
+)
 from tests.test_feeder import (
     FACTORY_MD,
     GITHUB_ORCH,
@@ -644,19 +662,21 @@ class Intake:
         pull_request = replace(PR, read=ReadEnvelope(read_at=self.now[0]))
         return self.change(evidence_for(self.queue, "TEAM-7", pull_request, [APPROVAL]))
 
-    def poll(self, pins):
+    def feeder(self, pins):
         orch = {
             "linear": LINEAR_ORCH.replace("acme/linear-app", "org/repo").replace(
                 "    intake:\n", "    linear_ready_for_review: true\n    intake:\n"
             ),
             "github": GITHUB_ORCH.replace("owner/app", "org/repo"),
         }[self.tracker]
-        feeder = Feeder(
+        return Feeder(
             self.queue, orch_config(self.path, orch), machines(self.path, box=4),
             github=self.github, linear=self.linear, factory_for=lambda project: context_for(self.factory_md),
             head=lambda: None, log=self.logs.append, verified_pins=pins,
         )
-        return [ref.ticket_id for ref in feeder.feed_once().fed]
+
+    def poll(self, pins):
+        return [ref.ticket_id for ref in self.feeder(pins).feed_once().fed]
 
     def enroll(self, policies=PINNED):
         return self.poll(VerifiedPins(policies, self.read))
@@ -1205,3 +1225,786 @@ def test_retry_that_was_never_verified_still_adopts_its_pull_base(tmp_path, monk
     intake.github.pulls[("org/repo", 501)]["base"] = "main"
     assert intake.poll(VerifiedPins()) == ["TEAM-10"]
     assert rows(intake.db)["TEAM-10"]["base_branch"] == "main"
+
+
+CONSUMER_HEAD = "e" * 40
+EDGE_10 = ("org/repo", "TEAM-10", "TEAM-7")
+CONTENT_2 = b"amended contract"
+REFUSED = (False, "verified-pin-stale")
+
+
+def moved(**pull_request):
+    return lambda evidence: replace(evidence, pull_request=replace(evidence.pull_request, **pull_request))
+
+
+def reapproved_artifact(evidence):
+    digest = "sha256:" + hashlib.sha256(CONTENT_2).hexdigest()
+    artifact = replace(evidence.contract_artifact, content=CONTENT_2, approved_digest=digest)
+    return replace(evidence, contract_artifact=artifact)
+
+
+def without_approval(evidence):
+    return replace(evidence, reviews=replace(evidence.reviews, reviews=()))
+
+
+def failed_ci(evidence):
+    (check,) = evidence.checks.checks
+    return replace(evidence, checks=replace(evidence.checks, checks=(replace(check, conclusion="failure"),)))
+
+
+def approved_at(head):
+    def change(evidence):
+        (review,), (check,) = evidence.reviews.reviews, evidence.checks.checks
+        return replace(
+            evidence,
+            pull_request=replace(evidence.pull_request, head_sha=head),
+            reviews=replace(evidence.reviews, reviews=(replace(review, head_sha=head),)),
+            checks=replace(evidence.checks, checks=(replace(check, head_sha=head),)),
+            contract_artifact=replace(evidence.contract_artifact, head_sha=head),
+        )
+    return change
+
+
+class PinnedConsumer:
+    """TEAM-10 fed on a fresh pin, built and reviewed, its APPROVE not yet processed."""
+
+    def __init__(self, tmp_path, *, hold=None, ship="merge"):
+        self.intake = intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+        assert intake.enroll() == ["TEAM-10"]
+        self.actions = FakeReviewActions()
+        self.feeder = intake.feeder(VerifiedPins(PINNED, intake.read))
+        self.dispatcher = Dispatcher(
+            intake.db, intake.queue, trusted_logins=TRUSTED_LOGINS, review_actions=self.actions,
+            grok_delivery=FakeGrokDelivery(), feeder=self.feeder,
+        )
+        self.factory = replace(factory_config(ship=ship), hold=hold)
+        self.approve = comment(
+            "approve-1", VERDICT.format(round=1, head=CONSUMER_HEAD, verdict="APPROVE", risk="high"),
+            author="codex-login", created_at=NOW + 20,
+        )
+        build = JobRequest("org/repo", "TEAM-10", "build", "claude", "go-1", 60)
+        intake.queue.enqueue(build, dedupe_key="build-10")
+        self.finish("claude", "ready-1")
+        self.process(comment("ready-1", READY.format(head=CONSUMER_HEAD), author="claude-login"))
+        self.finish("codex", "approve-1")
+        self.actions.events.clear()
+        self.upstream = self.upstream_writes()
+
+    def finish(self, recipient, handoff):
+        job = self.intake.queue.claim(recipient)
+        assert job is not None
+        self.intake.queue.finish(job.id, owner=recipient, handoff_comment_id=handoff)
+
+    def ticket(self, *comments):
+        made = ticket(
+            *comments, head=CONSUMER_HEAD, ci={CONSUMER_HEAD: CIResult("success")},
+            factory_config=self.factory, repo="org/repo", ticket_id="TEAM-10",
+        )
+        return replace(made, pr_number="501", labels=(), label_events=(), changed_files=("lib/x.py",))
+
+    def process(self, *comments):
+        self.dispatcher.process(self.ticket(*comments))
+
+    def poll(self):
+        report = self.feeder.feed_once()
+        assert report.fed == () and self.upstream_writes() == self.upstream
+        return report
+
+    def gate(self):
+        return self.dispatcher.holds.gate(self.ticket(self.approve), self.approve, CONSUMER_HEAD)
+
+    def upstream_writes(self):
+        intake = self.intake
+        with intake.queue.connect() as db:
+            state = [tuple(row) for row in db.execute("SELECT * FROM ticket_state WHERE ticket_id = 'TEAM-7'")]
+        return state, dict(intake.github.pulls), {key: len(posted) for key, posted in intake.linear.posted.items()}
+
+    def pin(self):
+        (pin,), history = self.intake.pins()
+        return pin, [(stage, result, reason) for *_, stage, result, reason in history]
+
+    def handled(self):
+        with self.intake.queue.connect() as db:
+            row = db.execute("SELECT outcome FROM handled_comments WHERE comment_id = 'approve-1'").fetchone()
+        return row and row[0]
+
+    def assert_refused(self):
+        for _ in range(2):
+            self.process(self.approve)
+        assert self.handled() is None
+        assert self.actions.merges == self.actions.handoffs == self.actions.events == []
+        assert self.upstream_writes() == self.upstream
+        with self.intake.queue.connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM ship_holds").fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchone()[0] == 0
+
+
+HELD_REPO = HoldConfig(label=HOLD, approver="max-login", paths=())
+
+
+@pytest.mark.parametrize("hold", [None, HELD_REPO], ids=["no-hold", "hold"])
+@pytest.mark.parametrize("change, reason", [
+    (moved(head_sha=OTHER), "moved-head"),
+    (moved(base_sha=OTHER), "moved-base"),
+    (reapproved_artifact, "contract-digest-mismatch"),
+    (generic_started, "generic-started-state"),
+    (without_approval, "missing-approval"),
+    (failed_ci, "unsuccessful-required-check"),
+], ids=["head", "base", "digest", "state", "approval", "ci"])
+def test_upstream_change_after_intake_marks_pin_stale_and_refuses_approve(tmp_path, change, reason, hold):
+    run = PinnedConsumer(tmp_path, hold=hold)
+    before, history = run.pin()
+    assert (before["state"], history) == ("fresh", [("intake", "fresh", None)])
+
+    run.intake.change = change
+    run.poll()
+    pin, history = run.pin()
+    assert pin == {**before, "state": "stale"}
+    assert history == [("intake", "fresh", None), ("recheck", "stale", reason)]
+
+    run.assert_refused()
+    assert run.pin()[1] == [*history, ("handoff", "stale", reason)]
+
+
+@pytest.mark.parametrize("hold", [None, HELD_REPO], ids=["no-hold", "hold"])
+def test_unchanged_upstream_refreshes_pin_and_ships_the_approve(tmp_path, hold):
+    run = PinnedConsumer(tmp_path, hold=hold)
+    before, _ = run.pin()
+    run.intake.now[0] += 200
+    run.poll()
+    pin, history = run.pin()
+    checked = run.intake.now[0]
+    assert pin == {**before, "checked_at": checked, "fresh_until": checked + POLICY.max_read_age_seconds}
+    assert history == [("intake", "fresh", None), ("recheck", "refreshed", None)]
+
+    run.process(run.approve)
+    assert (run.handled(), run.actions.merges) == ("merged", [(True, CONSUMER_HEAD)])
+    assert run.pin() == (pin, history)
+
+    reads = len(run.intake.reads)
+    run.intake.change = moved(head_sha=OTHER)
+    run.poll()
+    assert len(run.intake.reads) == reads and run.pin() == (pin, history)
+
+
+def test_ship_gate_reads_the_upstream_itself_between_feeder_polls(tmp_path):
+    run = PinnedConsumer(tmp_path)
+    assert run.gate() is None
+    run.intake.change = failed_ci
+    assert run.gate() == run.gate() == REFUSED
+    assert run.pin()[1] == [("intake", "fresh", None), ("handoff", "stale", "unsuccessful-required-check")]
+
+    run.intake.change = lambda evidence: evidence
+    run.poll()
+    assert run.gate() == REFUSED and run.pin()[0]["state"] == "stale"
+
+
+def test_expired_pin_refuses_the_ship_unread(tmp_path):
+    run = PinnedConsumer(tmp_path)
+    run.intake.now[0] = run.pin()[0]["fresh_until"]
+    reads = len(run.intake.reads)
+    run.assert_refused()
+    assert len(run.intake.reads) == reads
+    assert run.pin()[1] == [("intake", "fresh", None), ("handoff", "stale", "stale-read")]
+
+
+@pytest.mark.parametrize("change, pins, reason", [
+    (unreadable, PINNED, "provider-unavailable"),
+    (None, {}, "unauthorized-mode"),
+    (None, {(ENROLLED, UPSTREAM): replace(POLICY, max_read_age_seconds=float("inf"))}, "incomplete-policy"),
+    (None, {(ENROLLED, UPSTREAM): replace(POLICY, dependency=replace(UPSTREAM, key="TEAM-8"))}, "incomplete-policy"),
+], ids=["unreadable", "enrollment-gone", "no-window", "other-dependency"])
+def test_recheck_without_usable_proof_fails_closed(tmp_path, change, pins, reason):
+    run = PinnedConsumer(tmp_path)
+    run.intake.change = change or run.intake.change
+    run.feeder.verified_pins = VerifiedPins(pins, run.intake.read)
+    run.poll()
+    assert run.pin()[1][1:] == [("recheck", "stale", reason)]
+    assert run.gate() == REFUSED
+    assert "provider down" not in run.intake.published()
+
+
+def test_locked_recheck_leaves_the_pin_to_expire(tmp_path, monkeypatch):
+    run = PinnedConsumer(tmp_path)
+    before = run.pin()
+    write = runner.bookkeeping_write
+    monkeypatch.setattr(
+        runner, "bookkeeping_write",
+        lambda *args, site, **kwargs: site != "_recheck_pins" and write(*args, site=site, **kwargs),
+    )
+    assert run.poll().errors == 1
+    assert run.pin() == before
+
+
+@pytest.mark.parametrize("ship", ["merge", "after:grok-bot"])
+def test_ship_head_refuses_a_pin_that_went_stale_after_the_gate(tmp_path, ship):
+    run = PinnedConsumer(tmp_path, ship=ship)
+    run.intake.change = moved(head_sha=OTHER)
+    with pytest.raises(VerifiedPinStaleError):
+        run.dispatcher.holds.ship_head(run.ticket(run.approve), CONSUMER_HEAD)
+    assert run.actions.events == run.actions.merges == run.actions.fast_forwards == []
+
+
+def test_handoff_retry_waits_while_the_pin_is_stale(tmp_path, monkeypatch):
+    run = PinnedConsumer(tmp_path, ship="handoff")
+    error = ShipError("not sent")
+    error.write_confirmed = False
+    with monkeypatch.context() as patch:
+        patch.setattr(run.actions, "handoff", raises(error))
+        run.process(run.approve)
+    run.intake.change = moved(head_sha=OTHER)
+    for _ in range(2):
+        run.process(run.approve)
+    assert run.actions.handoffs == []
+    with run.intake.queue.connect() as db:
+        rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()
+    assert [tuple(row) for row in rows] == [("failed", "eligible")]
+
+
+def ship_records(run):
+    with run.intake.queue.connect() as db:
+        return [
+            [tuple(row) for row in db.execute(query)] for query in (
+                "SELECT status FROM ship_intents WHERE ticket_id = 'TEAM-10'",
+                "SELECT comment_id FROM handoff_approvals WHERE ticket_id = 'TEAM-10'",
+                "SELECT workflow_state FROM ticket_state WHERE ticket_id = 'TEAM-10'",
+            )
+        ]
+
+
+def drifted_to_building(tmp_path):
+    run = PinnedConsumer(tmp_path, ship="handoff")
+    with run.intake.queue.connect() as db:
+        db.execute("UPDATE ticket_state SET workflow_state = 'building' WHERE ticket_id = 'TEAM-10'")
+    run.actions.states.clear()
+    return run, replace(run.ticket(run.approve), draft=False)
+
+
+@pytest.mark.parametrize("polled", [True, False], ids=["marked-by-the-poll", "read-by-the-gate"])
+def test_reconciling_a_handoff_leaves_the_approve_unhandled_while_the_pin_is_stale(tmp_path, polled):
+    run, snapshot = drifted_to_building(tmp_path)
+    run.intake.change = failed_ci
+    if polled:
+        run.poll()
+    for _ in range(2):
+        run.dispatcher.process(snapshot)
+    assert run.handled() is None
+    assert run.actions.states == [] and ship_records(run) == [[], [], [("building",)]]
+    assert run.pin()[1][-1] == ("handoff", "stale", "unsuccessful-required-check")
+
+
+def test_later_poll_does_not_reconcile_a_handled_approve_while_the_pin_is_stale(tmp_path):
+    run, snapshot = drifted_to_building(tmp_path)
+    run.dispatcher.process(replace(snapshot, draft=None))
+    assert run.handled() == "stale-approve"
+    run.intake.change = failed_ci
+    run.dispatcher.process(snapshot)
+    assert run.actions.states == [] and ship_records(run) == [[], [], [("building",)]]
+
+
+def test_reconciling_a_handoff_with_a_fresh_pin_records_the_approve(tmp_path):
+    run, snapshot = drifted_to_building(tmp_path)
+    run.dispatcher.process(snapshot)
+    assert run.handled() == "handed-off-reconciled"
+    assert ship_records(run) == [[("completed",)], [("approve-1",)], [("handed-off",)]]
+
+
+UPSTREAM_8 = replace(UPSTREAM, key="TEAM-8")
+
+
+def pinned_twice(tmp_path, ship, during):
+    """TEAM-10 pinned on TEAM-7 until 1301 and on TEAM-8 until 1361, at 1296. Every
+    read proves its pin, and during(run, blocker, n) runs inside the nth read of blocker."""
+    run = PinnedConsumer(tmp_path, ship=ship)
+    intake = run.intake
+    reads = []
+
+    def read(pair, policy):
+        blocker = pair[1].key
+        reads.append(blocker)
+        during(run, blocker, reads.count(blocker))
+        now = ReadEnvelope(read_at=intake.now[0])
+        evidence = evidence_for(intake.queue, "TEAM-7", replace(PR, read=now), [APPROVAL])
+        return moved(number=policy.expected_pr_number)(evidence)
+
+    second = replace(POLICY, dependency=UPSTREAM_8, expected_pr_number=43)
+    run.feeder.verified_pins = VerifiedPins({**PINNED, (ENROLLED, UPSTREAM_8): second}, read)
+    with intake.queue.connect() as db:
+        db.execute("UPDATE verified_pins SET fresh_until = 1301")
+        stamp_10(db, blocker="TEAM-8", number=43, at=1061)
+    intake.now[0] = 1296
+    return run
+
+
+def stamp_10(db, *, at, blocker="TEAM-7", number=42):
+    until = at + POLICY.max_read_age_seconds
+    queue.stamp_pin(
+        db, queue.VerifiedPin(*EDGE_10[:2], blocker, "TEAM-10", "org/repo", number, HEAD, BASE, DIGEST, at, at, until),
+        at=at,
+    )
+
+
+@pytest.mark.parametrize("ship", ["merge", "handoff"])
+@pytest.mark.parametrize("nth", [1, 2])
+def test_pin_that_expires_while_another_is_read_refuses_the_ship(tmp_path, ship, nth):
+    def expire(run, blocker, n):
+        if (blocker, n) == ("TEAM-8", nth):
+            run.intake.now[0] = 1301
+
+    run = pinned_twice(tmp_path, ship, expire)
+    process_refused(run)
+    with run.intake.queue.connect() as db:
+        assert queue.pinned_blocked(db, run.intake.now[0]) == {EDGE_10[:2]}
+        assert events(db)[-1][3:] == ("TEAM-7", 1301, "handoff", "stale", "stale-read")
+
+
+def test_two_pins_that_stay_fresh_through_every_read_ship(tmp_path):
+    def last_moment(run, blocker, n):
+        run.intake.now[0] = 1300
+
+    run = pinned_twice(tmp_path, "merge", last_moment)
+    run.process(run.approve)
+    assert (run.handled(), run.actions.merges) == ("merged", [(True, CONSUMER_HEAD)])
+
+
+def process_refused(run):
+    """A refusal after the gate ends the poll with an error; the next poll's gate waits."""
+    for _ in range(2):
+        try:
+            run.process(run.approve)
+        except VerifiedPinStaleError:
+            pass
+    assert run.handled() is None
+    assert run.actions.merges == run.actions.handoffs == []
+
+
+@pytest.mark.parametrize("ship", ["merge", "handoff"])
+@pytest.mark.parametrize("nth", [1, 2])
+def test_pin_marked_stale_while_its_proof_is_read_refuses_the_ship(tmp_path, ship, nth):
+    def recheck(run, blocker, n):
+        if (blocker, n) == ("TEAM-7", nth):
+            with run.intake.queue.connect() as db:
+                queue.mark_pin_stale(db, *EDGE_10, at=1296, stage="recheck", reason_code="moved-head")
+
+    run = pinned_twice(tmp_path, ship, recheck)
+    process_refused(run)
+    with run.intake.queue.connect() as db:
+        assert [event[3:] for event in events(db)[-2:]] == [
+            ("TEAM-7", 1296, "recheck", "stale", "moved-head"), ("TEAM-7", 1296, "handoff", "stale", "moved-head"),
+        ]
+
+
+@pytest.mark.parametrize("blocker, number", [("TEAM-7", 42), ("TEAM-9", 44)], ids=["replaced", "added"])
+def test_pin_stamped_during_the_read_waits_for_its_own_check(tmp_path, blocker, number):
+    def stamp(run, read, n):
+        if (read, n) == ("TEAM-8", 1):
+            with run.intake.queue.connect() as db:
+                stamp_10(db, blocker=blocker, number=number, at=1296)
+
+    run = pinned_twice(tmp_path, "merge", stamp)
+    assert run.gate() == REFUSED
+    with run.intake.queue.connect() as db:
+        assert events(db)[-1][3:] == (blocker, 1296, "intake", "fresh", None)
+        assert queue.pinned_blocked(db, 1296) == frozenset()
+
+
+def test_pin_that_expires_after_the_gate_refuses_the_handoff(tmp_path, monkeypatch):
+    run = PinnedConsumer(tmp_path, ship="handoff")
+    run.factory = replace(run.factory, finish_line="merge")
+    until = run.pin()[0]["fresh_until"]
+
+    def reread(ticket):
+        run.intake.now[0] = until
+        return False
+
+    monkeypatch.setattr(run.dispatcher, "_owner_drafted", reread)
+    process_refused(run)
+    assert ship_records(run)[0] == []
+
+
+def test_pin_that_expires_during_a_handoff_retry_keeps_the_retry(tmp_path, monkeypatch):
+    run = PinnedConsumer(tmp_path, ship="handoff")
+    error = ShipError("not sent")
+    error.write_confirmed = False
+    with monkeypatch.context() as patch:
+        patch.setattr(run.actions, "handoff", raises(error))
+        run.process(run.approve)
+    until = run.pin()[0]["fresh_until"]
+
+    def gate(*args, **kwargs):
+        run.intake.now[0] = until
+
+    monkeypatch.setattr(run.dispatcher, "_approve_local_gate", gate)
+    with pytest.raises(VerifiedPinStaleError):
+        run.process(run.approve)
+    run.process(run.approve)
+    assert run.actions.handoffs == []
+    with run.intake.queue.connect() as db:
+        rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()
+    assert [tuple(row) for row in rows] == [("failed", "eligible")]
+
+
+class HeldLock:
+    """Another connection that marks TEAM-10's pin stale and keeps the write lock past the timeout."""
+
+    def __init__(self, tmp_path, monkeypatch, *, ship, finish_line="ready-for-review"):
+        monkeypatch.setattr(queue, "BUSY_TIMEOUT_SECONDS", 0.05)
+        self.run = PinnedConsumer(tmp_path, ship=ship)
+        self.run.factory = replace(self.run.factory, finish_line=finish_line)
+        self.db = None
+
+    def take(self, *, stale=True, committed=False):
+        self.db = self.run.intake.queue.connect()
+        self.db.execute("BEGIN IMMEDIATE")
+        if stale:
+            queue.mark_pin_stale(
+                self.db, *EDGE_10, at=self.run.intake.now[0], stage="recheck", reason_code="unsuccessful-required-check"
+            )
+        if committed:
+            self.db.commit()
+            self.db.execute("BEGIN IMMEDIATE")
+
+    def take_on_read(self, nth, **kwargs):
+        first = len(self.run.intake.reads)
+
+        def change(evidence):
+            if self.db is None and len(self.run.intake.reads) == first + nth:
+                self.take(**kwargs)
+            return failed_ci(evidence) if self.db is not None and kwargs.get("stale", True) else evidence
+
+        self.run.intake.change = change
+
+    def release(self):
+        assert self.db is not None
+        self.db.commit()
+        self.db.close()
+
+    def stamp(self):
+        self.run.intake.change = lambda evidence: evidence
+        with self.run.intake.queue.connect() as db:
+            stamp_10(db, at=self.run.intake.now[0])
+
+    def sent(self):
+        actions = self.run.actions
+        return [*actions.handoffs, *(head for _, head in actions.merges), *(head for _, head in actions.fast_forwards)]
+
+
+SHIPS = pytest.mark.parametrize("ship, finish_line, outcome", [
+    ("handoff", "merge", "merge-queue"),
+    ("handoff", "ready-for-review", "handed-off"),
+    ("merge", "ready-for-review", "merged"),
+], ids=["handoff-to-queue", "handoff", "merge"])
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["stale-in-the-lock", "stale-before-the-lock"])
+@SHIPS
+def test_lock_timeout_in_the_last_pin_check_leaves_the_approve_unhandled(
+    tmp_path, monkeypatch, ship, finish_line, outcome, committed,
+):
+    lock = HeldLock(tmp_path, monkeypatch, ship=ship, finish_line=finish_line)
+    run = lock.run
+    lock.take_on_read(2, committed=committed)
+    with pytest.raises(RetryableStateError):
+        run.process(run.approve)
+    assert ship_records(run) == [[], [], [("review",)]]
+    lock.release()
+
+    for _ in range(2):
+        run.process(run.approve)
+    assert run.handled() is None and lock.sent() == []
+    assert ship_records(run) == [[], [], [("review",)]]
+
+    lock.stamp()
+    run.process(run.approve)
+    run.process(run.approve)
+    assert (run.handled(), lock.sent()) == (outcome, [CONSUMER_HEAD])
+
+
+@SHIPS
+def test_lock_timeout_with_a_pin_that_stays_fresh_ships_once_on_the_next_poll(
+    tmp_path, monkeypatch, ship, finish_line, outcome,
+):
+    lock = HeldLock(tmp_path, monkeypatch, ship=ship, finish_line=finish_line)
+    run = lock.run
+    lock.take_on_read(2, stale=False)
+    with pytest.raises(RetryableStateError):
+        run.process(run.approve)
+    lock.release()
+    run.process(run.approve)
+    run.process(run.approve)
+    assert (run.handled(), lock.sent()) == (outcome, [CONSUMER_HEAD])
+
+
+def test_lock_timeout_entering_the_merge_queue_leaves_the_approve_unhandled(tmp_path, monkeypatch):
+    lock = HeldLock(tmp_path, monkeypatch, ship="merge", finish_line="merge")
+    run = lock.run
+    is_merged = run.actions.is_merged
+
+    def read(*args):
+        if lock.db is None:
+            lock.take()
+        return is_merged(*args)
+
+    monkeypatch.setattr(run.actions, "is_merged", read)
+    with pytest.raises(RetryableStateError):
+        run.process(run.approve)
+    lock.release()
+    run.process(run.approve)
+    assert run.handled() is None and ship_records(run)[0] == []
+    lock.stamp()
+    run.process(run.approve)
+    assert run.handled() == "merge-queue"
+
+
+def recheck_fails(run):
+    run.intake.change = failed_ci
+    run.poll()
+    assert run.pin()[1][-1] == ("recheck", "stale", "unsuccessful-required-check")
+
+
+def pin_expires(run):
+    run.intake.now[0] = run.pin()[0]["fresh_until"]
+
+
+def ship_after_the_gate(tmp_path, monkeypatch, *, ship, finish_line, reads, raised, lapse):
+    """A run whose first call of `reads`, the last step before the ship is recorded, runs lapse(run)."""
+    run = PinnedConsumer(tmp_path, ship=ship)
+    run.factory = replace(run.factory, finish_line=finish_line)
+    owner = {"is_merged": run.actions, "_owner_drafted": run.dispatcher, "record": run.dispatcher.followups}[reads]
+    original = getattr(owner, reads)
+    lapses = [lapse]
+
+    def read(*args, **kwargs):
+        if lapses:
+            lapses.pop()(run)
+            if raised is not None:
+                raise raised
+        return original(*args, **kwargs) if reads != "_owner_drafted" else True
+
+    monkeypatch.setattr(owner, reads, read)
+    return run
+
+
+UNSENT = pytest.mark.parametrize("ship, finish_line, reads, raised, outcome", [
+    ("merge", "merge", "is_merged", None, "merge-queue"),
+    ("handoff", "merge", "_owner_drafted", None, "merge-queue"),
+    ("merge", "merge", "is_merged", ShipError("unread"), "merge-queue"),
+    ("merge", "ready-for-review", "is_merged", ShipError("unread"), "merged"),
+    ("after:grok-bot", "ready-for-review", "record", None, "waiting-external"),
+    ("after:grok-bot", "merge", "record", None, "waiting-external"),
+], ids=["merge-to-queue", "drafted-handoff-to-queue", "queue-read-fails", "merge-read-fails", "approver",
+        "watched-approver"])
+
+
+def approval_of_10(run):
+    with run.intake.queue.connect() as db:
+        return db.execute("SELECT approve_comment_id FROM ticket_state WHERE ticket_id = 'TEAM-10'").fetchone()[0]
+
+
+@pytest.mark.parametrize("lapse", [recheck_fails, pin_expires])
+@UNSENT
+def test_pin_that_lapses_before_an_unsent_ship_is_recorded_leaves_the_approve_unhandled(
+    tmp_path, monkeypatch, ship, finish_line, reads, raised, outcome, lapse,
+):
+    run = ship_after_the_gate(
+        tmp_path, monkeypatch, ship=ship, finish_line=finish_line, reads=reads, raised=raised, lapse=lapse,
+    )
+    with pytest.raises(VerifiedPinStaleError):
+        run.process(run.approve)
+    run.process(run.approve)
+    with run.intake.queue.connect() as db:
+        assert queue.pinned_blocked(db, run.intake.now[0]) == {EDGE_10[:2]}
+    assert (run.handled(), approval_of_10(run)) == (None, None)
+    assert ship_records(run) == [[], [], [("review",)]]
+    assert run.actions.approvals == run.actions.handoffs == run.actions.merges == []
+
+    run.intake.change = lambda evidence: evidence
+    with run.intake.queue.connect() as db:
+        stamp_10(db, at=run.intake.now[0])
+    run.process(run.approve)
+    assert run.handled() == outcome
+
+
+@UNSENT
+def test_pin_that_stays_fresh_until_an_unsent_ship_is_recorded_ships(
+    tmp_path, monkeypatch, ship, finish_line, reads, raised, outcome,
+):
+    run = ship_after_the_gate(
+        tmp_path, monkeypatch, ship=ship, finish_line=finish_line, reads=reads, raised=raised, lapse=PinnedConsumer.poll,
+    )
+    run.process(run.approve)
+    assert run.handled() == ("failed-verdict-ShipError" if raised else outcome)
+
+
+@pytest.mark.parametrize("lapse", [recheck_fails, pin_expires])
+@pytest.mark.parametrize("ship", ["merge", "handoff"])
+def test_pin_that_lapses_before_a_retry_enters_the_merge_queue_keeps_the_retry(tmp_path, monkeypatch, ship, lapse):
+    run = PinnedConsumer(tmp_path, ship=ship)
+    run.factory = replace(run.factory, finish_line="merge")
+    error = ShipError("not sent")
+    error.write_confirmed, error.retryable = False, True
+    with monkeypatch.context() as patch:
+        patch.setattr(run.actions, {"merge": "is_merged"}.get(ship, ship), raises(error))
+        run.process(run.approve)
+    monkeypatch.setattr(run.dispatcher, "_owner_drafted", lambda ticket: True)
+    lapses = [lapse]
+
+    def unmet(ticket, head):
+        if lapses:
+            lapses.pop()(run)
+        return False
+
+    monkeypatch.setattr(run.dispatcher, "_pre_ready_unmet", unmet)
+    with pytest.raises(VerifiedPinStaleError):
+        run.process(run.approve)
+    run.process(run.approve)
+    with run.intake.queue.connect() as db:
+        rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()
+    assert [tuple(row) for row in rows] == [("failed", "eligible")]
+    assert approval_of_10(run) is None
+
+    run.intake.change = lambda evidence: evidence
+    with run.intake.queue.connect() as db:
+        stamp_10(db, at=run.intake.now[0])
+    run.process(run.approve)
+    assert (ship_records(run)[0], approval_of_10(run)) == ([("completed",)], "approve-1")
+    assert run.actions.merges == run.actions.handoffs == []
+
+
+@pytest.mark.parametrize("ship, finish_line", [("handoff", "merge"), ("handoff", "ready-for-review"),
+                                              ("merge", "ready-for-review")])
+def test_crash_during_the_send_is_never_sent_again(tmp_path, ship, finish_line):
+    run = PinnedConsumer(tmp_path, ship=ship)
+    run.factory = replace(run.factory, finish_line=finish_line)
+    sends = []
+
+    def crash(*args, **kwargs):
+        sends.append(ship_records(run)[0])
+        raise SystemExit("crash")
+
+    run.actions.handoff = run.actions.merge = crash
+    with pytest.raises(SystemExit):
+        run.process(run.approve)
+    run.process(run.approve)
+    assert sends == [[("pending",)]]
+    assert run.handled() == "ship-unconfirmed"
+
+
+@pytest.mark.parametrize("ship", ["handoff", "merge"])
+def test_lock_timeout_during_a_retry_keeps_the_retry(tmp_path, monkeypatch, ship):
+    lock = HeldLock(tmp_path, monkeypatch, ship=ship)
+    run = lock.run
+    error = ShipError("not sent")
+    error.write_confirmed, error.retryable = False, True
+    with monkeypatch.context() as patch:
+        patch.setattr(run.actions, ship, raises(error))
+        run.process(run.approve)
+    lock.take_on_read(2)
+    with pytest.raises(RetryableStateError):
+        run.process(run.approve)
+    lock.release()
+    run.process(run.approve)
+    with run.intake.queue.connect() as db:
+        rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()
+    assert [tuple(row) for row in rows] == [("failed", "eligible")]
+    assert lock.sent() == []
+    lock.stamp()
+    run.process(run.approve)
+    run.process(run.approve)
+    assert lock.sent() == [CONSUMER_HEAD]
+
+
+def test_lock_timeout_in_the_approvers_ship_can_be_retried(tmp_path, monkeypatch):
+    lock = HeldLock(tmp_path, monkeypatch, ship="after:grok-bot")
+    run = lock.run
+    run.process(run.approve)
+    with run.intake.queue.connect() as db:
+        db.execute("INSERT INTO tracked_tickets VALUES ('org/repo', 'TEAM-10', 'linear', 0)")
+    ok = comment("ok-1", "ok", author="max-login", created_at=NOW + 30)
+
+    class Source:
+        def tracked_tickets(self, wanted):
+            return (run.ticket(run.approve, ok),)
+
+    monkeypatch.setattr(
+        run.actions, "branch_tip",
+        lambda ticket, branch: run.actions.fast_forwards[-1][1] if run.actions.fast_forwards else BASE, raising=False,
+    )
+    shipper = ReviewShipper(run.dispatcher, Source())
+    monkeypatch.setattr(shipper, "_check_stops", lambda *args: None)
+    request = ShipRequest("org/repo", "TEAM-10", CONSUMER_HEAD, "grok-bot", "ok-1", "approve-1")
+    lock.take_on_read(1)
+    with pytest.raises(RetryableStateError):
+        shipper.ship(request)
+    lock.release()
+    with pytest.raises(VerifiedPinStaleError):
+        shipper.ship(request)
+    assert lock.sent() == []
+    lock.stamp()
+    shipper.ship(request)
+    shipper.ship(request)
+    assert lock.sent() == [CONSUMER_HEAD]
+
+
+def test_pin_that_goes_stale_while_a_handoff_is_recorded_refuses_the_reconciliation(tmp_path, monkeypatch):
+    run, snapshot = drifted_to_building(tmp_path)
+    set_state = run.actions.set_state
+
+    def label(ticket, state):
+        if state == "handed-off":
+            with run.intake.queue.connect() as db:
+                queue.mark_pin_stale(db, *EDGE_10, at=run.intake.now[0], stage="recheck", reason_code="moved-head")
+        set_state(ticket, state)
+
+    monkeypatch.setattr(run.actions, "set_state", label)
+    run.dispatcher.process(snapshot)
+    assert run.handled() is None
+    assert run.actions.states == ["handed-off", "building"]
+    assert ship_records(run) == [[], [], [("building",)]]
+
+
+def test_stale_pin_in_the_merge_queue_neither_merges_nor_blocks_the_next_pr(tmp_path):
+    board = Board(tmp_path, ship="merge")
+    first, second = board.open("1", "1" * 40), board.open("2", "2" * 40)
+    pin = replace(PIN, repo=first.repo.lower(), ticket_id="1", decided_at=1, checked_at=1, fresh_until=1e6)
+    board.build_and_approve(first, mergeable=None)
+    assert board.state("1")["workflow_state"] == "merge-queue"
+    with board.queue.connect() as db:
+        queue.stamp_pin(db, pin, at=1)
+        queue.mark_pin_stale(db, pin.repo, "1", pin.blocker, at=2, stage="recheck", reason_code="moved-head")
+    first.mergeable, first.mergeable_state = True, "clean"
+    board.build_and_approve(second)
+    board.poll()
+    assert (first.merged, second.merged) == (False, True)
+    assert board.state("1")["workflow_state"] == "merge-queue"
+
+
+def test_new_upstream_head_stays_stale_until_new_policy_without_upstream_writes(tmp_path):
+    run = PinnedConsumer(tmp_path)
+    before, _ = run.pin()
+    current = {(ENROLLED, UPSTREAM): replace(POLICY, expected_source_sha=OTHER)}
+    satisfied = approved_at(OTHER)(run.intake.read((ENROLLED, UPSTREAM), POLICY))
+    assert evaluate_verified_dependency(current[ENROLLED, UPSTREAM], satisfied, now=run.intake.now[0]).satisfied
+
+    run.intake.change = approved_at(OTHER)
+    run.feeder.verified_pins = VerifiedPins(current, run.intake.read)
+    for _ in range(3):
+        run.poll()
+        run.assert_refused()
+    stale_pin, history = run.pin()
+    assert stale_pin == {**before, "state": "stale"}
+    assert history == [
+        ("intake", "fresh", None), ("recheck", "stale", "moved-head"), ("handoff", "stale", "moved-head"),
+    ]
+    assert run.feeder.verified_pins.policies == current
+
+    at = run.intake.now[0]
+    decision = queue.VerifiedPin(
+        *EDGE_10, "TEAM-10", "org/repo", 42, OTHER, BASE, DIGEST, at, at, at + POLICY.max_read_age_seconds,
+    )
+    with run.intake.queue.connect() as db:
+        queue.stamp_pin(db, decision, at=at)
+    run.process(run.approve)
+    assert (run.handled(), run.actions.merges) == ("merged", [(True, CONSUMER_HEAD)])
+    assert run.pin()[1] == [*history, ("intake", "fresh", None)]
+    assert run.upstream_writes() == run.upstream
