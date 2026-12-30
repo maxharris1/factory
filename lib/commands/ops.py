@@ -56,10 +56,11 @@ from lib.eval_report import (
     render_qa,
 )
 from lib.config_overlay import overlay_path
+from lib.factory_md import FactoryConfig, min_version_fault, parse_factory_md
 from lib.feeder.gates import gate_lines
 from lib.feeder.template import IntakeIssue
 from lib.feeder_gates import Ref, RefStatus
-from lib.orch_yml import Approvals, OrchConfig, approvals as config_approvals, load_orch_yml, parse_bind
+from lib.orch_yml import Approvals, OrchConfig, Project, approvals as config_approvals, load_orch_yml, parse_bind
 from lib.project_identity import normalize_repo
 from lib.release_coordination import ReleasePair, ReleaseSide, preview_release, render_preview
 from lib.remote import SshTransport
@@ -953,12 +954,16 @@ _CANONICAL_KEY = {"linear": re.compile(r"[A-Z][A-Z0-9]*-[1-9][0-9]*"), "github":
 def _release_preview(argv: list[str]) -> int:
     """Preview both sides of one coordinated release from private fixtures; offline and read-only.
 
-    Exit codes: 0 preview, 1 unauthorized, 2 usage or unreadable fixture, 3 preview of a pair not enabled.
+    Exit codes: 0 preview, 1 unauthorized, 2 usage or refused input, 3 preview of a pair not enabled.
     """
     parser = _Parser(prog="python3 -m lib.commands.ops release-preview", allow_abbrev=False)
     parser.add_argument("--actor", required=True)
     parser.add_argument("--pair", type=Path, required=True)
     parser.add_argument("--receipts", type=Path, required=True)
+    parser.add_argument(
+        "--factory", action="append", required=True, metavar="OWNER/NAME=PATH",
+        help="a side's factory.md as read at its orch.yml factory_ref; give one for each side's repo",
+    )
     parser.add_argument("--orch", type=Path)
     try:
         args = parser.parse_args(argv)
@@ -971,17 +976,17 @@ def _release_preview(argv: list[str]) -> int:
         print("release preview: unauthorized", file=sys.stderr)
         return 1
     try:
-        pair, statuses = _release_fixtures(args.pair, args.receipts, config)
+        pair, statuses = _release_fixtures(args.pair, args.receipts, config, _factory_paths(args.factory))
         text = render_preview(preview_release(pair, statuses=statuses, now=time.time()))
     except (OSError, ValueError, OverflowError, RecursionError):
-        print("release preview: pair or receipt fixture is unreadable", file=sys.stderr)
+        print("release preview: a pair, receipt or factory.md input is missing, unreadable or refused", file=sys.stderr)
         return 2
     print(text, end="")
     return 0 if pair.authorized else 3
 
 
 def _release_fixtures(
-    pair_path: Path, receipts: Path, config: OrchConfig,
+    pair_path: Path, receipts: Path, config: OrchConfig, factory_paths: dict[str, Path],
 ) -> tuple[ReleasePair, dict[Ref, RefStatus]]:
     pair = _read_object(pair_path)
     if pair.pop("schema", None) != "factory-release-pair/v1":
@@ -999,17 +1004,35 @@ def _release_fixtures(
         side = pair.pop(tracker, None)
         consumer = _decode(Ref, side.get("consumer") if isinstance(side, dict) else None)
         project = projects.get(consumer.repo)
-        if project is None:
-            raise ValueError("a side has no configured project")
+        if project is None or consumer.repo not in factory_paths:
+            raise ValueError("a side has no configured project or no factory.md")
+        factory = _trusted_factory(factory_paths[consumer.repo], project)
         receipt = _decode(IntakeIssue, _read_object(receipts / f"{tracker}.json"))
         for key, _ in receipt.blocked_by:
             _canonical_ref(Ref("linear", consumer.repo, key))
-        sides[tracker] = _decode(ReleaseSide, side, project=project, config=config, receipt=receipt)
+        sides[tracker] = _decode(ReleaseSide, side, project=project, config=config, factory=factory, receipt=receipt)
     release = _decode(ReleasePair, pair, **sides)
     # Every ref either side looks up, so no side's status depends on what the other side's receipt names.
     looked_up = {release.blocker}.union(*(gate_lines(side.receipt).blocked_by for side in sides.values()))
     statuses.update({ref: linear[ref.key] for ref in looked_up if ref.key in linear})
     return release, statuses
+
+
+def _factory_paths(entries: list[str]) -> dict[str, Path]:
+    named = [entry.partition("=") for entry in entries]
+    paths = {normalize_repo(repo): Path(path) for repo, _, path in named}
+    if len(paths) != len(named):
+        raise ValueError("a repo has two factory.md files")
+    return paths
+
+
+def _trusted_factory(path: Path, project: Project) -> FactoryConfig:
+    """The project's factory.md, refused wherever the feeder would refuse the file."""
+    text = path.read_text(encoding="utf-8")
+    factory, _ = parse_factory_md(text, strict=False)
+    if factory is None or min_version_fault(text) is not None or factory.base_branch != project.factory_ref:
+        raise ValueError("factory.md is not usable for its project")
+    return factory
 
 
 def _canonical_ref(ref: Ref) -> Ref:

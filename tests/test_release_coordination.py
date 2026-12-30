@@ -18,7 +18,7 @@ from lib.commands import ops
 from lib.contract_packet import (
     VERSIONS, bind_private_record, check_binding, export_packet, generate_synthetic_example, verify_packet,
 )
-from lib.factory_md import DEFAULT_BACKLOG_LABEL, FactoryConfig, FactoryContext
+from lib.factory_md import DEFAULT_BACKLOG_LABEL, FactoryConfig, FactoryContext, parse_factory_md
 from lib.feeder.runner import _Candidate, _in_backlog
 from lib.feeder.template import IntakeIssue, parse_intake
 from lib.feeder_gates import Progress, Ref, RefStatus
@@ -801,11 +801,13 @@ ORCH_PROJECTS = f"""\
 poll_seconds: 60
 projects:
   - repo: {LINEAR_REPO}
+    factory_ref: {FACTORY.base_branch}
     linear_project_id: {LINEAR_PROJECT}
     intake:
       linear_state: Todo
       linear_assignees: {{{LINEAR_PROJECT}: [{LINEAR_USER_ID}]}}
   - repo: {GITHUB_REPO}
+    factory_ref: {FACTORY.base_branch}
     intake: {{label: "factory:ready", github_assignees: [github-taker-sentinel]}}
 linear: {{api_key_env: TEST_LINEAR_KEY}}
 trusted_logins: {{{GITHUB_ACTOR}: [claude-bot]}}
@@ -816,7 +818,18 @@ dashboard:
   settings: {{spool: /srv/spool, spool_owner: dash, approver: {APPROVER}}}
 """
 CLI_LINEAR = with_receipt("linear", assignee=LINEAR_USER_ID)
-UNREADABLE = "release preview: pair or receipt fixture is unreadable\n"
+FACTORY_MD = f"""\
+---
+base_branch: {FACTORY.base_branch}
+tickets: github
+builder: {{harness: claude}}
+reviewer: {{harness: codex}}
+review: {{rounds: {{low: 1, high: 3}}, verify: none}}
+ship: handoff
+skills: []
+---
+"""
+UNREADABLE = "release preview: a pair, receipt or factory.md input is missing, unreadable or refused\n"
 
 
 def as_json(value):
@@ -832,7 +845,7 @@ def as_json(value):
 def side_json(own):
     return {
         item.name: as_json(asdict(value) if hasattr(value, "__dataclass_fields__") else value)
-        for item in fields(own) if item.name not in ("project", "config", "receipt")
+        for item in fields(own) if item.name not in ("project", "config", "factory", "receipt")
         for value in [getattr(own, item.name)]
     }
 
@@ -842,6 +855,9 @@ def release_cli(tmp_path, monkeypatch, capsys):
     orch, pair_path, receipts = tmp_path / "orch.yml", tmp_path / "pair.json", tmp_path / "receipts"
     orch.write_text(ORCH_PROJECTS + ORCH_SETTINGS, encoding="utf-8")
     receipts.mkdir()
+    factories = {LINEAR_REPO: tmp_path / "linear.md", GITHUB_REPO: tmp_path / "github.md"}
+    for path in factories.values():
+        path.write_text(FACTORY_MD, encoding="utf-8")
 
     def write(linear=CLI_LINEAR, github=GITHUB, *, statuses=STATUSES, **top):
         data = {
@@ -855,18 +871,21 @@ def release_cli(tmp_path, monkeypatch, capsys):
             path.write_text(json.dumps(as_json(asdict(own.receipt))), encoding="utf-8")
         return data
 
-    def run(actor=APPROVER, pair=pair_path):
+    def run(actor=APPROVER, pair=pair_path, named=None):
+        if named is None:
+            named = [f"{repo}={path}" for repo, path in factories.items()]
         with monkeypatch.context() as patch:
             patch.setattr(time, "time", lambda: NOW)
             for owner, name in ((subprocess, "run"), (subprocess, "Popen"), (socket, "socket")):
                 patch.setattr(owner, name, lambda *a, **kw: pytest.fail("the preview must stay offline"))
             code = ops.release_preview_command([
                 "--actor", actor, "--pair", str(pair), "--receipts", str(receipts), "--orch", str(orch),
+                *(word for value in named for word in ("--factory", value)),
             ])
         out, err = capsys.readouterr()
         return code, out, err
 
-    run.write, run.orch, run.pair, run.receipts = write, orch, pair_path, receipts
+    run.write, run.orch, run.pair, run.receipts, run.factories = write, orch, pair_path, receipts, factories
     return run
 
 
@@ -884,6 +903,7 @@ def test_release_preview_cli_default_off_and_unauthorized(release_cli, capsys, t
     data = release_cli.write()
     assert release_cli(actor="intruder-sentinel") == unauthorized
     assert release_cli(actor="intruder-sentinel", pair=tmp_path / "missing.json") == unauthorized
+    assert release_cli(actor="intruder-sentinel", named=["sentinel"]) == unauthorized
     configured = release_cli.orch.read_text(encoding="utf-8")
     release_cli.orch.write_text(ORCH_PROJECTS, encoding="utf-8")
     assert release_cli() == unauthorized
@@ -911,6 +931,8 @@ def test_release_preview_cli_default_off_and_unauthorized(release_cli, capsys, t
         {"linear": None},
         {"linear": {**linear, "project": {"repo": LINEAR_REPO}}},
         {"linear": {**linear, "config": {}}},
+        {"linear": {**linear, "factory": {"mode": None, "tickets": "github"}}},
+        {"linear": {**linear, "tickets": "github"}},
         {"linear": {**linear, "evidence": "sentinel not base64"}},
         {"linear": {**linear, "consumer": {**linear["consumer"], "tracker": "sentinel"}}},
         {"linear": {**linear, "consumer": {**linear["consumer"], "repo": OTHER_REPO}}},
@@ -943,7 +965,8 @@ def test_release_preview_cli_reports_both_sides(release_cli):
     projects = {project.repo: project for project in config.projects}
 
     def trusted(own):
-        return replace(own, project=projects[own.consumer.repo], config=config)
+        factory, _ = parse_factory_md(release_cli.factories[own.consumer.repo].read_text(encoding="utf-8"))
+        return replace(own, project=projects[own.consumer.repo], config=config, factory=factory)
 
     mismatch = {"source_repo": OTHER_REPO}
     cases = [
@@ -1055,3 +1078,57 @@ def test_release_preview_cli_relation_on_one_side_never_changes_the_other(releas
         assert (code, err) == (0, "")
         lines.append(out.splitlines()[1 if related == "linear" else 2])
     assert lines == [f"- {related}: waits (blocker-open, repo-mismatch)"] * 2
+
+
+def test_release_preview_cli_takes_native_rules_from_each_sides_factory_md(release_cli):
+    ready = render_preview(preview())
+    backlog = with_receipt("github", labels=("factory:ready", DEFAULT_BACKLOG_LABEL))
+    renamed = "mode: hardening\nfollow_up: {backlog_label: later-sentinel}\n"
+    for github, extra, shown in (
+        (backlog, "", "ready"),
+        (backlog, "mode: bootstrap\n", "waits (in-backlog)"),
+        (backlog, renamed, "ready"),
+        (with_receipt("github", labels=("factory:ready", "later-sentinel")), renamed, "waits (in-backlog)"),
+    ):
+        release_cli.write(github=github)
+        release_cli.factories[GITHUB_REPO].write_text(
+            FACTORY_MD.replace("skills: []\n", f"skills: []\n{extra}"), encoding="utf-8",
+        )
+        code, out, err = release_cli()
+        assert (code, err) == (0, "")
+        assert out.splitlines()[1:3] == ["- linear: ready", f"- github: {shown}"]
+
+    release_cli.write()
+    release_cli.factories[GITHUB_REPO].write_text(
+        FACTORY_MD.replace("tickets: github", "tickets: linear"), encoding="utf-8",
+    )
+    assert release_cli()[1].splitlines()[1:3] == ["- linear: ready", "- github: waits (intake-disabled)"]
+    release_cli.factories[GITHUB_REPO].write_text(FACTORY_MD, encoding="utf-8")
+    linear, github = (f"{repo}={path}" for repo, path in release_cli.factories.items())
+    assert release_cli(named=[linear, github.replace(GITHUB_REPO, GITHUB_REPO.upper())]) == (0, ready, "")
+
+
+def test_release_preview_cli_refuses_a_factory_md_the_feeder_would_not_use(release_cli):
+    release_cli.write()
+    linear, github = (f"{repo}={path}" for repo, path in release_cli.factories.items())
+    for named in (
+        [linear], [github], [linear, github, github], [linear, str(release_cli.factories[GITHUB_REPO])],
+        [linear, f"{MALFORMED_REPO}=x"], [linear, f"{GITHUB_REPO}="], [linear, f"{GITHUB_REPO}=missing-sentinel.md"],
+    ):
+        assert release_cli(named=named) == (2, "", UNREADABLE), named
+
+    path = release_cli.factories[GITHUB_REPO]
+    for text in (
+        FACTORY_MD.replace(FACTORY.base_branch, "other-base"),
+        FACTORY_MD.replace("ship: handoff\n", ""),
+        FACTORY_MD.replace("skills: []\n", "skills: []\nmin_factory_version: \"9999.0\"\n"),
+        "no front matter",
+    ):
+        path.write_text(text, encoding="utf-8")
+        assert release_cli() == (2, "", UNREADABLE), text
+
+    path.write_text(FACTORY_MD, encoding="utf-8")
+    assert release_cli()[0] == 0
+    orch = release_cli.orch.read_text(encoding="utf-8")
+    release_cli.orch.write_text(orch.replace(f"    factory_ref: {FACTORY.base_branch}\n", ""), encoding="utf-8")
+    assert release_cli() == (2, "", UNREADABLE)
