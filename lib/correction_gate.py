@@ -9,7 +9,7 @@ from lib.feeder_gates import ATTENTION_CYCLE, GateLines, Ref, RefStatus, Wait, b
 from lib.project_identity import InvalidRepoError, normalize_repo
 from lib.verified_dependency import (
     ReviewRecord, VerifiedDependencyEvidence, VerifiedDependencyPolicy, VerifiedDependencyResult,
-    evaluate_blocker_waits, is_full_sha, is_sha256_digest,
+    evaluate_blocker_waits, evaluate_verified_dependency, is_full_sha, is_sha256_digest,
 )
 
 CorrectionGateReason = Literal[
@@ -424,11 +424,34 @@ def _without_source_approvals(
     return own
 
 
+def _proved_edges(
+    pairings: Sequence[CorrectionPairing],
+    results: Mapping[Edge, VerifiedDependencyResult],
+    evidence: Mapping[Edge, VerifiedDependencyEvidence],
+    now: float | None,
+) -> set[Edge]:
+    """The paired edges whose result the evidence still gives once the source's approvals are removed."""
+    if now is None:
+        return set()
+    own = _by_edge(_without_source_approvals(pairings, evidence))
+    paired = {
+        (pairing.consumer, side) for pairing in filter(_has_refs, _canon_pairings(pairings))
+        for side in (pairing.prepared.source, pairing.prepared.correction)
+    }
+    return {
+        edge for edge, result in results.items()
+        if edge in paired and edge in own and isinstance(result, VerifiedDependencyResult)
+        and result.satisfied is True and result.verified_policy is not None
+        and evaluate_verified_dependency(result.verified_policy, own[edge], now=now) == result
+    }
+
+
 def _inherited_approval(
     pairing: CorrectionPairing,
     results: Mapping[Edge, VerifiedDependencyResult],
     policies: Mapping[Edge, VerifiedDependencyPolicy],
     evidence: Mapping[Edge, VerifiedDependencyEvidence],
+    proved: Collection[Edge],
 ) -> bool:
     prepared, consumer = pairing.prepared, pairing.consumer
     if prepared.source == prepared.correction:
@@ -452,7 +475,7 @@ def _inherited_approval(
     source_reviews = _source_reviews(pairing, evidence)
     return (
         other_tracker or any(_names_other_side_or_tracker(pairing, items) for items in (approved, policies))
-        or correction not in approved and any(
+        or correction not in proved and any(
             review.trusted is True and review.state == "APPROVED"
             and (review.head_sha == prepared.source_head_sha or _review_key(review) in source_reviews)
             for review in reviews
@@ -480,6 +503,7 @@ def _gate_results(
     policies: Mapping[Edge, VerifiedDependencyPolicy],
     evidence: Mapping[Edge, VerifiedDependencyEvidence],
     *,
+    now: float | None,
     known_corrections: Collection[Ref],
     correction_diffs: Mapping[Ref, CorrectionDiff],
     enabled: bool,
@@ -490,9 +514,10 @@ def _gate_results(
     decisions = dict(report.decisions)
     if enabled is True:
         edges = _by_edge(results), _by_edge(policies), _by_edge(evidence)
+        proved = _proved_edges(pairings, edges[0], evidence, now)
         inheriting = {
             pairing.consumer for pairing in _canon_pairings(pairings)
-            if _has_refs(pairing) and _inherited_approval(pairing, *edges)
+            if _has_refs(pairing) and _inherited_approval(pairing, *edges, proved)
         }
         for ref, decision in report.decisions.items():
             if (_canon_ref(ref) or ref) in inheriting:
@@ -500,8 +525,9 @@ def _gate_results(
             elif ref in report.resolved:
                 pairing = report.resolved[ref]
                 correction = pairing.prepared.correction
+                sides = {(pairing.consumer, side) for side in (pairing.prepared.source, correction)}
                 reason = _diff_reason(pairing, correction_diffs)
-                if reason is None and not _pair_proves(pairing, edges[0]):
+                if reason is None and not (sides <= proved and _pair_proves(pairing, edges[0])):
                     reason = "correction-unverified"
                 decisions[ref] = CorrectionDecision(ref, (), SelectedCorrection(
                     correction, correction.repo, pairing.correction_head_sha, pairing.prepared.base_sha,
@@ -517,6 +543,8 @@ def gate_verified_results(
     results: Mapping[Edge, VerifiedDependencyResult],
     pairings: Sequence[CorrectionPairing],
     *,
+    evidence: Mapping[Edge, VerifiedDependencyEvidence] = MappingProxyType({}),
+    now: float | None = None,
     known_corrections: Collection[Ref] = (),
     correction_diffs: Mapping[Ref, CorrectionDiff] = MappingProxyType({}),
     enabled: bool = False,
@@ -524,11 +552,12 @@ def gate_verified_results(
     """Drop every result of a paired consumer unless the source and the correction each have their own exact one.
 
     A consumer that passes selects only the correction's bytes, as `correction_diffs` read them at its head.
-    Results do not carry their reviews, so only `correction_blocker_waits` can refuse a replayed approval.
+    Results do not carry their reviews, so each must follow again from `evidence` at `now`, without the source's
+    approvals. Leaving out either one proves nothing.
     """
     return _gate_results(
-        gated, results, pairings, {}, {},
-        known_corrections=known_corrections, correction_diffs=correction_diffs, enabled=enabled,
+        gated, results, pairings, {}, evidence,
+        now=now, known_corrections=known_corrections, correction_diffs=correction_diffs, enabled=enabled,
     )
 
 
@@ -552,7 +581,7 @@ def correction_blocker_waits(
     _, results = evaluate_blocker_waits(gated, statuses, policies, own, now=now)
     kept, decisions = _gate_results(
         gated, results, pairings, policies, evidence,
-        known_corrections=known_corrections, correction_diffs=correction_diffs, enabled=enabled,
+        now=now, known_corrections=known_corrections, correction_diffs=correction_diffs, enabled=enabled,
     )
     waits = blocker_waits(gated, statuses, verified_review_heads=kept)
     for ref, decision in decisions.items():

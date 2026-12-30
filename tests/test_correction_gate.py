@@ -303,6 +303,11 @@ def gate(*, gated=GATED, statuses=OPEN, policies=POLICIES, evidence=EVIDENCE, pa
     return correction_blocker_waits(gated, statuses, policies, evidence, pairings, now=NOW, **kwargs)
 
 
+def gate_results(results, *, gated=GATED, evidence=EVIDENCE, pairings=(PAIR,), **kwargs):
+    kwargs = {"enabled": True, "correction_diffs": DIFFS, "now": NOW, **kwargs}
+    return gate_verified_results(gated, results, pairings, evidence=evidence, **kwargs)
+
+
 def test_ac1_prepares_b_from_a_while_c_stays_blocked():
     assert (PREPARED.source_head_sha, PREPARED.plan_source_sha) == (PR.head_sha, PR.head_sha)
     assert evaluate_blocker_waits(GATED, OPEN, POLICIES, ONLY_A, now=NOW)[1][C, A].satisfied
@@ -399,7 +404,7 @@ def test_ac1_native_completion_of_both_still_releases():
 ])
 def test_ac1_requires_an_exact_result_for_each_edge(blocker, change):
     results = verified(A) | verified(B) | verified(blocker, **change)
-    kept, decisions = gate_verified_results(GATED, results, [PAIR], correction_diffs=DIFFS, enabled=True)
+    kept, decisions = gate_results(results)
     assert not kept and decisions[C].reasons == ("correction-unverified",)
 
 
@@ -411,7 +416,8 @@ def test_ac1_releases_only_on_both_exact_results():
     assert C not in waits and results.keys() == POLICIES.keys()
     assert decisions == {C: CorrectionDecision(C, (), SELECTED)}
     exact = verified(A) | verified(B)
-    kept, _ = gate_verified_results(GATED, exact, [PAIR], correction_diffs=DIFFS, enabled=True)
+    kept, decisions = gate_results(exact)
+    assert decisions == {C: CorrectionDecision(C, (), SELECTED)}
     assert kept.keys() == exact.keys() and all(kept[pair] is exact[pair] for pair in exact)
 
 
@@ -426,7 +432,8 @@ def test_ac1_gated_relationships_fail_closed(reason, pairings, gated, consumers,
         )
         for item in pairings if item.prepared is not None
     }
-    kept, decisions = gate_verified_results(gated, pairings=pairings, correction_diffs=diffs, enabled=True, **kwargs)
+    evidence = {(consumer, blocker): EVIDENCE[C, blocker] for consumer, blocker in exact}
+    kept, decisions = gate_results(gated=gated, evidence=evidence, pairings=pairings, correction_diffs=diffs, **kwargs)
     assert all(reason in decisions[consumer].reasons for consumer in consumers)
     assert not {consumer for consumer, _ in kept} & set(consumers)
     statuses = {ref: RefStatus(Progress.OPEN) for lines in gated.values() for ref in lines.blocked_by}
@@ -450,7 +457,7 @@ def test_ac1_ordinary_consumers_and_native_relations_unchanged(monkeypatch, enab
 
     results = {(D, A): verified(A)[C, A], (E, F): rejected(F, "missing-approval")[C, F]} | verified(A)
     before = copy.deepcopy(results)
-    kept, _ = gate_verified_results(GATED, results, [PAIR], correction_diffs=DIFFS, enabled=enabled)
+    kept, _ = gate_results(results, enabled=enabled)
     assert results == before
     assert kept.keys() == {(D, A), (E, F)} and all(kept[pair] is results[pair] for pair in kept)
     with pytest.raises(TypeError):
@@ -548,9 +555,7 @@ def test_ac2_requires_an_exact_policy_behind_each_result(blocker, policy_change)
     change = {"reason_code": "missing-approval"} if policy_change is None else {
         "verified_policy": replace(policy, **policy_change),
     }
-    kept, decisions = gate_verified_results(
-        GATED, verified(A) | verified(B) | verified(blocker, **change), [PAIR], correction_diffs=DIFFS, enabled=True,
-    )
+    kept, decisions = gate_results(verified(A) | verified(B) | verified(blocker, **change))
     assert not kept and decisions[C] == CorrectionDecision(C, ("correction-unverified",))
 
 
@@ -578,9 +583,7 @@ def test_ac2_a_approval_never_counts_for_b(reasons, change, statuses):
     verified(A, verified_policy=POLICY_B), {(C, B): verified(A)[C, A]}, {(C, A): verified(B)[C, B]},
 ])
 def test_ac2_a_result_never_counts_for_b(results):
-    kept, decisions = gate_verified_results(
-        GATED, verified(A) | verified(B) | results, [PAIR], correction_diffs=DIFFS, enabled=True,
-    )
+    kept, decisions = gate_results(verified(A) | verified(B) | results)
     assert not kept and INHERITED in decisions[C].reasons and decisions[C].selected is None
 
 
@@ -593,6 +596,13 @@ def test_ac2_an_old_approval_beside_a_fresh_one_does_not_block():
 ON_A = GOOD.reviews.reviews[0]
 ON_B = GOOD_B.reviews.reviews[0]
 EARLIER = replace(ON_A, reviewer="earlier", head_sha=HEAD, submitted_at=ON_A.submitted_at - 1)
+
+
+def gate_raw(read, **kwargs):
+    """Gate results that were evaluated without knowing about the pairing."""
+    _, raw = evaluate_blocker_waits(GATED, OPEN, POLICIES, read, now=NOW)
+    kept, decisions = gate_results(raw, **{"evidence": read, **kwargs})
+    return blocker_waits(GATED, OPEN, verified_review_heads=kept), kept, decisions
 
 
 def reviewed(on_a, on_b):
@@ -615,6 +625,7 @@ def test_ac2_an_approval_given_on_a_for_bs_head_never_counts_for_b(on_a, on_b, s
     assert evaluate_blocker_waits(GATED, OPEN, POLICIES, evidence, now=NOW)[1][C, B].satisfied
     stale = ("correction-stale",) if ON_A in on_b else ()
     refuses(gate(evidence=evidence, statuses=statuses), *stale, INHERITED)
+    refuses(gate_raw(evidence), INHERITED)
 
 
 def test_ac2_a_change_request_seen_on_both_still_blocks_b():
@@ -627,12 +638,48 @@ def test_ac2_replayed_approval_is_found_on_another_consumers_read_of_a():
     evidence = reviewed((ON_A,), (EARLIER,))
     evidence[D, A] = replace(GOOD, reviews=replace(GOOD.reviews, reviews=(EARLIER, ON_A)))
     refuses(gate(evidence=evidence), INHERITED)
+    refuses(gate_raw(evidence), INHERITED)
+
+
+def without(edge, evidence=EVIDENCE):
+    return {key: proof for key, proof in evidence.items() if key != edge}
+
+
+REPLAYED = reviewed((EARLIER, ON_A), (EARLIER, ON_A))
+OTHER_ARTIFACT = replace(GOOD_B, contract_artifact=replace(GOOD.contract_artifact, head_sha=HEAD))
+
+
+@pytest.mark.parametrize("on", [EVIDENCE, REPLAYED])
+@pytest.mark.parametrize("given", [
+    {"evidence": {}}, {"evidence": without((C, B))},
+    {"evidence": EVIDENCE | {(C, B): replace(GOOD_B, reviews=replace(GOOD_B.reviews, reviews=()))}},
+    {"evidence": EVIDENCE | {(C, B): OTHER_ARTIFACT}},
+])
+def test_ac2_results_without_the_corrections_own_proof_are_refused(on, given):
+    refuses(gate_raw(on, **given), "correction-unverified")
+
+
+@pytest.mark.parametrize("now", [None, NOW + 10_000])
+def test_ac2_results_without_a_current_clock_are_refused(now):
+    refuses(gate_raw(EVIDENCE, now=now), "correction-unverified")
+    refuses(gate_raw(REPLAYED, now=now), INHERITED)
+
+
+@pytest.mark.parametrize("lost", [
+    None, replace(GOOD, reviews=None), replace(GOOD, reviews=replace(GOOD.reviews, reviews=())),
+    replace(GOOD, reviews=replace(GOOD.reviews, read=replace(GOOD.reviews.read, complete=False))),
+])
+def test_ac2_results_without_the_sources_review_history_are_refused(lost):
+    evidence = without((C, A), without((D, A), REPLAYED)) | ({} if lost is None else {(C, A): lost})
+    refuses(gate_raw(REPLAYED, evidence=evidence), "correction-unverified")
 
 
 @pytest.mark.parametrize("on_b", [(EARLIER, ON_A, ON_B), (ON_B,), (replace(EARLIER, submitted_at=ON_A.submitted_at),)])
 def test_ac2_bs_own_approval_counts_beside_as_history(on_b):
     _, results, decisions = gate(evidence=reviewed((EARLIER, ON_A), on_b))
     assert decisions[C] == CorrectionDecision(C, (), SELECTED) and results.keys() == POLICIES.keys()
+    waits, results, decisions = gate_raw(reviewed((EARLIER, ON_A), on_b))
+    assert decisions[C] == CorrectionDecision(C, (), SELECTED) and results.keys() == POLICIES.keys() and C not in waits
 
 
 def test_ac2_selects_only_corrected_bytes():
@@ -665,9 +712,7 @@ def test_ac2_declared_files_must_be_the_corrections_own(files):
     declared = {"pairings": [replace(PAIR, correction_files=files)]}
     refuses(gate(**declared), "correction-stale")
     refuses(gate(**declared, statuses=_all_done(GATED)), "correction-stale")
-    kept, decisions = gate_verified_results(
-        GATED, verified(A) | verified(B), correction_diffs=DIFFS, enabled=True, **declared,
-    )
+    kept, decisions = gate_results(verified(A) | verified(B), **declared)
     assert not kept and decisions[C] == CorrectionDecision(C, ("correction-stale",))
 
 
@@ -722,8 +767,9 @@ def test_ac2_no_inherited_approval_across_trackers(pairing, policy_a, policy_b):
         for other in ((C, twin(edge[1])), (twin(C), edge[1])):
             for given in (results | {other: results[edge]}, {**results, other: results[edge], edge: None}):
                 given = {key: value for key, value in given.items() if value is not None}
-                kept, refused = gate_verified_results(
-                    inputs["gated"], given, [pairing], correction_diffs={correction: DIFF}, enabled=True,
+                kept, refused = gate_results(
+                    given, gated=inputs["gated"], evidence=inputs["evidence"], pairings=[pairing],
+                    correction_diffs={correction: DIFF},
                 )
                 assert refused[C] == CorrectionDecision(C, (INHERITED,))
                 assert not any(consumer == C for consumer, _ in kept)

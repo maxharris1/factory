@@ -289,7 +289,8 @@ completes the original.
 The correction must pass at least the original's required checks on the same base branch.
 The original's approval never counts for it, even one given on the commit that is now the
 correction's head, nor does one for a ticket on another tracker: either attempt holds the
-consumer like an invalid relationship.
+consumer like an invalid relationship. A result does not carry its reviews, so both
+results must follow again from the evidence supplied with them.
 The declared files must cover every prepared path and equal a complete diff read at the
 correction's head and base. A missing diff leaves the pair unproven and a different one
 makes it stale. Passing selects only the correction's head, artifact and files. It makes
