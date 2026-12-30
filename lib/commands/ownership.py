@@ -18,7 +18,7 @@ from lib.dispatcher import Dispatcher
 from lib.github_actions import GitHubAdapterError
 from lib.orch_yml import Project
 from lib.ownership import Marker, Owned
-from lib.poll.source import LivePollSource
+from lib.poll.source import LinearBranchIdentity, LinearBranchInvalid, LivePollSource
 from lib.poll_source import PollSourceError
 from lib.wait import open_queue
 
@@ -37,6 +37,10 @@ class _Refused(ValueError):
 
 class _Unsure(_Refused):
     """Only a person can say which pull request is the ticket's."""
+
+
+def _stale(issue: str, branch: str, recorded: str) -> str:
+    return f"{issue} gitBranchName {branch!r} is not its recorded ownership branch {recorded!r}"
 
 
 def _pull_choice(text: str) -> int:
@@ -209,11 +213,22 @@ class Desk:
         except (_Unsure, *_FAILURES) as exc:
             return _Proposal(row, None, str(exc))
 
+    def _linear_identity(self, row: Owned) -> LinearBranchIdentity:
+        found = self.source.linear_branch_identity(
+            self.shared[row.repo], row.issue, expected_linear_id=row.linear_id, fresh=True)
+        if row.pr_number is None and row.branch not in (None, found.branch):
+            raise LinearBranchInvalid(_stale(row.issue, found.branch, str(row.branch)))
+        return found
+
     def _read_proposal(self, row: Owned, keep: bool) -> _Proposal:
         project, author, body, pull = self.shared[row.repo], None, None, None
+        branch = (
+            self._linear_identity(row).branch if project.linear_project_ids
+            else row.branch or self._default_branch(row.issue)
+        )
         if row.pr_number is None:
             try:
-                _, pull = self._pull(project, row.issue, row.branch or self._default_branch(project, row.issue), row)
+                _, pull = self._pull(project, row.issue, branch, row)
             except _Unsure:
                 if not keep:
                     raise
@@ -250,6 +265,8 @@ class Desk:
             if item.keep is False:
                 self.dispatcher.ownership.release(item.row, item.why)
             return
+        if self.shared[item.row.repo].linear_project_ids:
+            self._linear_identity(item.row)
         if item.pull is not None:
             if item.row.pr_number is None:  # a write is for a recorded pull request only
                 with closing(self.queue.connect()) as connection, connection:
@@ -278,15 +295,18 @@ class Desk:
             ticket = pr_title.github_source(pull, project.repo, bare[1]) or (
                 known.issue if known is not None and known.pr_number == bare[1] else ticket
             )
-        bare_pull = ticket == f"pr:{chosen}"  # it names no issue, so nobody to ask about
-        issue, linear_id, branch = (ticket, None, "") if bare_pull else self._find(project, ticket)
+        # it names no issue, so nobody to ask about
+        bare_pull = not project.linear_project_ids and ticket == f"pr:{chosen}"
+        issue, linear_id, current = (ticket, None, "") if bare_pull else self._find(project, ticket)
         if not bare_pull and not self.dispatcher.ownership.assigned_here(
             project, self.source.ticket_assignees(project.repo, issue, linear_id)
         ):
             raise _Refused(f"{issue} is not assigned to anyone this Factory works for; assign it first")
         with closing(self.queue.connect()) as connection:
             before = ownership.by_issue(connection, project.repo, issue)
-        branch, number = self._pull(project, issue, branch, before, chosen)
+        branch, number = self._pull(project, issue, current, before, chosen)
+        if project.linear_project_ids and number is None and branch != current:
+            raise _Refused(f"{_stale(issue, current, branch)}; to begin on the current one, add --pr none")
         found: frozenset[Marker] = frozenset()
         if number is not None:
             _, body = self.source.pull_owner_facts(project.repo, number)
@@ -301,6 +321,7 @@ class Desk:
         if (
             before is not None and before.state == ownership.OWNED and before.note is None
             and before.pr_number == pr_number and found <= {Marker(self.slug)}
+            and not (project.linear_project_ids and number is None and before.branch not in (None, current))
         ):
             print(f"{issue} is this Factory's already.")
             return 0
@@ -339,11 +360,8 @@ class Desk:
         print(f"{issue} is this Factory's now, {where}. {starts}.")
         return 0
 
-    def _default_branch(self, project: Project, issue: str) -> str:
-        if not project.linear_project_ids:
-            return f"factory/{self.slug}/issue-{issue}"
-        found = self.source._linear_issue(issue, fresh=True)
-        return str((found or {}).get("gitBranchName") or f"factory/{issue.lower()}")
+    def _default_branch(self, issue: str) -> str:
+        return f"factory/{self.slug}/issue-{issue}"
 
     def _find(self, project: Project, ticket: str) -> tuple[str, str | None, str]:
         """(issue, Linear id, the branch a new pull request of it gets)."""
@@ -351,18 +369,17 @@ class Desk:
             number = ticket.removeprefix("#")
             if not number.isdigit():
                 raise _Refused(f"{ticket} is not a GitHub issue number")
-            return number, None, self._default_branch(project, number)
+            return number, None, self._default_branch(number)
         key = ticket.upper()
+        if not _LINEAR_KEY.fullmatch(key):
+            raise _Refused(f"Linear has no ticket {ticket}")
         try:
-            found = self.source._linear_issue(key, fresh=True) if _LINEAR_KEY.fullmatch(key) else None
+            found = self.source.linear_branch_identity(project, key, fresh=True)
+        except LinearBranchInvalid:
+            raise
         except PollSourceError as exc:
             raise _Refused(f"Linear has no ticket {key}, or it could not be read: {exc}") from exc
-        if found is None:
-            raise _Refused(f"Linear has no ticket {ticket}")
-        linear_project = found.get("project")
-        if not isinstance(linear_project, dict) or linear_project.get("id") not in project.linear_project_ids:
-            raise _Refused(f"{key} is not in a Linear project of {project.repo}")
-        return key, str(found["id"]), str(found.get("gitBranchName") or f"factory/{key.lower()}")
+        return key, found.linear_id, found.branch
 
     def _pull(
         self, project: Project, issue: str, branch: str, row: Owned | None, chosen: int | None = None

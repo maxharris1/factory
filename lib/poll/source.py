@@ -50,6 +50,7 @@ from lib.factory_md import (
     trust_front_matter_changed,
 )
 from lib.feeder import resolve_verify_dir
+from lib.feeder.runner import validate_linear_branch
 from lib.followups import (
     ISSUE_BODY_LIMIT,
     LinearOpenInventoryConflict,
@@ -268,6 +269,26 @@ ErrorSink = Callable[[str, str, str], None]
 WarningSink = Callable[[str], None]
 DeferralSink = Callable[[str], None]
 TerminalSink = Callable[[str, str, str, "TrackedTicket | None"], None]
+
+
+class LinearBranchInvalid(PollSourceError):
+    """Linear's ticket or its branch name cannot be used; the message says why."""
+
+
+@dataclass(frozen=True)
+class LinearBranchIdentity:
+    linear_id: str
+    identifier: str
+    branch: str
+
+
+class _BranchPull(NamedTuple):
+    looked_up: str | None
+    number: str | None
+
+
+def _native_branch(value: object, identifier: str) -> str | None:
+    return value if isinstance(value, str) and validate_linear_branch(value, issue_key=identifier) is None else None
 
 
 class _TerminalTicket(RuntimeError):
@@ -514,8 +535,8 @@ class LivePollSource:
         self._run_created: dict[tuple[str, str], float] = {}
         self._candidate_comments: dict[tuple[str, str], tuple[str, int, tuple[Comment, ...]]] = {}
         self._last_reads: dict[tuple[str, str], LastRead] = {}
-        self._linear_branches: dict[str, str] = {}
-        self._linear_branch_pulls: dict[str, str | None] = {}
+        self._linear_branches: dict[str, str | None] = {}  # None: not a usable name
+        self._linear_branch_pulls: dict[str, _BranchPull] = {}
         self._closed_reads: set[tuple[str, str]] = set()
         self._closed_probe_failed: set[str] = set()
         self._backoffs: dict[Account, float] = {}
@@ -1536,12 +1557,12 @@ class LivePollSource:
             if number is not None:
                 wanted.setdefault(repo, {}).setdefault(number, []).append(ref.ticket_id)
             elif (
-                ref.ticket_id in self._linear_branches
+                (branch := self._linear_branches.get(ref.ticket_id)) is not None
                 and ref.ticket_id not in self._linear_branch_pulls
                 and lookups.get(repo, 0) < BRANCH_LOOKUPS_PER_REPO
             ):
                 lookups[repo] = lookups.get(repo, 0) + 1
-                observed = self._branch_pull_closed(project.repo, ref.ticket_id)
+                observed = self._branch_pull_closed(project.repo, ref.ticket_id, branch)
                 if observed is None:
                     failed.add(repo)
                 elif observed:
@@ -1567,19 +1588,20 @@ class LivePollSource:
     def _probe_number(self, repo: str, ref: TicketRef) -> str | None:
         if ref.tracker == "github":
             return ref.ticket_id
+        found = self._linear_branch_pulls.get(ref.ticket_id)
         return (
             ref.pr_number
             or self.fed_pulls.get(repo, ref.ticket_id)
-            or self._linear_branch_pulls.get(ref.ticket_id)
+            or (None if found is None else found.number)
         )
 
-    def _branch_pull_closed(self, repo: str, identifier: str) -> bool | None:
+    def _branch_pull_closed(self, repo: str, identifier: str, branch: str) -> bool | None:
         try:
-            pull = self._branch_pull(repo, self._linear_branches[identifier], fresh=True)
+            pull = self._branch_pull(repo, branch, fresh=True)
         except Exception:
             self._defer(f"GitHub branch lookup failed for {repo}")
             return None
-        self._linear_branch_pulls[identifier] = None if pull is None else str(pull["number"])
+        self._linear_branch_pulls[identifier] = _BranchPull(branch, None if pull is None else str(pull["number"]))
         if pull is not None and pull.get("state") == "open":
             self._closed_reads.discard((repo.lower(), identifier))
         return pull is not None and pull.get("state") != "open"
@@ -1656,9 +1678,11 @@ class LivePollSource:
                 ref = numbered.get(parsed) if parsed and parsed[0] == team else None
                 if ref is None or not isinstance(state, dict):
                     continue
-                branch = node.get("branchName")
-                if isinstance(branch, str) and branch:
-                    self._linear_branches[ref.ticket_id] = branch
+                branch = _native_branch(node.get("branchName"), ref.ticket_id)
+                self._linear_branches[ref.ticket_id] = branch
+                found = self._linear_branch_pulls.get(ref.ticket_id)
+                if found is not None and found.looked_up != branch:
+                    del self._linear_branch_pulls[ref.ticket_id]
                 name, kind = state.get("name"), state.get("type")
                 if isinstance(name, str) and isinstance(kind, str):
                     states[ref.ticket_id] = LinearState(
@@ -1733,9 +1757,9 @@ class LivePollSource:
 
         None (read it now) with no webhook, on a full cycle, when there is no
         read yet or it is reconcile_seconds old, when the ticket has a queued
-        or running job, or when it is dirty. The ticket is still rebuilt
-        from that read every cycle, so its GitHub PR head, CI and PR
-        comments stay current.
+        or running job, when it is dirty, or when this cycle's state read shows
+        another branch name. The ticket is still rebuilt from that read every
+        cycle, so its GitHub PR head, CI and PR comments stay current.
         """
         webhook = self.config.linear_webhook
         if webhook is None or self._webhook_full_cycle:
@@ -1747,6 +1771,9 @@ class LivePollSource:
         if self.clock() - fetched_at >= webhook.reconcile_seconds:
             return None
         if (ref.repo.lower(), ref.ticket_id) in self._active:
+            return None
+        branch = _native_branch(issue.get("gitBranchName"), ref.ticket_id)
+        if self._linear_branches.get(ref.ticket_id, branch) != branch:
             return None
         issue_id = issue.get("id")
         if any(
@@ -2094,6 +2121,28 @@ class LivePollSource:
                 self._linear_issue_cache[alias] = issue
         self._note_linear_read(identifier, issue)
         return issue
+
+    def linear_branch_identity(
+        self, project: Project, identifier: str, *, expected_linear_id: str | None = None, fresh: bool = True
+    ) -> LinearBranchIdentity:
+        """The ticket's id and its gitBranchName, verbatim. Raises LinearBranchInvalid."""
+        issue = self._linear_issue(identifier, fresh=fresh)
+        if issue is None:
+            raise LinearBranchInvalid(f"Linear has no ticket {identifier}")
+        if issue.get("identifier") != identifier:
+            raise LinearBranchInvalid(f"Linear answered {issue.get('identifier')!r} for ticket {identifier}")
+        linear_id = issue.get("id")
+        if not isinstance(linear_id, str) or not linear_id.strip():
+            raise LinearBranchInvalid(f"{identifier} has no Linear issue id")
+        if expected_linear_id not in (None, linear_id):
+            raise LinearBranchInvalid(
+                f"{identifier} is Linear issue {linear_id!r}, not the recorded {expected_linear_id!r}")
+        if not isinstance(issue.get("project"), dict) or not _matches_linear_project(issue, project):
+            raise LinearBranchInvalid(f"{identifier} is not in a Linear project of {project.repo}")
+        branch = issue.get("gitBranchName")
+        if (reason := validate_linear_branch(branch, issue_key=identifier)) is not None:
+            raise LinearBranchInvalid(reason)
+        return LinearBranchIdentity(linear_id, identifier, cast(str, branch))
 
     def _note_unread(self, identifier: str) -> None:
         """Webhook mode: ack the dirty rows of a ticket nothing will read."""
@@ -3136,14 +3185,15 @@ class LivePollSource:
         )
         ci: dict[str, CIResult] = {}
         pr_title: str | None = None
+        branch = _native_branch(issue.get("gitBranchName"), identifier)
         pr_number = self._factory_pr_number(
             project.repo,
             identifier,
-            issue,
+            branch,
             fresh=fresh or uncached,
             known_pr=known_pr,
         )
-        self._linear_branch_pulls[identifier] = pr_number
+        self._linear_branch_pulls[identifier] = _BranchPull(branch, pr_number)
         pull_facts: dict[str, Any] = {"merged": False}
         pull: Mapping[str, Any] = {}
         reviews: tuple[PullReview, ...] = ()
@@ -3224,7 +3274,7 @@ class LivePollSource:
             risk=self._linear_risk(project.repo, identifier, issue, comments, pr_number, pull),
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             ticket_url=_optional_string(issue.get("url")),
-            git_branch_name=_optional_string(issue.get("gitBranchName")),
+            git_branch_name=branch,
             pr_number=pr_number,
             brief=_brief_body(brief),
             brief_comment=brief,
@@ -3415,7 +3465,7 @@ class LivePollSource:
         self,
         repo: str,
         identifier: str,
-        issue: Mapping[str, Any],
+        branch: str | None,
         *,
         fresh: bool = False,
         known_pr: str | None = None,
@@ -3423,7 +3473,6 @@ class LivePollSource:
         recorded = self.fed_pulls.get(repo, identifier)
         if recorded is not None:
             return recorded
-        branch = _optional_string(issue.get("gitBranchName"))
         factory_pull = None if branch is None else self._branch_pull(repo, branch, fresh=fresh)
         if factory_pull is not None and (known_pr is None or factory_pull.get("state") == "open"):
             return str(factory_pull["number"])
@@ -3447,7 +3496,11 @@ class LivePollSource:
             "GitHub branch pulls",
         )
         return max(
-            (item for item in pulls if isinstance(item, dict) and _on_branch(item, repo, branch)),
+            (
+                item for item in pulls
+                if isinstance(item, dict) and _on_branch(item, repo, branch)
+                and isinstance(item.get("head"), dict) and item["head"].get("ref") == branch
+            ),
             key=_open_then_newest,
             default=None,
         )

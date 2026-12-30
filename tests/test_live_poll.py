@@ -150,7 +150,8 @@ class FakeGh:
         elif endpoint.endswith("/events?per_page=100"):
             value = self.label_events
         elif endpoint.endswith("/pulls"):
-            value = self.branch_pulls
+            branch = next(part for part in call if part.startswith("head=")).partition(":")[2]
+            value = [{"head": {"ref": branch}, **pull} for pull in self.branch_pulls]
         elif endpoint.endswith("/reviews?per_page=100"):
             value = []
         elif "/pulls/" in endpoint:

@@ -1,7 +1,10 @@
 import copy
+import json
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -10,10 +13,19 @@ from lib import intake_pause, ownership
 from lib.branch_stack import OpenPull
 from lib.feeder import FEEDER_TABLE, feeder_items
 from lib.feeder.runner import validate_linear_branch
-from lib.intake_live import OPEN_PULLS_TTL
+from lib.dispatcher import TicketRef
+from lib.intake_live import OPEN_PULLS_TTL, LinearIntakeClient
+from lib.orch_yml import LinearWebhookConfig
+from lib.poll.linear import LINEAR_STATES_QUERY
+from lib.poll.source import LinearBranchInvalid, LivePollSource
+from lib.poll_source import HTTPResult
 from lib.pr_title import SOURCES_TABLE
+from tests import test_live_poll as live
 from tests.test_feeder import headers, rows
 from tests.test_feeder_ownership import Board, GitHub
+from tests.test_intake_assignees import OURS as OUR_USER
+from tests.test_ownership_command import Desk, opened
+from tests.two_factories import REPO
 
 NATIVE = "Max/TeamA/AUT-7-Fix-Login"
 
@@ -471,3 +483,266 @@ def test_refeed_reuses_existing_work_once(tmp_path: Path, existing_pull: bool) -
     comments = board.linear.posted["uuid-AUT-7"]
     assert [item["kind"] for item in headers(comments)] == ["brief", "go"]
     assert f"#{number} on branch `{NATIVE}`" in comments[0].body
+
+
+INVALID = [None, "", " Max/AUT-7", "Max/AUT-7 ", "Max/AUT-7..x", "Max//AUT-7", "Max/AUT-8-x"]
+
+
+class Tracker:
+    def __init__(self, branch: str | None = NATIVE, **changes: Any):
+        self.issue: dict[str, Any] | None = {**live.linear_issue(identifier="AUT-7"), "gitBranchName": branch}
+        self.gh = live.FakeGh(live.FACTORY.format(tickets="linear", ship="handoff"))
+        self.config = replace(live.config(linear=True), **changes)
+        self.source = LivePollSource(
+            self.config, environ={"LINEAR_KEY": "key"}, gh_runner=self.gh, linear_transport=self.answer)
+        self.project = self.config.projects[0]
+        self.issue_reads = 0
+
+    def answer(self, url: str, headers: object, body: bytes, timeout: float) -> HTTPResult:
+        if json.loads(body)["query"] == LINEAR_STATES_QUERY:
+            assert self.issue is not None
+            node = {"identifier": "AUT-7", "branchName": self.issue["gitBranchName"],
+                    "state": {"name": "In Progress", "type": "started"}}
+            return HTTPResult(200, json.dumps({"data": {"issues": {"nodes": [node]}}}))
+        self.issue_reads += 1
+        return HTTPResult(200, json.dumps({"data": {"issue": self.issue}}))
+
+    def heads(self) -> list[str]:
+        return [part for call in self.gh.calls for part in call if part.startswith("head=")]
+
+    def closed(self) -> bool:
+        ref = TicketRef("acme/widgets", "AUT-7", "linear")
+        self.source.begin_cycle()
+        assert self.source.linear_states((ref,)) is not None
+        return bool(self.source.closed_pulls((ref,)))
+
+    def ticket(self, **values: Any) -> Any:
+        assert self.issue is not None
+        return self.source._linear_ticket(self.project, self.issue, **values)
+
+
+def test_poll_source_reads_the_native_branch_verbatim() -> None:
+    tracker = Tracker()
+
+    found = tracker.source.linear_branch_identity(tracker.project, "AUT-7", expected_linear_id="issue-id")
+    ticket = tracker.ticket()
+
+    assert (found.linear_id, found.identifier, found.branch) == ("issue-id", "AUT-7", NATIVE)
+    assert (ticket.git_branch_name, ticket.pr_number) == (NATIVE, "12")
+    assert tracker.heads() == [f"head=acme:{NATIVE}"]
+    assert tracker.issue is not None
+    tracker.issue["gitBranchName"] = OTHER
+    assert tracker.source.linear_branch_identity(tracker.project, "AUT-7").branch == OTHER, "it is read again"
+
+
+@pytest.mark.parametrize("change", [
+    *({"gitBranchName": branch} for branch in INVALID), {"identifier": "OPS-3"}, {"identifier": None}, {"id": None},
+    {"id": " "}, {"id": "another"}, {"project": {"id": "project-2"}}, {"project": None}, None,
+])
+def test_linear_branch_identity_refuses(change: dict[str, Any] | None) -> None:
+    tracker = Tracker()
+    tracker.issue = None if change is None else {**(tracker.issue or {}), **change}
+
+    with pytest.raises(LinearBranchInvalid) as refused:
+        tracker.source.linear_branch_identity(tracker.project, "AUT-7", expected_linear_id="issue-id")
+
+    assert "AUT-7" in str(refused.value)
+    if change is None:
+        assert str(refused.value) == "Linear has no ticket AUT-7"
+    elif "gitBranchName" in change:
+        assert str(refused.value) == validate_linear_branch(change["gitBranchName"], issue_key="AUT-7")
+
+
+@pytest.mark.parametrize("branch", [OTHER, *INVALID])
+def test_poll_source_ignores_an_invalid_or_changed_branch(branch: str | None) -> None:
+    tracker = Tracker()
+    tracker.gh.branch_pulls = [{"number": 12, "state": "closed"}]
+    tracker.gh.pull = {"state": "closed"}
+    assert tracker.closed() and tracker.closed() and tracker.heads() == [f"head=acme:{NATIVE}"]
+    assert tracker.issue is not None
+    tracker.issue["gitBranchName"] = branch
+    tracker.gh.branch_pulls = []
+    tracker.gh.calls.clear()
+
+    assert not tracker.closed() and not tracker.closed()
+
+    assert tracker.heads() == ([f"head=acme:{OTHER}"] if branch == OTHER else [])
+    tracker.gh.calls.clear()
+    ticket = tracker.ticket()
+    assert (ticket.git_branch_name, ticket.pr_number) == (OTHER if branch == OTHER else None, None)
+    assert len(tracker.heads()) == (branch == OTHER)
+
+
+@pytest.mark.parametrize("branch", [NATIVE, OTHER, " Max/AUT-7"])
+def test_a_reused_linear_read_is_dropped_when_its_branch_changed(branch: str) -> None:
+    tracker = Tracker(linear_webhook=LinearWebhookConfig("127.0.0.1", 8787, Path("/nonexistent")))
+    ref = TicketRef("acme/widgets", "AUT-7", "linear")
+    tracker.closed()
+    tracker.source.tracked_tickets((ref,))
+    assert tracker.issue is not None and tracker.issue_reads == 1
+    tracker.issue = {**tracker.issue, "gitBranchName": branch}
+    tracker.closed()
+
+    (ticket,) = tracker.source.tracked_tickets((ref,))
+
+    assert tracker.issue_reads == (1 if branch == NATIVE else 2)
+    assert ticket.git_branch_name == (None if branch == " Max/AUT-7" else branch)
+
+
+@pytest.mark.parametrize("head", [None, {}, {"ref": OTHER}, {"ref": NATIVE.lower()}])
+def test_a_pull_request_on_another_head_is_not_the_tickets(head: dict[str, str] | None) -> None:
+    tracker = Tracker()
+    tracker.gh.branch_pulls = [{"number": 12, "state": "open", "head": head}]
+    assert tracker.ticket().pr_number is None
+
+
+@pytest.mark.parametrize("branch", [None, "", "factory/aut 7", "Max/AUT-8-x"])
+def test_poll_source_keeps_historical_pulls_readable(branch: str | None) -> None:
+    tracker = Tracker(branch)
+    assert tracker.ticket(known_pr="22").pr_number == "22"
+    fed = tracker.source.fed_pulls._connection
+    fed.execute(f"CREATE TABLE {FEEDER_TABLE} (repo, issue, ticket_id, pr_number)")
+    fed.execute(f"INSERT INTO {FEEDER_TABLE} VALUES ('acme/widgets', 'AUT-7', 'AUT-7', '31')")
+    ticket = tracker.ticket(fresh=True)
+    assert (ticket.pr_number, ticket.git_branch_name, tracker.heads()) == ("31", None, [])
+
+
+def live_intake(board: Board, branch: str | None) -> dict[str, Any]:
+    ticket = board.ticket
+    node = {
+        "id": ticket.linear_id, "identifier": ticket.key, "title": ticket.title, "description": ticket.body,
+        "url": ticket.url, "gitBranchName": branch, "priority": 3, "createdAt": "1970-01-01T00:00:50Z",
+        "project": {"id": "proj-1"}, "assignee": {"id": OUR_USER}, "creator": {"id": ticket.applied_by},
+        "history": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+    }
+    source = SimpleNamespace(_linear_request=lambda payload: {"data": {"issues": {"nodes": [dict(node)]}}})
+    client = LinearIntakeClient(source, {"proj-1": board.repo})
+    board.linear.linear_intake = client.linear_intake  # type: ignore[method-assign]
+    return node
+
+
+def test_linear_intake_client_feeds_the_native_branch_verbatim(tmp_path: Path) -> None:
+    board = Board(tmp_path, "linear")
+    live_intake(board, NATIVE)
+    interrupted(board, "pull")
+
+    assert board.feed() == [board.key] and board.feed() == []
+
+    assert list(board.github.branches) == [(board.repo, NATIVE)] and len(board.github.commits) == 1
+    assert [pull["head"] for pull in board.github.pulls.values()] == [NATIVE]
+    assert rows(board.queue.path)[board.key]["branch"] == NATIVE
+    owned = board.row()
+    assert owned is not None and (owned.branch, owned.linear_id) == (NATIVE, board.ticket.linear_id)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("branch", [OTHER, *INVALID])
+def test_linear_intake_client_holds_an_invalid_branch(tmp_path: Path, branch: str | None, recovery: bool) -> None:
+    board = Board(tmp_path, "linear")
+    node = live_intake(board, NATIVE)
+    if recovery:
+        interrupted(board, "pull")
+    elif branch == OTHER:
+        board.put(branch=NATIVE)
+    node["gitBranchName"] = branch
+    recorded = Recorded(board)
+
+    assert [board.feed(), board.feed()] == [[], []]
+
+    recorded.held(validate_linear_branch(branch or None, issue_key=board.key) or
+                  f"AUT-7 gitBranchName {OTHER!r} is not its recorded"
+                  f" {'feeder' if recovery else 'ownership'} branch {NATIVE!r}")
+    node["gitBranchName"] = NATIVE
+    assert board.feed() == [board.key] and list(board.github.branches) == [(board.repo, NATIVE)]
+
+
+@pytest.fixture
+def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> Iterator[Desk]:
+    with opened(tmp_path, monkeypatch, capsys, "linear") as found:
+        found.team.ticket("AUT-7", assignee="alice").branch = NATIVE
+        yield found
+
+
+@pytest.mark.parametrize("with_pull", [False, True])
+def test_takeover_attaches_the_native_branch_once(desk: Desk, with_pull: bool) -> None:
+    number = str(desk.pull(NATIVE).number) if with_pull else None
+    assert desk.run("takeover", REPO, "aut-7") == 0
+    row, writes = desk.rows()["AUT-7"], len(desk.standin.writes)
+    assert (row.branch, row.pr_number, row.linear_id) == (NATIVE, number, desk.standin.linear["AUT-7"].id)
+
+    assert desk.run("takeover", REPO, "AUT-7") == 0
+
+    assert desk.out == "AUT-7 is this Factory's already.\n"
+    assert desk.rows() == {"AUT-7": row} and len(desk.standin.writes) == writes == int(with_pull)
+
+
+@pytest.mark.parametrize("branch", INVALID)
+@pytest.mark.parametrize("argv", [(), ("--pr", "none"), ("--pr", "1")])
+def test_takeover_refuses_an_invalid_linear_branch(desk: Desk, branch: str | None, argv: tuple[str, ...]) -> None:
+    desk.pull(NATIVE)
+    desk.standin.linear["AUT-7"].branch = branch  # type: ignore[assignment]
+    assert desk.run("takeover", REPO, "AUT-7", *argv) == 1
+    assert desk.err == f"orch ownership takeover: {validate_linear_branch(branch, issue_key='AUT-7')}\n"
+    assert desk.rows() == {} and desk.standin.writes == []
+
+
+def test_takeover_needs_a_linear_ticket_in_the_project(desk: Desk) -> None:
+    number = desk.pull("feature/by-hand").number
+    desk.standin.linear["AUT-7"].project = "another"
+    for ticket, reason in (("AUT-7", f"AUT-7 is not in a Linear project of {REPO}"),
+                           (f"pr:{number}", f"Linear has no ticket pr:{number}")):
+        assert desk.run("takeover", REPO, ticket, "--pr", str(number)) == 1 and reason in desk.err
+    assert desk.rows() == {} and desk.standin.writes == []
+
+
+STALE = f"AUT-7 gitBranchName {NATIVE!r} is not its recorded ownership branch {OTHER!r}"
+
+
+def test_no_pr_takeover_refuses_a_stale_branch(desk: Desk) -> None:
+    desk.put("AUT-7", "owned", ticket_id="AUT-7", branch=OTHER)
+    before = desk.rows()
+    assert desk.run("takeover", REPO, "AUT-7") == 1
+    assert STALE in desk.err and "--pr none" in desk.err
+    assert desk.rows() == before and desk.standin.writes == []
+    assert desk.run("takeover", REPO, "AUT-7", "--pr", "none") == 0
+    assert desk.rows()["AUT-7"].branch == NATIVE and desk.standin.writes == []
+
+
+@pytest.mark.parametrize("pull", [False, True])
+@pytest.mark.parametrize("branch", [NATIVE, *INVALID])
+def test_seed_keep_cannot_pass_an_invalid_branch(desk: Desk, branch: str | None, pull: bool) -> None:
+    number = str(desk.pull(OTHER).number) if pull else None
+    desk.put("AUT-7", ticket_id="AUT-7", branch=OTHER, pr_number=number)
+    desk.standin.linear["AUT-7"].branch = branch  # type: ignore[assignment]
+    before, fits = desk.rows(), pull and branch == NATIVE
+    assert desk.run("seed", "--yes", "--keep", "AUT-7") == (0 if fits else 1)
+    if fits:
+        assert desk.states() == {"AUT-7": "owned"}, "a recorded pull request stays the ticket's"
+        return
+    reason = validate_linear_branch(branch, issue_key="AUT-7") or STALE
+    assert f"undecided  {REPO} AUT-7  {f'PR #{number}' if number else 'no PR'}  {reason}" in desk.out
+    assert desk.rows() == before and desk.standin.writes == []
+
+
+@pytest.mark.parametrize("change", [{"branch": OTHER}, {"branch": "Max/AUT-7..x"}, {"id": "another"}])
+def test_seed_reads_the_branch_again_before_it_keeps_a_ticket(desk: Desk, change: dict[str, str]) -> None:
+    issue = desk.standin.linear["AUT-7"]
+    desk.put("AUT-7", ticket_id="AUT-7", branch=NATIVE, linear_id=issue.id)
+    before = desk.rows()
+    renamed = lambda: [setattr(issue, name, value) for name, value in change.items()]
+    assert desk.run("seed", answer="y\n", before_answer=renamed) == 1
+    assert "AUT-7 is still waiting: " in desk.err and desk.rows() == before
+
+
+def test_status_and_seed_read_historical_rows(desk: Desk) -> None:
+    pull = desk.pull("factory/aut-7")
+    desk.put("AUT-7", ticket_id="AUT-7", pr_number=str(pull.number), branch="factory/aut-7")
+    with desk.connect() as connection:
+        ownership.bind(connection, "alice", 1.0)
+        ownership.activate(connection, "alice", {REPO: "linear"}, 1.0)
+    before = desk.rows()
+    assert desk.run("status") == 0
+    assert f"{REPO} AUT-7  unconfirmed  PR #{pull.number}  by activation" in desk.out
+    assert desk.run("seed", answer="n\n") == 1
+    assert f"keep       {REPO} AUT-7  PR #{pull.number} by alice" in desk.out
+    assert desk.rows() == before and desk.standin.writes == []
