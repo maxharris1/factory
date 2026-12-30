@@ -662,39 +662,42 @@ def _refine_part_colors(
         colors = {index: rank[value] for index, value in next_raw.items()}
 
 
-def _pick_next_ready_part(
+_StepCode = tuple[str, str, tuple[int, ...]]
+
+
+def _next_ready_groups(
     ready: set[int],
     nodes: Sequence[int],
     content_keys: Mapping[int, tuple[str, str]],
     deps: Mapping[int, set[int]],
     dependents: Mapping[int, list[int]],
     order_by_index: Mapping[int, int],
-) -> int:
-    base_keys = {
+) -> tuple[_StepCode, list[list[int]]]:
+    base_keys: dict[int, _StepCode] = {
         index: (*content_keys[index], tuple(sorted(order_by_index[dep] for dep in deps[index])))
         for index in ready
     }
     best_base = min(base_keys.values())
     tied = [index for index, key in base_keys.items() if key == best_base]
     if len(tied) == 1:
-        return tied[0]
+        return best_base, [tied]
 
     colors = _refine_part_colors(nodes, content_keys, deps, dependents, order_by_index)
     best_color = min(colors[index] for index in tied)
     tied = [index for index in tied if colors[index] == best_color]
     if len(tied) == 1:
-        return tied[0]
+        return best_base, [tied]
 
     twin_groups: dict[tuple[frozenset[int], frozenset[int]], list[int]] = {}
     for index in tied:
         neighborhood = (frozenset(deps[index]), frozenset(dependents[index]))
         twin_groups.setdefault(neighborhood, []).append(index)
     if len(twin_groups) == 1:
-        return min(tied)
+        return best_base, [tied]
 
     next_order = len(order_by_index) + 1
     best_signature: tuple[tuple[int, tuple[str, str], int, tuple[int, ...], tuple[int, ...]], ...] | None = None
-    winning: list[int] = []
+    winning_groups: list[list[int]] = []
     for group in twin_groups.values():
         tentative = {**order_by_index, min(group): next_order}
         refined = _refine_part_colors(nodes, content_keys, deps, dependents, tentative)
@@ -712,10 +715,137 @@ def _pick_next_ready_part(
         )
         if best_signature is None or signature < best_signature:
             best_signature = signature
-            winning = list(group)
+            winning_groups = [group]
         elif signature == best_signature:
-            winning.extend(group)
-    return min(winning)
+            winning_groups.append(group)
+    return best_base, winning_groups
+
+
+def _canonical_topological_order(
+    nodes: Sequence[int],
+    content_keys: Mapping[int, tuple[str, str]],
+    deps: Mapping[int, set[int]],
+    dependents: Mapping[int, list[int]],
+) -> list[int]:
+    total = len(nodes)
+    best_code: list[_StepCode] | None = None
+    best_order: list[int] | None = None
+    automorphisms: list[dict[int, int]] = []
+
+    def advance(
+        current: int,
+        step_code: _StepCode,
+        ordered: list[int],
+        code: list[_StepCode],
+        order_by_index: dict[int, int],
+        in_degree: dict[int, int],
+        ready: set[int],
+    ) -> None:
+        ready.remove(current)
+        ordered.append(current)
+        code.append(step_code)
+        order_by_index[current] = len(ordered)
+        for dependent in dependents[current]:
+            in_degree[dependent] -= 1
+            if in_degree[dependent] == 0:
+                ready.add(dependent)
+
+    def search(
+        ordered: list[int],
+        code: list[_StepCode],
+        order_by_index: dict[int, int],
+        in_degree: dict[int, int],
+        ready: set[int],
+    ) -> int | None:
+        nonlocal best_code, best_order
+        if best_code is None:
+            strictly_better = True
+        else:
+            prefix_best = best_code[: len(code)]
+            if code > prefix_best:
+                return None
+            strictly_better = code < prefix_best
+
+        while ready:
+            step_code, groups = _next_ready_groups(
+                ready, nodes, content_keys, deps, dependents, order_by_index
+            )
+            pos = len(code)
+            if not strictly_better and best_code is not None:
+                if step_code > best_code[pos]:
+                    return None
+                if step_code < best_code[pos]:
+                    strictly_better = True
+
+            if len(groups) == 1:
+                advance(min(groups[0]), step_code, ordered, code, order_by_index, in_degree, ready)
+                continue
+
+            group_of = {node: gid for gid, group in enumerate(groups) for node in group}
+            parent = list(range(len(groups)))
+
+            def find(gid: int) -> int:
+                while parent[gid] != gid:
+                    parent[gid] = parent[parent[gid]]
+                    gid = parent[gid]
+                return gid
+
+            applied = 0
+            searched: list[int] = []
+            for gid, group in enumerate(groups):
+                while applied < len(automorphisms):
+                    sigma = automorphisms[applied]
+                    applied += 1
+                    if all(sigma[node] == node for node in ordered):
+                        for node, src_gid in group_of.items():
+                            dst_gid = group_of.get(sigma[node])
+                            if dst_gid is not None:
+                                r1, r2 = find(src_gid), find(dst_gid)
+                                if r1 != r2:
+                                    parent[r2] = r1
+                root = find(gid)
+                if any(find(done) == root for done in searched):
+                    continue
+
+                child_ordered = list(ordered)
+                child_code = list(code)
+                child_order_by_index = dict(order_by_index)
+                child_in_degree = dict(in_degree)
+                child_ready = set(ready)
+                advance(
+                    min(group),
+                    step_code,
+                    child_ordered,
+                    child_code,
+                    child_order_by_index,
+                    child_in_degree,
+                    child_ready,
+                )
+                jump = search(
+                    child_ordered,
+                    child_code,
+                    child_order_by_index,
+                    child_in_degree,
+                    child_ready,
+                )
+                searched.append(gid)
+                if jump is not None and jump < pos:
+                    return jump
+            return None
+
+        if best_code is None or best_order is None or strictly_better:
+            best_code = list(code)
+            best_order = list(ordered)
+            return None
+
+        lca = next(i for i in range(total) if ordered[i] != best_order[i])
+        automorphisms.append({best_order[i]: ordered[i] for i in range(total)})
+        return lca
+
+    initial_in_degree = {index: len(deps[index]) for index in nodes}
+    initial_ready = {index for index, degree in initial_in_degree.items() if degree == 0}
+    search([], [], {}, initial_in_degree, initial_ready)
+    return [] if best_order is None else best_order
 
 
 def order_linear_split_parts(
@@ -744,7 +874,6 @@ def order_linear_split_parts(
 
     inherited = _freeze_items(external_blockers, "external_blockers", str)
     bad_inherited = sorted({key for key in inherited if not _LINEAR_KEY.fullmatch(key)})
-    valid_inherited = {key for key in inherited if _LINEAR_KEY.fullmatch(key)}
     defects: list[SplitDefect] = [
         SplitDefect(
             "invalid-external-blocker",
@@ -754,24 +883,19 @@ def order_linear_split_parts(
         for key in bad_inherited
     ]
 
-    nodes = tuple(by_index)
     in_degree = {index: len(part_deps) for index, part_deps in deps.items()}
-    content_keys = {index: _canonical_part_key(part) for index, part in by_index.items()}
-    order_by_index: dict[int, int] = {}
-    ready = {index for index, degree in in_degree.items() if degree == 0}
-    ordered_indices: list[int] = []
+    ready = [index for index, degree in in_degree.items() if degree == 0]
+    visited = 0
     while ready:
-        current = _pick_next_ready_part(ready, nodes, content_keys, deps, dependents, order_by_index)
-        ready.remove(current)
-        ordered_indices.append(current)
-        order_by_index[current] = len(ordered_indices)
+        current = ready.pop()
+        visited += 1
         for dependent in dependents[current]:
             in_degree[dependent] -= 1
             if in_degree[dependent] == 0:
-                ready.add(dependent)
+                ready.append(dependent)
 
-    if len(ordered_indices) < len(by_index):
-        cycle_parts = set(by_index) - set(ordered_indices)
+    if visited < len(by_index):
+        cycle_parts = {index for index, degree in in_degree.items() if degree > 0}
         while True:
             pruned = {
                 index
@@ -792,7 +916,13 @@ def order_linear_split_parts(
     if defects:
         return (), (), tuple(defects)
 
+    nodes = tuple(by_index)
+    content_keys = {index: _canonical_part_key(part) for index, part in by_index.items()}
+    ordered_indices = _canonical_topological_order(nodes, content_keys, deps, dependents)
+    order_by_index = {index: order for order, index in enumerate(ordered_indices, 1)}
+
     part_id_by_index = {index: f"part-{order}" for index, order in order_by_index.items()}
+    inherited_set = set(inherited)
     ordered_parts: list[OrderedSplitPart] = []
     edges: list[NativeBlockerEdge] = []
     for index in ordered_indices:
@@ -801,7 +931,7 @@ def order_linear_split_parts(
         part = by_index[index]
         dep_indices = sorted(deps[index], key=order_by_index.__getitem__)
         blocked_by_parts = tuple(part_id_by_index[dep] for dep in dep_indices)
-        merged_external = tuple(sorted(valid_inherited | set(part.external_blockers)))
+        merged_external = tuple(sorted(inherited_set | set(part.external_blockers)))
         ordered_parts.append(
             OrderedSplitPart(
                 order=order,

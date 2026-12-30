@@ -2333,6 +2333,34 @@ Depends on: ABC-1 & part 3, and ABC-2
     assert edges_a == edges_b
 
 
+def _render_depends_lines(ordered: tuple[OrderedSplitPart, ...]) -> list[str]:
+    depends_lines: list[str] = []
+    for op in ordered:
+        child = LinearChildSpec(
+            order=op.order,
+            part_id=op.part_id,
+            source_part_index=op.part.source_part_index,
+            title=op.part.title,
+            body="",
+            risk="low",
+            estimate=op.part.estimate,
+            project_id=None,
+            team_id=None,
+            assignee_id=None,
+            target_branch=None,
+            blocked_by_parts=op.blocked_by_parts,
+            external_blockers=op.external_blockers,
+        )
+        body = render_linear_child_body(
+            child,
+            source_key="ENG-100",
+            goal=f"Deliver {op.part.title}.",
+            criteria=op.part.criteria,
+        )
+        depends_lines.append(next(line for line in body.splitlines() if line.startswith("Depends on:")))
+    return depends_lines
+
+
 def test_parsed_plan_with_duplicate_setup_blocks_orders_and_renders_identically():
     def run(ref: int) -> tuple[list[tuple[object, ...]], tuple[NativeBlockerEdge, ...], list[str]]:
         text = "## Proposed split\n" + "".join(
@@ -2343,31 +2371,7 @@ def test_parsed_plan_with_duplicate_setup_blocks_orders_and_renders_identically(
         assert parse_defects == ()
         ordered, edges, order_defects = order_linear_split_parts(raw, external_blockers=("OPS-1",))
         assert order_defects == ()
-        depends_lines: list[str] = []
-        for op in ordered:
-            child = LinearChildSpec(
-                order=op.order,
-                part_id=op.part_id,
-                source_part_index=op.part.source_part_index,
-                title=op.part.title,
-                body="",
-                risk="low",
-                estimate=op.part.estimate,
-                project_id=None,
-                team_id=None,
-                assignee_id=None,
-                target_branch=None,
-                blocked_by_parts=op.blocked_by_parts,
-                external_blockers=op.external_blockers,
-            )
-            body = render_linear_child_body(
-                child,
-                source_key="ENG-100",
-                goal=f"Deliver {op.part.title}.",
-                criteria=op.part.criteria,
-            )
-            depends_lines.append(next(line for line in body.splitlines() if line.startswith("Depends on:")))
-        return _ordered_signature(ordered), edges, depends_lines
+        return _ordered_signature(ordered), edges, _render_depends_lines(ordered)
 
     assert run(1) == run(2)
 
@@ -2423,6 +2427,100 @@ def test_order_breaks_linked_component_and_regular_bipartite_symmetry():
         assert defects == ()
         assert edges == bp_edges
         assert _ordered_signature(ordered) == bp_sig
+
+
+def test_order_breaks_deep_non_automorphic_symmetry_and_prunes_identical_components():
+    titles = ("Setup", "Setup", "Build", "Build", "Build", "Build", "Test", "Test", "Ship", "Ship")
+
+    def parse_and_render(
+        build_refs: tuple[str, ...],
+    ) -> tuple[list[tuple[object, ...]], tuple[NativeBlockerEdge, ...], list[str]]:
+        deps = (
+            "none",
+            "none",
+            *build_refs,
+            "part 3, part 5",
+            "part 4, part 6",
+            "part 3, part 6, part 7",
+            "part 4, part 5, part 8",
+        )
+        text = "## Proposed split\n" + "".join(
+            f"### {title}\n- ac-1: Validate {title}\nEstimate: 10\nDepends on: {dep}\n"
+            for title, dep in zip(titles, deps)
+        )
+        raw, parse_defects = parse_linear_split_parts(text)
+        assert parse_defects == ()
+        ordered, edges, order_defects = order_linear_split_parts(raw, external_blockers=("OPS-1",))
+        assert order_defects == ()
+        return _ordered_signature(ordered), edges, _render_depends_lines(ordered)
+
+    first = parse_and_render(("part 1", "part 1", "part 2", "part 2"))
+    swapped = parse_and_render(("part 2", "part 2", "part 1", "part 1"))
+    assert first == swapped
+    assert first[2][7] == "Depends on: part-2, part-5, part-7, OPS-1"
+
+    ten_part = (
+        _raw_part(1, "Setup"),
+        _raw_part(2, "Setup"),
+        _raw_part(3, "Build", depends_on_parts=(1,)),
+        _raw_part(4, "Build", depends_on_parts=(1,)),
+        _raw_part(5, "Build", depends_on_parts=(2,)),
+        _raw_part(6, "Build", depends_on_parts=(2,)),
+        _raw_part(7, "Test", depends_on_parts=(3, 5)),
+        _raw_part(8, "Test", depends_on_parts=(4, 6)),
+        _raw_part(9, "Ship", depends_on_parts=(3, 6, 7)),
+        _raw_part(10, "Ship", depends_on_parts=(4, 5, 8)),
+    )
+    base_parts, base_edges, base_defects = order_linear_split_parts(ten_part, external_blockers=("OPS-1",))
+    assert base_defects == ()
+    base_sig = _ordered_signature(base_parts)
+    for perm in (
+        (1, 0, 2, 3, 4, 5, 6, 7, 8, 9),
+        (9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+        (1, 5, 9, 7, 3, 0, 4, 8, 6, 2),
+        (0, 1, 3, 2, 5, 4, 7, 6, 9, 8),
+    ):
+        ordered, edges, defects = order_linear_split_parts(
+            _permute_raw_parts(ten_part, perm, reverse_declarations=True),
+            external_blockers=("OPS-1",),
+        )
+        assert defects == ()
+        assert edges == base_edges
+        assert _ordered_signature(ordered) == base_sig
+
+    doubled = ten_part + tuple(
+        _raw_part(
+            part.source_part_index + 10,
+            part.title,
+            depends_on_parts=tuple(dep + 10 for dep in part.depends_on_parts),
+        )
+        for part in ten_part
+    )
+    dbl_parts, dbl_edges, dbl_defects = order_linear_split_parts(doubled)
+    assert dbl_defects == ()
+    dbl_sig = _ordered_signature(dbl_parts)
+    dbl_perm = (11, 10, 12, 13, 14, 15, 16, 17, 18, 19, 1, 0, 5, 4, 3, 2, 7, 6, 9, 8)
+    dbl_ordered, dbl_perm_edges, dbl_perm_defects = order_linear_split_parts(_permute_raw_parts(doubled, dbl_perm))
+    assert dbl_perm_defects == ()
+    assert dbl_perm_edges == dbl_edges
+    assert _ordered_signature(dbl_ordered) == dbl_sig
+
+    pairs = tuple(
+        part
+        for idx in range(12)
+        for part in (
+            _raw_part(2 * idx + 1, "Setup"),
+            _raw_part(2 * idx + 2, "Build", depends_on_parts=(2 * idx + 1,)),
+        )
+    )
+    pair_parts, pair_edges, pair_defects = order_linear_split_parts(pairs)
+    assert pair_defects == ()
+    rev_parts, rev_edges, rev_defects = order_linear_split_parts(
+        _permute_raw_parts(pairs, tuple(reversed(range(len(pairs)))))
+    )
+    assert rev_defects == ()
+    assert rev_edges == pair_edges
+    assert _ordered_signature(rev_parts) == _ordered_signature(pair_parts)
 
 
 def test_native_blocker_edges_are_exact():
