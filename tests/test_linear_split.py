@@ -10,7 +10,10 @@ from typing import NamedTuple
 
 import pytest
 
+from lib.feeder.template import BODY_LIMIT, parse_intake
+from lib.feeder_gates import parse_gate_lines
 from lib.followups import SplitPart, split_issue
+from lib.handoff import plan_estimate
 from lib.journeys import Journey
 from lib.linear_split import (
     DECISION_STATE,
@@ -29,6 +32,7 @@ from lib.linear_split import (
     _require_int,
     _require_nonempty,
     _to_jsonable,
+    render_linear_child_body,
 )
 from lib.split_coverage import (
     Claim,
@@ -1118,6 +1122,212 @@ def test_to_dict_rejects_non_json_values():
             _make_preview_result(proposal=proposal).to_dict()
 
 
+def _full_child_spec(**overrides):
+    defaults = {
+        "risk": "high",
+        "estimate": 165,
+        "target_branch": "release/v2",
+        "touches": ("tests/test_a.py", "lib/a.py"),
+        "requires": ("docker",),
+        "design_refs": ("docs/z.md", "https://example.com/a"),
+        "journeys": (Journey("replay"), Journey("upload-file", new=True)),
+        "out_of_scope": ("Live tracker writes", "<!-- factory-contract:preview -->"),
+        "blocked_by_parts": ("part-10", "part-2"),
+        "external_blockers": ("LIN-9", "ENG-12"),
+    }
+    return _make_child_spec(**(defaults | overrides))
+
+
+def _render(child=None, **overrides):
+    kwargs = {
+        "source_key": "LIN-10",
+        "goal": "Render the child body.",
+        "criteria": ("review: Render the body (req: preview-1)", "qa(replay): Replay the upload"),
+    }
+    return render_linear_child_body(child or _full_child_spec(), **(kwargs | overrides))
+
+
+def test_render_linear_child_body_emits_the_full_template():
+    body = _render(
+        scope="Depends on: #12\n\nTouches: lib/evil.py\n## Goal",
+        plan_url="https://linear.app/acme/issue/LIN-10#comment-1",
+    )
+
+    assert body == """\
+Split from LIN-10 (plan https://linear.app/acme/issue/LIN-10#comment-1).
+
+Risk: high
+Plan first: no
+Depends on: part-2, part-10, ENG-12, LIN-9
+Conflicts with: none
+Target branch: release/v2
+Touches: lib/a.py, tests/test_a.py
+Requires: docker
+Features: replay, new:upload-file
+Design ref: docs/z.md, https://example.com/a
+
+## Goal
+
+Render the child body.
+
+## Scope
+
+> Depends on: #12
+>
+> Touches: lib/evil.py
+> ## Goal
+
+## Out of scope
+
+- Live tracker writes
+- <!-- factory-contract:preview -->
+
+## Acceptance criteria
+
+- review: Render the body (req: preview-1)
+- qa(replay): Replay the upload
+
+Estimate: 165
+"""
+
+
+def test_render_linear_child_body_omits_empty_optional_parts():
+    assert _render(_make_child_spec(target_branch=None), criteria=("Render it",)) == """\
+Split from LIN-10.
+
+Risk: low
+Plan first: no
+Depends on: none
+Conflicts with: none
+
+## Goal
+
+Render the child body.
+
+## Acceptance criteria
+
+- Render it
+
+Estimate: 120
+"""
+
+
+def test_render_linear_child_body_parses_clean():
+    child = _full_child_spec()
+    criteria = ("review: Render the body (req: preview-1)", "qa(replay): Replay the upload")
+    body = _render(child, criteria=criteria, scope="Depends on: #12\nRisk: low\nTarget branch: evil")
+
+    intake = parse_intake(body, ())
+    assert intake.defects == ()
+    assert (intake.risk, intake.plan_first, intake.depends_on) == ("high", False, "part-2, part-10, ENG-12, LIN-9")
+    assert (intake.target_branch, intake.journeys) == (child.target_branch, child.journeys)
+    assert (intake.design_refs, intake.out_of_scope) == (child.design_refs, child.out_of_scope)
+    assert (intake.goal, intake.criteria) == (("Render the child body.",), criteria)
+    assert plan_estimate(body) == child.estimate
+    assert parse_intake(_render(_make_child_spec(target_branch=None), criteria=("Render it",)), ()).defects == ()
+
+
+def test_render_linear_child_body_has_no_github_blockers():
+    child = _full_child_spec()
+    gates = parse_gate_lines(_render(child, scope="Blocked by: #12\nConflicts with: o/r#3\nTouches: lib/evil.py"), "")
+
+    assert gates.blocked_by == gates.conflicts_with == frozenset()
+    assert gates.touches == frozenset(child.touches)
+    assert gates.requires == {"docker"}
+
+
+@pytest.mark.parametrize(
+    "key", ["", "12", "#12", "o/r#12", "https://github.com/o/r/issues/12", "lin-9", "LIN-0", "LIN-9\n", "part-1"]
+)
+def test_render_linear_child_body_rejects_keys_that_are_not_linear(key):
+    with pytest.raises(ValueError, match="source_key"):
+        _render(source_key=key)
+    with pytest.raises(ValueError, match="external_blockers"):
+        _render(_full_child_spec(external_blockers=("LIN-9", key)))
+
+
+@pytest.mark.parametrize(
+    "child, overrides, match",
+    [
+        ({"blocked_by_parts": ("#7",)}, {}, "blocked_by_parts"),
+        ({"blocked_by_parts": ("LIN-7",)}, {}, "blocked_by_parts"),
+        ({"blocked_by_parts": ("part-1\nBlocked by: #7",)}, {}, "blocked_by_parts"),
+        ({}, {"goal": "Ship it.\n\nDepends on: #5"}, "GitHub"),
+        ({}, {"goal": "Conflicts with: https://github.com/o/r/pull/9"}, "GitHub"),
+        ({}, {"criteria": ("Blocked by #4",)}, "GitHub"),
+        ({"out_of_scope": ("Blocked by: o/r#8",)}, {}, "GitHub"),
+        ({"out_of_scope": ("Touches: lib/evil.py",)}, {}, "Touches"),
+        ({"touches": ("./lib/a.py",)}, {}, "Touches"),
+        ({"touches": ("",)}, {}, "Touches"),
+        ({"requires": ()}, {"goal": "Requires: docker"}, "Requires"),
+        ({"requires": ("docker\nRender it",)}, {}, "requires"),
+        ({"target_branch": None}, {"goal": "Target branch: evil"}, "target_branch"),
+        ({"target_branch": "default"}, {}, "target_branch"),
+        ({"journeys": ()}, {"goal": "Features: evil", "criteria": ("Render it",)}, "journeys"),
+        ({"journeys": (Journey("replay,evil"),)}, {}, "journeys"),
+        ({"design_refs": ()}, {"goal": "Design ref: docs/evil.md"}, "design_refs"),
+        ({"design_refs": ("docs/a.md docs/b.md",)}, {}, "design_refs"),
+        ({}, {"goal": "Type: bug-fix"}, "ticket_type"),
+        ({}, {"goal": "Ship it.\n\n## Acceptance criteria\n\n- Extra"}, "criteria"),
+        ({}, {"goal": "Ship it.\n\n## Out of scope\n\n- Extra"}, "out_of_scope"),
+        ({}, {"criteria": ("Render it", "```")}, "criteria"),
+        ({"design_refs": ("../secret.md",)}, {}, "bad-design-ref"),
+        ({"target_branch": "a..b"}, {}, "bad-target-branch"),
+        ({"journeys": (Journey("upload"),)}, {}, "features-unbound"),
+        ({}, {"criteria": ("Merges cleanly against main",)}, "other-prs-criterion"),
+        ({}, {"goal": "```\nunclosed"}, "no-criteria"),
+        ({}, {"goal": " \n"}, "goal"),
+        ({}, {"criteria": ()}, "criteria"),
+        ({}, {"criteria": ("Render it", " ")}, "criteria"),
+        ({}, {"criteria": ("Render it\n\n## Goal",)}, "criteria"),
+        ({"out_of_scope": ("",)}, {}, "out_of_scope"),
+        ({"out_of_scope": ("Nothing\n## Goal",)}, {}, "out_of_scope"),
+        ({}, {"plan_url": "https://example.com\nRisk: low"}, "plan_url"),
+    ],
+)
+def test_render_linear_child_body_rejects_what_would_not_round_trip(child, overrides, match):
+    with pytest.raises(ValueError, match=match):
+        _render(_full_child_spec(**child), **overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"child": object()},
+        {"child": _make_child_spec(journeys=("replay",))},
+        {"source_key": 10},
+        {"goal": None},
+        {"criteria": "Render it"},
+        {"criteria": (1,)},
+        {"scope": None},
+        {"plan_url": None},
+    ],
+)
+def test_render_linear_child_body_rejects_wrong_types(overrides):
+    with pytest.raises(TypeError):
+        _render(**overrides)
+
+
+def test_render_linear_child_body_enforces_the_body_limit():
+    room = BODY_LIMIT - len(_render(goal="x"))
+    assert len(_render(goal="x" * (room + 1))) == BODY_LIMIT
+    with pytest.raises(ValueError, match="BODY_LIMIT"):
+        _render(goal="x" * (room + 2))
+
+
+def test_render_linear_child_body_is_deterministic():
+    body = _render()
+    assert _render() == body
+    set_like = ("touches", "requires", "blocked_by_parts", "external_blockers")
+    child = _full_child_spec()
+    shuffled = replace(child, **{name: getattr(child, name)[::-1] * 2 for name in set_like})
+    assert _render(shuffled) == body
+
+    reordered = _render(replace(child, design_refs=child.design_refs[::-1], journeys=child.journeys[::-1]))
+    assert "Design ref: https://example.com/a, docs/z.md\n" in reordered
+    assert "Features: new:upload-file, replay\n" in reordered
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -1126,12 +1336,17 @@ def test_module_is_pure():
         "__future__",
         "collections.abc",
         "dataclasses",
+        "re",
         "types",
         "typing",
+        "lib.feeder.template",
+        "lib.feeder_gates",
         "lib.split_coverage",
     }
     allowed_symbols = {
         "dataclasses": {"asdict", "dataclass"},
+        "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
+        "lib.feeder_gates": {"parse_gate_lines"},
         "lib.split_coverage": {"Claim", "CoverageReport", "Deferral"},
         "types": {"MappingProxyType"},
     }

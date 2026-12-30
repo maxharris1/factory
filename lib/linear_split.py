@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
+from lib.feeder.template import BODY_LIMIT, parse_intake
+from lib.feeder_gates import parse_gate_lines
 from lib.split_coverage import Claim, CoverageReport, Deferral
 
 if TYPE_CHECKING:
@@ -20,6 +23,8 @@ AncestryKind = Literal["split", "followup"]
 _ANCESTRY_KINDS = frozenset(("split", "followup"))
 Risk = Literal["low", "high"]
 _RISKS = frozenset(("low", "high"))
+_LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
+_PART_ID = re.compile(r"part-[1-9][0-9]*")
 _T = TypeVar("_T")
 
 
@@ -37,6 +42,20 @@ def _require_nonempty(value: object, name: str) -> str:
     text = _require_str(value, name)
     if not text.strip():
         raise ValueError(f"{name} must be a non-empty string")
+    return text
+
+
+def _require_line(value: object, name: str) -> str:
+    text = _require_nonempty(value, name)
+    if text.splitlines() != [text]:
+        raise ValueError(f"{name} must be a single line, got {text!r}")
+    return text
+
+
+def _require_match(value: object, name: str, pattern: re.Pattern[str]) -> str:
+    text = _require_str(value, name)
+    if not pattern.fullmatch(text):
+        raise ValueError(f"{name} must match {pattern.pattern}, got {text!r}")
     return text
 
 
@@ -381,3 +400,86 @@ class LinearSplitPreviewResult:
         if self.coverage is not None:
             raw["coverage"]["ok"] = self.coverage.ok
         return _to_jsonable(raw)
+
+
+def _journey_token(journey: Journey) -> str:
+    journey_id, new = getattr(journey, "id", None), getattr(journey, "new", None)
+    if not isinstance(journey_id, str) or type(new) is not bool:
+        raise TypeError(f"journeys items must be Journey, got {type(journey).__name__}")
+    return f"new:{journey_id}" if new else journey_id
+
+
+def render_linear_child_body(
+    child: LinearChildSpec,
+    *,
+    source_key: str,
+    goal: str,
+    criteria: Sequence[str],
+    scope: str = "",
+    plan_url: str = "",
+) -> str:
+    if not isinstance(child, LinearChildSpec):
+        raise TypeError(f"child must be a LinearChildSpec, got {type(child).__name__}")
+    _require_match(source_key, "source_key", _LINEAR_KEY)
+    goal_text = "\n".join(_require_nonempty(goal, "goal").strip().splitlines())
+    scope_lines = _require_str(scope, "scope").strip().splitlines()
+    plan = f" (plan {_require_line(plan_url, 'plan_url')})" if _require_str(plan_url, "plan_url") else ""
+    criteria = _freeze_items(criteria, "criteria", str)
+    if not criteria:
+        raise ValueError("criteria must not be empty")
+    for name, items in (("criteria", criteria), ("out_of_scope", child.out_of_scope), ("requires", child.requires)):
+        for item in items:
+            _require_line(item, name)
+    parts = {_require_match(part, "blocked_by_parts", _PART_ID) for part in child.blocked_by_parts}
+    keys = {_require_match(key, "external_blockers", _LINEAR_KEY) for key in child.external_blockers}
+    blockers = (*sorted(parts, key=lambda part: (len(part), part)), *sorted(keys))
+    journeys = tuple(dict.fromkeys(map(_journey_token, child.journeys)))
+    design_refs = tuple(dict.fromkeys(child.design_refs))
+
+    header = [
+        f"Risk: {child.risk}",
+        "Plan first: no",
+        f"Depends on: {', '.join(blockers) or 'none'}",
+        "Conflicts with: none",
+    ]
+    if child.target_branch is not None:
+        header.append(f"Target branch: {child.target_branch}")
+    for label, values in (
+        ("Touches", sorted(set(child.touches))),
+        ("Requires", sorted(set(child.requires))),
+        ("Features", journeys),
+        ("Design ref", design_refs),
+    ):
+        if values:
+            header.append(f"{label}: {', '.join(values)}")
+    blocks = [f"Split from {source_key}{plan}.", "\n".join(header), "## Goal", goal_text]
+    if scope_lines:
+        blocks += ["## Scope", "\n".join(f"> {line}".rstrip() for line in scope_lines)]
+    if child.out_of_scope:
+        blocks += ["## Out of scope", "\n".join(f"- {item}" for item in child.out_of_scope)]
+    blocks += ["## Acceptance criteria", "\n".join(f"- {item}" for item in criteria), f"Estimate: {child.estimate}"]
+    body = "\n\n".join(blocks) + "\n"
+
+    if len(body) > BODY_LIMIT:
+        raise ValueError(f"body is {len(body)} characters, over BODY_LIMIT {BODY_LIMIT}")
+    gates = parse_gate_lines(body, "")
+    if gates.blocked_by or gates.conflicts_with:
+        raise ValueError("body names GitHub blockers; Linear blockers are native relations")
+    if gates.touches != frozenset(child.touches):
+        raise ValueError(f"body Touches {sorted(gates.touches)} differ from the spec's {sorted(set(child.touches))}")
+    if extra := gates.requires - {item.lower() for item in child.requires}:
+        raise ValueError(f"body Requires names {sorted(extra)}, which the spec does not")
+    intake = parse_intake(body, ())
+    if intake.defects:
+        raise ValueError("; ".join(f"{defect.code}: {defect.reason}" for defect in intake.defects))
+    for name, parsed, expected in (
+        ("ticket_type", intake.ticket_type, None),
+        ("target_branch", intake.target_branch, child.target_branch),
+        ("journeys", tuple(map(_journey_token, intake.journeys)), journeys),
+        ("design_refs", intake.design_refs, design_refs),
+        ("criteria count", len(intake.criteria) + len(intake.ops_criteria), len(criteria)),
+        ("out_of_scope count", len(intake.out_of_scope), len(child.out_of_scope)),
+    ):
+        if parsed != expected:
+            raise ValueError(f"body {name} parses as {parsed!r}, expected {expected!r}")
+    return body
