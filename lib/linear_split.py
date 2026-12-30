@@ -15,6 +15,7 @@ from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import github_refs, parse_gate_lines, unfenced_lines
 from lib.followups import (
     HEADING,
+    approved_design_refs,
     split_bounds,
     split_criteria,
     split_design_ref_field,
@@ -298,6 +299,33 @@ class LinearChildSpec:
             object.__setattr__(self, name, _freeze_items(getattr(self, name), name, str))
         object.__setattr__(self, "journeys", _freeze_tuple(self.journeys, "journeys"))
         object.__setattr__(self, "claims", _freeze_items(self.claims, "claims", Claim))
+
+
+@dataclass(frozen=True)
+class ParentConstraints:
+    """What every child inherits from the source issue and target, before its own part overrides anything."""
+
+    project_id: str | None
+    team_id: str | None
+    assignee_id: str | None
+    target_branch: str | None
+    risk: Risk
+    labels: tuple[str, ...] = ()
+    out_of_scope: tuple[str, ...] = ()
+    touches: tuple[str, ...] = ()
+    requires: tuple[str, ...] = ()
+    design_refs: tuple[str, ...] = ()
+    journeys: tuple[Journey, ...] = ()
+    goal: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in ("project_id", "team_id", "assignee_id", "target_branch"):
+            _optional_nonempty(getattr(self, name), name)
+        if _require_str(self.risk, "risk") not in _RISKS:
+            raise ValueError(f"risk must be one of {sorted(_RISKS)}, got {self.risk!r}")
+        for name in ("labels", "out_of_scope", "touches", "requires", "design_refs", "goal"):
+            object.__setattr__(self, name, _freeze_items(getattr(self, name), name, str))
+        object.__setattr__(self, "journeys", _freeze_tuple(self.journeys, "journeys"))
 
 
 @dataclass(frozen=True)
@@ -1303,3 +1331,33 @@ def split_depths(
         return None, (SplitDefect("ancestry-cycle", f"ancestry has a cycle, child to parent: {cycle}", field="ancestry"),)
     source_depth = depths[source_key]
     return (source_depth, source_depth + 1, limit), ()
+
+
+def parent_constraints(source: LinearIssueSnapshot, target: LinearSplitTarget) -> ParentConstraints:
+    """Read what every child inherits. An unstated risk is `high`; an unstated target branch is None."""
+    if not isinstance(source, LinearIssueSnapshot):
+        raise TypeError(f"source must be a LinearIssueSnapshot, got {type(source).__name__}")
+    if not isinstance(target, LinearSplitTarget):
+        raise TypeError(f"target must be a LinearSplitTarget, got {type(target).__name__}")
+    intake = parse_intake(source.description, source.labels)
+    gates = parse_gate_lines(source.description, "")
+    project_intake = target.project.intake
+    base_branches = {} if project_intake is None else project_intake.base_branches
+    exclusions = () if target.initiative is None else target.initiative.exclusions
+    labels: dict[str, str] = {}
+    for label in sorted(source.labels):
+        labels.setdefault(label.casefold(), label)
+    return ParentConstraints(
+        project_id=source.project_id,
+        team_id=source.team_id,
+        assignee_id=source.assignee_id,
+        target_branch=source.target_branch or intake.target_branch or base_branches.get(source.project_id),
+        risk="low" if intake.risk == "low" else "high",
+        labels=tuple(labels[key] for key in sorted(labels)),
+        out_of_scope=tuple(dict.fromkeys((*intake.out_of_scope, *(item.text for item in exclusions)))),
+        touches=tuple(sorted(gates.touches)),
+        requires=tuple(sorted(gates.requires)),
+        design_refs=approved_design_refs(intake.design_refs),
+        journeys=intake.journeys,
+        goal=intake.goal,
+    )
