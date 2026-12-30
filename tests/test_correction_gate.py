@@ -682,6 +682,58 @@ def test_ac2_bs_own_approval_counts_beside_as_history(on_b):
     assert decisions[C] == CorrectionDecision(C, (), SELECTED) and results.keys() == POLICIES.keys() and C not in waits
 
 
+def respelled(edge):
+    consumer, blocker = edge
+    return [(TWIN, blocker), (consumer, replace(blocker, repo="Org/Repo"))]
+
+
+def both_orders(items):
+    return [items, dict(reversed(items.items()))]
+
+
+OBJECTION = replace(ON_B, state="CHANGES_REQUESTED", submitted_at=NOW - 1)
+
+
+@pytest.mark.parametrize("edge,change", [
+    *(((C, blocker), {"reviews": replace(good.reviews, read=ReadEnvelope(read_at=NOW), reviews=(on, objection))})
+      for blocker, good, on, objection in (
+          (A, GOOD, ON_A, replace(OBJECTION, head_sha=PR.head_sha)), (B, GOOD_B, ON_B, OBJECTION),
+      )),
+    *(((C, blocker), {part: None}) for blocker in (A, B) for part in ("pull_request", "reviews", "checks")),
+])
+def test_ac2_conflicting_reads_of_a_paired_edge_hold_in_either_order(edge, change):
+    _, raw = evaluate_blocker_waits(GATED, OPEN, POLICIES, EVIDENCE, now=NOW)
+    good = EVIDENCE[edge]
+    current = replace(good, **change)
+    for twin in respelled(edge):
+        for named, other in ((current, good), (good, current)):
+            for evidence in both_orders(EVIDENCE | {edge: named, twin: other}):
+                kept, decisions = gate_results(raw, evidence=evidence)
+                refuses(
+                    (blocker_waits(GATED, OPEN, verified_review_heads=kept), kept, decisions), "correction-unverified",
+                )
+                refuses(gate(evidence=evidence), "correction-unverified")
+
+
+@pytest.mark.parametrize("edge", [(C, A), (C, B)])
+def test_ac2_agreeing_reads_of_a_paired_edge_still_release(edge):
+    good = EVIDENCE[edge]
+    later = replace(good, reviews=replace(good.reviews, read=ReadEnvelope(read_at=NOW)))
+    for twin in respelled(edge):
+        for evidence in both_orders(EVIDENCE | {twin: later}):
+            for waits, _, decisions in (gate(evidence=evidence), gate_raw(evidence)):
+                assert decisions[C] == CorrectionDecision(C, (), SELECTED) and C not in waits
+
+
+def test_ac2_a_second_spelling_never_hides_an_inherited_approval():
+    done = _all_done(GATED)
+    for twin in respelled((C, B)):
+        for policies in both_orders(POLICIES | {(C, B): POLICY, twin: POLICY_B}):
+            refuses(gate(policies=policies, statuses=done), INHERITED)
+        for evidence in both_orders(reviewed((EARLIER, ON_A), (EARLIER,)) | {twin: replace(GOOD_B, reviews=None)}):
+            refuses(gate(evidence=evidence, statuses=done), INHERITED)
+
+
 def test_ac2_selects_only_corrected_bytes():
     selected = gate()[2][C].selected
     assert selected == SELECTED and selected.human_reconciliation is True

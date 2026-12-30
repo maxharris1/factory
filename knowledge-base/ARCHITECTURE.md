@@ -290,7 +290,8 @@ The correction must pass at least the original's required checks on the same bas
 The original's approval never counts for it, even one given on the commit that is now the
 correction's head, nor does one for a ticket on another tracker: either attempt holds the
 consumer like an invalid relationship. A result does not carry its reviews, so both
-results must follow again from the evidence supplied with them.
+results must follow again from the evidence supplied with them. When the evidence holds
+several reads of one pair under different spellings of a ref, every read must prove it.
 The declared files must cover every prepared path and equal a complete diff read at the
 correction's head and base. A missing diff leaves the pair unproven and a different one
 makes it stale. Passing selects only the correction's head, artifact and files. It makes

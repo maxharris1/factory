@@ -337,6 +337,11 @@ def _by_edge(items: Mapping[Edge, _T]) -> dict[Edge, _T]:
     return {_canon_edge(edge): item for edge, item in items.items()}
 
 
+def _at_edge(items: Mapping[Edge, _T], edge: Edge) -> list[_T]:
+    """Every item for the edge. Two spellings of one ref can each hold one, and neither replaces the other."""
+    return [item for named, item in items.items() if _canon_edge(named) == edge]
+
+
 def _exact_policy(
     result: VerifiedDependencyResult | None, blocker: Ref, pairing: CorrectionPairing,
 ) -> VerifiedDependencyPolicy | None:
@@ -373,11 +378,10 @@ def _pair_proves(pairing: CorrectionPairing, results: Mapping[Edge, VerifiedDepe
     )
 
 
-def _names_other_side_or_tracker(pairing: CorrectionPairing, policies: Mapping[Edge, VerifiedDependencyPolicy]) -> bool:
+def _names_other_side_or_tracker(
+    pairing: CorrectionPairing, source: VerifiedDependencyPolicy, correction: VerifiedDependencyPolicy,
+) -> bool:
     sides = pairing.prepared.source, pairing.prepared.correction
-    source, correction = (
-        policies.get((pairing.consumer, side), VerifiedDependencyPolicy(side)) for side in sides
-    )
     for policy, own in zip((source, correction), sides, strict=True):
         named = _canon_ref(policy.dependency) or policy.dependency
         if named != own and (named in sides or named.tracker != own.tracker):
@@ -430,19 +434,20 @@ def _proved_edges(
     evidence: Mapping[Edge, VerifiedDependencyEvidence],
     now: float | None,
 ) -> set[Edge]:
-    """The paired edges whose result the evidence still gives once the source's approvals are removed."""
+    """The paired edges whose result every read still gives once the source's approvals are removed."""
     if now is None:
         return set()
-    own = _by_edge(_without_source_approvals(pairings, evidence))
+    own = _without_source_approvals(pairings, evidence)
     paired = {
         (pairing.consumer, side) for pairing in filter(_has_refs, _canon_pairings(pairings))
         for side in (pairing.prepared.source, pairing.prepared.correction)
     }
     return {
         edge for edge, result in results.items()
-        if edge in paired and edge in own and isinstance(result, VerifiedDependencyResult)
+        if edge in paired and isinstance(result, VerifiedDependencyResult)
         and result.satisfied is True and result.verified_policy is not None
-        and evaluate_verified_dependency(result.verified_policy, own[edge], now=now) == result
+        and (reads := _at_edge(own, edge))
+        and all(evaluate_verified_dependency(result.verified_policy, read, now=now) == result for read in reads)
     }
 
 
@@ -468,17 +473,21 @@ def _inherited_approval(
     other_tracker = any(
         edge not in (source, correction) and _same_repo_and_key(edge[0], consumer)
         and (_same_repo_and_key(edge[1], prepared.source) or _same_repo_and_key(edge[1], prepared.correction))
-        for edge in approved
+        for edge in map(_canon_edge, approved)
     )
-    proof = evidence.get(correction)
-    reviews = proof.reviews.reviews if proof is not None and proof.reviews is not None else ()
     source_reviews = _source_reviews(pairing, evidence)
     return (
-        other_tracker or any(_names_other_side_or_tracker(pairing, items) for items in (approved, policies))
+        other_tracker or any(
+            _names_other_side_or_tracker(pairing, on_source, on_correction)
+            for items in (approved, policies)
+            for on_source in _at_edge(items, source) or [VerifiedDependencyPolicy(prepared.source)]
+            for on_correction in _at_edge(items, correction) or [VerifiedDependencyPolicy(prepared.correction)]
+        )
         or correction not in proved and any(
             review.trusted is True and review.state == "APPROVED"
             and (review.head_sha == prepared.source_head_sha or _review_key(review) in source_reviews)
-            for review in reviews
+            for proof in _at_edge(evidence, correction) if proof.reviews is not None
+            for review in proof.reviews.reviews
         )
     )
 
@@ -513,11 +522,11 @@ def _gate_results(
     )
     decisions = dict(report.decisions)
     if enabled is True:
-        edges = _by_edge(results), _by_edge(policies), _by_edge(evidence)
-        proved = _proved_edges(pairings, edges[0], evidence, now)
+        by_edge = _by_edge(results)
+        proved = _proved_edges(pairings, by_edge, evidence, now)
         inheriting = {
             pairing.consumer for pairing in _canon_pairings(pairings)
-            if _has_refs(pairing) and _inherited_approval(pairing, *edges, proved)
+            if _has_refs(pairing) and _inherited_approval(pairing, results, policies, evidence, proved)
         }
         for ref, decision in report.decisions.items():
             if (_canon_ref(ref) or ref) in inheriting:
@@ -527,7 +536,7 @@ def _gate_results(
                 correction = pairing.prepared.correction
                 sides = {(pairing.consumer, side) for side in (pairing.prepared.source, correction)}
                 reason = _diff_reason(pairing, correction_diffs)
-                if reason is None and not (sides <= proved and _pair_proves(pairing, edges[0])):
+                if reason is None and not (sides <= proved and _pair_proves(pairing, by_edge)):
                     reason = "correction-unverified"
                 decisions[ref] = CorrectionDecision(ref, (), SelectedCorrection(
                     correction, correction.repo, pairing.correction_head_sha, pairing.prepared.base_sha,
