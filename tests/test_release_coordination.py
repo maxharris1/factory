@@ -234,6 +234,7 @@ NATIVE_CASES = [
         with_receipt("linear", linear_project="other-project-sentinel"),
         project=replace(LINEAR.project, intake=Intake(linear_state="Todo")),
     ), ("wrong-linear-project",)),
+    *(("linear", with_receipt("linear", linear_id=blank), ("missing-linear-id",)) for blank in (None, "", " \t")),
     ("linear", with_receipt("linear", branch=None), ("invalid-branch",)),
     ("linear", with_receipt("linear", branch="sent-99-other"), ("invalid-branch",)),
     ("github", with_receipt("github", tracker="linear"), ("tracker-mismatch",)),
@@ -300,6 +301,22 @@ def test_mutually_blocked_sides_keep_their_own_reasons():
     alone = preview(linear=linear, statuses=statuses).linear
     assert alone.reasons == ("blocker-open",)
     assert preview(linear=linear, github=github, statuses=statuses).linear == alone
+
+
+def test_linear_relation_to_the_shared_blocker_is_one_wait():
+    related = with_receipt("linear", blocked_by=((BLOCKER.key, "started"),))
+    shown = preview(linear=related)
+    assert (shown.linear.status, shown.linear.reasons) == ("ready", ())
+    assert shown.github == preview().github
+    for statuses in (STATUSES, {}):
+        unpinned = preview(linear=replace(related, **NO_PIN), statuses=statuses).linear
+        assert unpinned.reasons == preview(linear=replace(LINEAR, **NO_PIN), statuses=statuses).linear.reasons
+
+    other = with_receipt("linear", blocked_by=((BLOCKER.key, "started"), ("TEAM-8", "started")))
+    other_ref = Ref("linear", LINEAR_REPO, "TEAM-8")
+    assert preview(linear=other).linear.reasons == ("blocker-unreadable",)
+    for progress, reasons in ((Progress.OPEN, ("blocker-open",)), (Progress.DONE, ())):
+        assert preview(linear=other, statuses={**STATUSES, other_ref: RefStatus(progress)}).linear.reasons == reasons
 
 
 def test_shared_repo_github_branch_names_its_factory():

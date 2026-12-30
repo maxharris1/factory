@@ -29,7 +29,8 @@ BlockerReasonCode = Literal[
 ]
 NativeRuleReasonCode = Literal[
     "coordination-unauthorized", "tracker-mismatch", "repo-mismatch", "invalid-ticket-key", "intake-disabled",
-    "untrusted-actor", "missing-intake-label", "wrong-linear-project", "disallowed-assignee", "invalid-branch",
+    "untrusted-actor", "missing-intake-label", "wrong-linear-project", "disallowed-assignee", "missing-linear-id",
+    "invalid-branch",
 ]
 PreviewReasonCode = CoordinationReasonCode | DependencyReasonCode | BlockerReasonCode | NativeRuleReasonCode
 PREVIEW_REASON_CODES = frozenset(code for codes in get_args(PreviewReasonCode) for code in get_args(codes))
@@ -174,7 +175,12 @@ def _preview_side(
 ) -> SidePreview:
     key = (side.consumer, blocker)
     lines = gate_lines(side.receipt)
-    lines = replace(lines, blocked_by=lines.blocked_by | {blocker})
+    # A Linear relation names its blocker by identifier alone, so gate_lines files it under the consumer's repo.
+    others = {
+        ref for ref in lines.blocked_by
+        if not (ref.tracker == blocker.tracker == "linear" and ref.key == blocker.key)
+    }
+    lines = replace(lines, blocked_by=frozenset({*others, blocker}))
     waits, pins = evaluate_blocker_waits(
         {side.consumer: lines}, statuses,
         {} if side.policy is None else {key: side.policy},
@@ -224,6 +230,8 @@ def _native_rule_reasons(side: ReleaseSide) -> Iterator[NativeRuleReasonCode]:
             yield "intake-disabled"
         if receipt.linear_project not in project.linear_project_ids:
             yield "wrong-linear-project"
+        if not (receipt.linear_id or "").strip():
+            yield "missing-linear-id"
         branch_ok = validate_linear_branch(receipt.branch, issue_key=receipt.key) is None
     else:
         label = github_intake_label(project, side.tickets)
