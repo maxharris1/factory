@@ -22,6 +22,8 @@ Reads:
   each, who moved it there: the actor of the latest history entry whose
   toState is that state, or the creator when the issue was created in that
   state;
+* linear_split_source and linear_team_scope: one issue and its plan comment as
+  split snapshots, and the state and label ids an issue in one team can use;
 * tree_paths: every file path at a commit, or under one folder of it
   (one recursive `git/trees` read of `<sha>` or `<sha>:<folder>`), and
   whether GitHub truncated it, to find the verify skill (#1029);
@@ -79,6 +81,7 @@ from lib.github_actions import (
     _repo_path,
     _status,
 )
+from lib.linear_split import LinearIssueSnapshot, LinearPlanSnapshot
 from lib.outbound import mask
 from lib.update_check import StackUnbounded
 
@@ -95,7 +98,7 @@ _RELATION_FIELDS = (
     "{ nodes { type issue { identifier state { type } } } pageInfo { hasNextPage endCursor } }"
 )
 LINEAR_RELATIONS_QUERY = (
-    "query($issue: String!, $after: String) { issue(id: $issue) { "
+    "query($issue: String!, $after: String) { issue(id: $issue) { id "
     f"inverseRelations(first: {LINEAR_RELATIONS_PAGE}, after: $after) {_RELATION_FIELDS} }} }}"
 )
 LINEAR_HISTORY_PAGE = 50
@@ -127,6 +130,23 @@ LINEAR_ASSIGNED_INTAKE_QUERY = (
     "assignee: { id: { in: $assignees } } }) "
     f"{_LINEAR_INTAKE_SELECTION} }}"
 )
+LINEAR_SPLIT_SOURCE_QUERY = (
+    "query($issue: String!, $comment: String!) { issue(id: $issue) { "
+    "id identifier title description url gitBranchName: branchName updatedAt "
+    "project { id } team { id key } assignee { id } state { name type } "
+    "labels(first: 50) { nodes { name } pageInfo { hasNextPage } } "
+    f"inverseRelations(first: {LINEAR_RELATIONS_PAGE}) {_RELATION_FIELDS} }} "
+    "comment(id: $comment) { id body createdAt editedAt url user { id } issue { id } } }"
+)
+# Linear types a team argument as String and a team filter as ID, so the same
+# id is sent as two variables.
+LINEAR_TEAM_SCOPE_QUERY = (
+    "query($team: String!, $labelTeam: ID!) { team(id: $team) { "
+    "id states(first: 100) { nodes { id name type } pageInfo { hasNextPage } } } "
+    "issueLabels(first: 250, filter: { or: [{ team: { id: { eq: $labelTeam } } }, { team: { null: true } }] }) "
+    "{ nodes { id name isGroup team { id } } pageInfo { hasNextPage } } }"
+)
+_LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 # One aliased read per blocker repo per poll (#156), cached like the poller's
 # reads, so a long chain costs one GraphQL call per repo, not one per ticket.
 REF_STATUS_CACHE = "60s"
@@ -833,6 +853,89 @@ def _linear_blockers(relations: Sequence[object]) -> tuple[tuple[str, str | None
     return tuple(found)
 
 
+def _linear_object(node: Mapping[str, Any], key: str) -> dict[str, Any]:
+    value = node.get(key)
+    if not isinstance(value, dict):
+        raise GitHubAdapterError(f"Linear {key} is not an object")
+    return value
+
+
+def _linear_string(node: Mapping[str, Any], key: str) -> str:
+    value = node.get(key)
+    if not isinstance(value, str) or not value:
+        raise GitHubAdapterError(f"Linear {key} is not readable")
+    return value
+
+
+def _linear_is_null(node: Mapping[str, Any], key: str) -> bool:
+    if key not in node:
+        raise GitHubAdapterError(f"Linear {key} is missing")
+    return node[key] is None
+
+
+def _linear_optional_string(node: Mapping[str, Any], key: str) -> str | None:
+    return None if _linear_is_null(node, key) else _linear_string(node, key)
+
+
+def _linear_page(node: Mapping[str, Any], key: str) -> tuple[list[dict[str, Any]], bool]:
+    """The connection's nodes, and whether it has a next page."""
+    connection = _linear_object(node, key)
+    nodes = connection.get("nodes")
+    more = _linear_object(connection, "pageInfo").get("hasNextPage")
+    if not isinstance(nodes, list) or not all(isinstance(entry, dict) for entry in nodes) or not isinstance(more, bool):
+        raise GitHubAdapterError(f"Linear {key} is not readable")
+    return nodes, more
+
+
+def _linear_whole_page(node: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
+    nodes, more = _linear_page(node, key)
+    if more:
+        raise GitHubAdapterError(f"Linear {key} has over one page")
+    return nodes
+
+
+def _linear_blocker_keys(relations: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    """Each blocking issue's key once; an unreadable type or key fails."""
+    keys: dict[str, None] = {}
+    for relation in relations:
+        if _linear_string(relation, "type") != "blocks":
+            continue
+        key = _linear_string(_linear_object(relation, "issue"), "identifier")
+        if not _LINEAR_KEY.fullmatch(key):
+            raise GitHubAdapterError("Linear blocks relation is not readable")
+        keys[key] = None
+    return tuple(keys)
+
+
+@dataclass(frozen=True)
+class LinearTeamScope:
+    """The workflow states and labels an issue in one team can use.
+
+    Names match exactly. A missing or duplicate name raises GitHubAdapterError.
+    """
+
+    team_id: str
+    states: tuple[tuple[str, str, str], ...]
+    labels: tuple[tuple[str, str], ...]
+
+    def state(self, name: str) -> tuple[str, str]:
+        """The named workflow state's (id, type)."""
+        found = [(state_id, kind) for known, state_id, kind in self.states if known == name]
+        if len(found) != 1:
+            raise GitHubAdapterError(f"Linear team has {len(found)} workflow states named {name!r}")
+        return found[0]
+
+    def label_ids(self, names: Sequence[str]) -> tuple[str, ...]:
+        """The id of each named label, in the order given."""
+        ids: list[str] = []
+        for name in names:
+            found = [label_id for known, label_id in self.labels if known == name]
+            if len(found) != 1:
+                raise GitHubAdapterError(f"Linear team has {len(found)} labels named {name!r}")
+            ids.append(found[0])
+        return tuple(ids)
+
+
 _Held = TypeVar("_Held", bound=tuple)
 
 
@@ -1143,11 +1246,16 @@ class LinearIntakeClient:
                     self._histories.popitem(last=False)
         return actor if latest is not None else (node.get("creator") or {}).get("id")
 
-    def _relations(self, issue_id: str, node: dict[str, Any]) -> list[object]:
-        """Every inverse relation of the issue: the intake page, then the rest."""
+    def _relations(self, issue_id: str, node: dict[str, Any], *, strict: bool = False) -> list[Any]:
+        """Every inverse relation of the issue: the intake page, then the rest.
+        A strict read fails on a page that is malformed or another issue's."""
         connection = node.get("inverseRelations") or {}
-        found: list[object] = []
+        found: list[Any] = []
         for _ in range(LINEAR_RELATIONS_MAX_PAGES):
+            if strict:
+                if node.get("id") != issue_id:
+                    raise GitHubAdapterError("Linear returned another issue's relations")
+                _linear_page(node, "inverseRelations")
             if not isinstance(connection, dict):
                 raise GitHubAdapterError("Linear relations is not an object")
             found.extend(connection.get("nodes") or [])
@@ -1158,9 +1266,86 @@ class LinearIntakeClient:
             if not isinstance(cursor, str) or not cursor:
                 raise GitHubAdapterError("Linear relations have a next page but no endCursor")
             data = self._request(LINEAR_RELATIONS_QUERY, {"issue": issue_id, "after": cursor})
-            connection = (data.get("issue") or {}).get("inverseRelations")
+            node = _linear_object(data, "issue") if strict else data.get("issue") or {}
+            connection = node.get("inverseRelations")
         raise GitHubAdapterError(
             f"Linear relations have over {LINEAR_RELATIONS_MAX_PAGES} pages; not fed"
+        )
+
+    def linear_split_source(
+        self, issue_id: str, plan_comment_id: str,
+    ) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot]:
+        data = self._request(LINEAR_SPLIT_SOURCE_QUERY, {"issue": issue_id, "comment": plan_comment_id})
+        issue = _linear_object(data, "issue")
+        comment = _linear_object(data, "comment")
+        if issue.get("id") != issue_id:
+            raise GitHubAdapterError("Linear returned a different issue")
+        if comment.get("id") != plan_comment_id or _linear_object(comment, "issue").get("id") != issue_id:
+            raise GitHubAdapterError("Linear returned a different plan comment")
+        team = _linear_object(issue, "team")
+        team_key = _linear_string(team, "key")
+        identifier = _linear_string(issue, "identifier")
+        if not _LINEAR_KEY.fullmatch(identifier) or identifier.rpartition("-")[0] != team_key:
+            raise GitHubAdapterError("Linear issue identifier does not match its team")
+        project_id = _linear_string(_linear_object(issue, "project"), "id")
+        repo = self.repo_for_project.get(project_id)
+        if repo is None:
+            raise GitHubAdapterError("Linear issue project belongs to no configured repo")
+        assignee = None if _linear_is_null(issue, "assignee") else _linear_object(issue, "assignee")
+        state = _linear_object(issue, "state")
+        # The issue's own head branch, not the base its children target, so the
+        # snapshot's target_branch stays unset.
+        _linear_optional_string(issue, "gitBranchName")
+        return (
+            LinearIssueSnapshot(
+                repo=repo,
+                issue_id=issue_id,
+                identifier=identifier,
+                title=_linear_string(issue, "title"),
+                description=_linear_optional_string(issue, "description") or "",
+                updated_at=_linear_string(issue, "updatedAt"),
+                project_id=project_id,
+                team_id=_linear_string(team, "id"),
+                team_key=team_key,
+                assignee_id=None if assignee is None else _linear_string(assignee, "id"),
+                labels=tuple(_linear_string(label, "name") for label in _linear_whole_page(issue, "labels")),
+                state_name=_linear_string(state, "name"),
+                state_type=_linear_string(state, "type"),
+                url=_linear_string(issue, "url"),
+                blocked_by=_linear_blocker_keys(self._relations(issue_id, issue, strict=True)),
+            ),
+            LinearPlanSnapshot(
+                comment_id=plan_comment_id,
+                plan_text=_linear_string(comment, "body"),
+                author=_linear_string(_linear_object(comment, "user"), "id"),
+                created_at=_linear_string(comment, "createdAt"),
+                edited_at=_linear_optional_string(comment, "editedAt"),
+                plan_url=_linear_string(comment, "url"),
+            ),
+        )
+
+    def linear_team_scope(self, team_id: str) -> LinearTeamScope:
+        """The team's workflow states, and its own and the workspace's labels."""
+        data = self._request(LINEAR_TEAM_SCOPE_QUERY, {"team": team_id, "labelTeam": team_id})
+        team = _linear_object(data, "team")
+        if team.get("id") != team_id:
+            raise GitHubAdapterError("Linear returned a different team")
+        labels: list[tuple[str, str]] = []
+        for label in _linear_whole_page(data, "issueLabels"):
+            if not _linear_is_null(label, "team") and _linear_object(label, "team").get("id") != team_id:
+                raise GitHubAdapterError("Linear returned a label from another team")
+            is_group = label.get("isGroup")
+            if not isinstance(is_group, bool):
+                raise GitHubAdapterError("Linear label isGroup is not readable")
+            if not is_group:
+                labels.append((_linear_string(label, "name"), _linear_string(label, "id")))
+        return LinearTeamScope(
+            team_id=team_id,
+            states=tuple(
+                (_linear_string(state, "name"), _linear_string(state, "id"), _linear_string(state, "type"))
+                for state in _linear_whole_page(team, "states")
+            ),
+            labels=tuple(labels),
         )
 
     def linear_comments(self, issue_id: str) -> list[Comment]:
