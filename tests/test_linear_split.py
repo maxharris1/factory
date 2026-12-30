@@ -1237,6 +1237,28 @@ def test_render_linear_child_body_has_no_github_blockers():
 
 
 @pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("./[slug].tsx", "./[slug].tsx"),
+        ("./*.py", "./*.py"),
+        ("lib/a.py, _private/b.py", "./_private/b.py, lib/a.py"),
+        ("app/[slug]:12", "app/[slug]:1"),
+        ("lib/**:3", "lib/**:1"),
+        ("./[slug]/[id]:12", "./[slug]/[id]:1"),
+        ("lib/b).py, lib/a(.py", "lib/b).py, lib/a(.py"),
+        ("lib/a.py:1:2", "lib/a.py:1:1"),
+        ("./lib/a.py:12, app/[slug]/page.tsx, lib/", "app/[slug]/page.tsx, lib/, lib/a.py"),
+    ],
+)
+def test_render_linear_child_body_keeps_every_parsed_parent_path(line, expected):
+    paths = parse_gate_lines(f"Touches: {line}", "").touches
+    body = _render(_make_child_spec(touches=tuple(paths)), criteria=("Render it",))
+
+    assert f"\nTouches: {expected}\n" in body
+    assert parse_gate_lines(body, "").touches == paths
+
+
+@pytest.mark.parametrize(
     "key", ["", "12", "#12", "o/r#12", "https://github.com/o/r/issues/12", "lin-9", "LIN-0", "LIN-9\n", "part-1"]
 )
 def test_render_linear_child_body_rejects_keys_that_are_not_linear(key):

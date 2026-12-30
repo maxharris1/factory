@@ -409,6 +409,14 @@ def _journey_token(journey: Journey) -> str:
     return f"new:{journey_id}" if new else journey_id
 
 
+def _touches_token(path: str) -> str:
+    # The parser strips punctuation, a leading `./` and one `:line` suffix, so a parsed path may need them back.
+    for token in (path, f"./{path}", f"{path}:1", f"./{path}:1"):
+        if parse_gate_lines(f"Touches: {token}", "").touches == {path}:
+            return token
+    return path
+
+
 def render_linear_child_body(
     child: LinearChildSpec,
     *,
@@ -432,6 +440,8 @@ def render_linear_child_body(
             _require_line(item, name)
     parts = {_require_match(part, "blocked_by_parts", _PART_ID) for part in child.blocked_by_parts}
     keys = {_require_match(key, "external_blockers", _LINEAR_KEY) for key in child.external_blockers}
+    # A path with a stray `(` goes last, or the parser drops everything up to a later `)`.
+    touches = sorted(set(child.touches), key=lambda path: ("(" in path, path))
     blockers = (*sorted(parts, key=lambda part: (len(part), part)), *sorted(keys))
     journeys = tuple(dict.fromkeys(map(_journey_token, child.journeys)))
     design_refs = tuple(dict.fromkeys(child.design_refs))
@@ -445,7 +455,7 @@ def render_linear_child_body(
     if child.target_branch is not None:
         header.append(f"Target branch: {child.target_branch}")
     for label, values in (
-        ("Touches", sorted(set(child.touches))),
+        ("Touches", tuple(map(_touches_token, touches))),
         ("Requires", sorted(set(child.requires))),
         ("Features", journeys),
         ("Design ref", design_refs),
