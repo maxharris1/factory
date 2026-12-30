@@ -5,7 +5,7 @@ from contextlib import closing
 import pytest
 
 from lib import max_actions, ownership
-from lib.orch_yml import Approvals
+from lib.orch_yml import Approvals, load_approvals
 from tests.test_dashboard import add_ticket, make_db
 
 REPO = "owner/repo"
@@ -49,7 +49,8 @@ def test_channel_classifies_pre_pr_linear_pr_backed_and_github_issue(db, tracker
     ("linear", "eng-7", None, None),
     ("linear", "ENG-7", "ENG-7", "bad"),
     ("linear", "ENG-7", "#7", None),
-    ("github", "7", None, None),
+    ("github", "0", None, None),
+    ("github", "ENG-7", None, None),
     ("github", "7", "#0", None),
     ("github", "7", "7", "0"),
 ])
@@ -74,11 +75,14 @@ def test_missing_tables(db, table):
     add_ticket(db, REPO, "42")
     source_row(db, "42", "#7", "42")
     db.execute(f"DROP TABLE {table}")
-    assert max_actions.ticket_action_context(db, REPO, "42") is None
+    github = max_actions.ticket_action_context(db, REPO, "42")
     linear = max_actions.ticket_action_context(db, REPO, "ENG-7")
     if table == "ticket_sources":
+        assert github is not None
+        assert (github.channel, github.pr_number) == ("pr-backed", "42")
         assert linear.channel == "pre-pr-linear"
     else:
+        assert github is None
         assert linear is None
 
 
@@ -91,11 +95,19 @@ def test_wait_still_works_without_tracker_but_context_fails_closed(db):
 
 def test_context_reads_a_read_only_database(db, tmp_path):
     add_ticket(db, REPO, "ENG-7", tracker="linear")
+    add_ticket(db, REPO, "42", state="awaiting-ok")
+    db.execute(
+        "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+        "VALUES (?, '42', ?, 'alice', 'label', '123', 0)", (REPO, HEAD),
+    )
     db.commit()
     path = tmp_path / "orch.db"
     before = hashlib.sha256(path.read_bytes()).digest()
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as reader:
         assert max_actions.ticket_action_context(reader, REPO, "ENG-7").channel == "pre-pr-linear"
+        github = max_actions.ticket_action_context(reader, REPO, "42")
+        assert github is not None
+        assert (github.channel, github.pr_number, github.head) == ("pr-backed", "42", HEAD)
         assert reader.total_changes == 0
         assert not reader.in_transaction
     assert hashlib.sha256(path.read_bytes()).digest() == before
@@ -150,19 +162,38 @@ def test_parked_qa_uses_paused_head(db):
 
 
 @pytest.mark.parametrize("actor,approver,approvals,expected", [
-    ("alice", None, None, False),
-    ("alice", "", None, False),
-    (None, "alice", None, False),
-    (42, "alice", None, False),
-    ("alice", 42, None, False),
+    ("alice", None, Approvals(), False),
+    ("alice", "", Approvals(), False),
+    (None, "alice", Approvals(), False),
+    (42, "alice", Approvals(), False),
+    ("alice", 42, Approvals(), False),
     ("codex-bot", "codex-bot", Approvals(logins=frozenset({"codex-bot"})), False),
-    ("bad login", "bad login", None, False),
+    ("bad login", "bad login", Approvals(), False),
     ("bob", "alice", Approvals(logins=frozenset({"bob"})), False),
     ("alice", "alice", Approvals(logins=frozenset({"bob"})), False),
     ("alice", "alice", Approvals(app_trust=True), False),
-    ("Alice", "alice", None, True),
+    ("Alice", "alice", None, False),
     ("Alice", "alice", Approvals(), True),
     ("Alice", "alice", Approvals(logins=frozenset({"alice"})), True),
 ])
 def test_authority_fails_closed(actor, approver, approvals, expected):
     assert max_actions.is_authorized_actor(actor, approver=approver, approvals=approvals) is expected
+
+
+@pytest.mark.parametrize("config", [
+    None,
+    "approver_logins: [bob",
+    "approver_logins: [bob]\napprover_gh_config_dir: relative/path",
+], ids=["missing", "invalid-yaml", "relative-path"])
+def test_failed_approval_load_denies_dashboard_approver(tmp_path, config):
+    path = tmp_path / "orch.yml"
+    if config is not None:
+        path.write_text(config)
+    approvals, findings = load_approvals(path)
+    assert findings and approvals is None
+    assert not max_actions.is_authorized_actor("alice", approver="alice", approvals=approvals)
+
+
+def test_authority_requires_approvals_argument():
+    with pytest.raises(TypeError, match="approvals"):
+        max_actions.is_authorized_actor("alice", approver="alice")

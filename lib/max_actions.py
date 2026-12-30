@@ -252,10 +252,12 @@ class TicketActionContext:
     ticket_wait: TicketWait
 
 
-def is_authorized_actor(actor: str, *, approver: str | None, approvals: Approvals | None = None) -> bool:
+def is_authorized_actor(actor: str, *, approver: str | None, approvals: Approvals | None) -> bool:
     return (
-        approver is not None and is_approver(actor, approver)
-        and (approvals is None or not approvals.listed or approvals.may_approve(actor))
+        approvals is not None
+        and approver is not None
+        and is_approver(actor, approver)
+        and (not approvals.listed or approvals.may_approve(actor))
     )
 
 
@@ -297,7 +299,8 @@ def ticket_action_context(
             if len(rows) != 1 or recorded_refusal(connection, *key) is not None:
                 return None
             tracker = rows[0][0]
-            source, pr = read_sources(connection).get(key, ("", None))
+            default_pr = key[1] if tracker == "github" else None
+            source, pr = read_sources(connection).get(key, ("", default_pr))
             channel = _action_channel(tracker, key[1], source, pr)
             if channel is None:
                 return None
