@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 
@@ -954,3 +955,266 @@ def test_reconcile_decision_fails_closed_on_a_bad_receipt(db, tmp_path, store, r
     ) == max_actions.ReceiptReport(
         receipt.binding.binding_key, evidence="receipt-store-error", decision="suppress_ambiguous",
     )
+
+
+class Transport:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.sent = []
+
+    def __call__(self, pending):
+        self.sent.append(pending)
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def submit(binding, store, db, transport, request_id="request_12345678", **options):
+    options = {
+        "actor": "alice", "approver": "alice", "approvals": Approvals(), "clock": lambda: 9.5, **options,
+    }
+    return max_actions.submit_guarded_action(
+        binding, request_id=request_id, db=db, store=store, transport=transport, **options)
+
+
+@pytest.mark.parametrize("options", [{"actor": "mallory"}, {"approver": None}, {"approvals": None}])
+def test_guarded_unauthorized_touches_nothing(binding, options):
+    trap = Untouchable()
+    assert submit(
+        binding, trap, trap, trap, audit_path=trap, tracker_lookup=trap, **options,
+    ) == max_actions.ReceiptReport(binding.binding_key, evidence="unauthorized", decision="refuse_unauthorized")
+
+
+def test_guarded_sends_once_and_suppresses_repeat_click(db, tmp_path, store, root, binding):
+    hold(db)
+    path = tmp_path / "orch.db"
+    on_disk = []
+
+    def transport(pending):
+        on_disk.append((store.read(binding.binding_key), pending))
+        return 201, "456"
+
+    first = submit(binding, store, path, transport)
+    pending = max_actions.OperatorActionReceipt(binding, "alice", "request_12345678", 9, "pending", None, None)
+    assert on_disk == [(pending, pending)]
+    assert (first.submitted, first.comment_id, first.decision) == ("submitted", "456", "suppress_duplicate")
+
+    again = submit(binding, store, path, transport, request_id="request_87654321")
+    assert (again, len(on_disk)) == (first, 1)
+    assert store.read(binding.binding_key) == replace(
+        pending, submission_state="submitted", comment_id="456", http_status=201)
+    assert {mode(path) for path in root.iterdir()} == {0o600}
+
+
+def test_guarded_concurrent_clicks_send_once(db, tmp_path, store, binding):
+    hold(db)
+    path = tmp_path / "orch.db"
+    repeat = Transport()
+    clicks = []
+
+    def click_again_before_pending_is_written():
+        clicks.append(pool.submit(submit, binding, store, path, repeat, request_id="request_87654321"))
+        with pytest.raises(TimeoutError):
+            clicks[0].result(timeout=0.3)
+        return 9.5
+
+    def finish_repeat_click_in_flight(pending):
+        clicks.append(clicks[0].result(timeout=30))
+        return 201, "456"
+
+    with ThreadPoolExecutor(1) as pool:
+        first = submit(binding, store, path, finish_repeat_click_in_flight, clock=click_again_before_pending_is_written)
+    assert (clicks[1].evidence, clicks[1].decision) == ("receipt-pending", "suppress_ambiguous")
+    assert (first.submitted, repeat.sent) == ("submitted", [])
+
+
+def test_guarded_timeout_after_commit_suppresses_retry(db, tmp_path, store, binding):
+    hold(db)
+    path = tmp_path / "orch.db"
+    transport = Transport(TimeoutError())
+    for request_id in ("request_12345678", "request_87654321"):
+        found = submit(binding, store, path, transport, request_id=request_id)
+        assert (found.evidence, found.decision) == ("receipt-timeout_uncertain", "suppress_ambiguous")
+    found = submit(binding, store, path, transport, tracker_lookup=lambda receipt: "456")
+    assert (found.submitted, found.evidence, found.decision) == ("submitted", "tracker", "suppress_duplicate")
+    assert len(transport.sent) == 1
+
+
+@pytest.mark.parametrize("answer,state,status,evidence,decision", [
+    ((201, "456"), "submitted", 201, "receipt", "suppress_duplicate"),
+    ((200, None), "unknown", 200, "http-status-insufficient", "suppress_ambiguous"),
+    ((201, None), "unknown", 201, "http-status-insufficient", "suppress_ambiguous"),
+    ((201, "not an id"), "unknown", 201, "http-status-insufficient", "suppress_ambiguous"),
+    ((202, None), "unknown", 202, "http-status-insufficient", "suppress_ambiguous"),
+    ((302, None), "failed", 302, "receipt-failed", "suppress_ambiguous"),
+    ((409, None), "refused", 409, "receipt-refused", "allow_submit"),
+    ((502, None), "failed", 502, "receipt-failed", "suppress_ambiguous"),
+    (ConnectionError(), "timeout_uncertain", None, "receipt-timeout_uncertain", "suppress_ambiguous"),
+    (RuntimeError(), "unknown", None, "receipt-unknown", "suppress_ambiguous"),
+    ((999, None), "unknown", None, "receipt-unknown", "suppress_ambiguous"),
+    (("x", None), "unknown", None, "receipt-unknown", "suppress_ambiguous"),
+    (None, "unknown", None, "receipt-unknown", "suppress_ambiguous"),
+])
+def test_guarded_maps_transport_results(
+    db, tmp_path, store, binding, answer, state, status, evidence, decision,
+):
+    hold(db)
+    found = submit(binding, store, tmp_path / "orch.db", Transport(answer))
+    assert (found.evidence, found.decision) == (evidence, decision)
+    kept = store.read(binding.binding_key)
+    assert (kept.submission_state, kept.http_status) == (state, status)
+    assert kept.comment_id == ("456" if state == "submitted" else None)
+
+
+@pytest.fixture
+def linear(spooled, store, root):
+    (root / f"{spooled.binding.binding_key}.json").unlink()
+    return spooled
+
+
+def test_guarded_spooled_linear_waits_for_audit(db, tmp_path, store, linear):
+    park_plan_size(db)
+    path, audit = tmp_path / "orch.db", tmp_path / "settings-audit.jsonl"
+    transport = Transport((202, None))
+    found = submit(linear.binding, store, path, transport, audit_path=audit)
+    assert (found.submitted, found.evidence, found.decision) == ("spooled", "receipt-spooled", "suppress_duplicate")
+    audit_line(audit, linear, "applied", UUID)
+    found = submit(linear.binding, store, path, transport, audit_path=audit, request_id="request_87654321")
+    assert (found.submitted, found.evidence, found.comment_id) == ("submitted", "audit", UUID)
+    assert len(transport.sent) == 1
+
+
+def test_guarded_late_result_keeps_a_newer_attempt(db, tmp_path, store, linear):
+    park_plan_size(db)
+    path, audit = tmp_path / "orch.db", tmp_path / "settings-audit.jsonl"
+    retry = Transport(TimeoutError())
+
+    def refused_then_retried(pending):
+        audit_line(audit, linear, "refused")
+        submit(linear.binding, store, path, retry, audit_path=audit, request_id="request_87654321")
+        return 202, None
+
+    found = submit(linear.binding, store, path, refused_then_retried, audit_path=audit)
+    assert len(retry.sent) == 1
+    assert store.read(linear.binding.binding_key).request_id == "request_87654321"
+    assert (found.evidence, found.decision) == ("receipt-timeout_uncertain", "suppress_ambiguous")
+
+
+def test_guarded_never_sends_under_an_audited_request_id(db, tmp_path, store, linear):
+    park_plan_size(db)
+    path, audit = tmp_path / "orch.db", tmp_path / "settings-audit.jsonl"
+
+    def refused(pending):
+        audit_line(audit, pending, "refused")
+        return 202, None
+
+    assert submit(linear.binding, store, path, refused, audit_path=audit).decision == "allow_submit"
+    retry = Transport((409, None), TimeoutError())
+    for request_id in ("request_12345678", "request_87654321", "request_12345678"):
+        found = submit(linear.binding, store, path, retry, audit_path=audit, request_id=request_id)
+    assert (found.evidence, found.decision) == ("request-id-audit-refused", "suppress_ambiguous")
+    assert [sent.request_id for sent in retry.sent] == ["request_87654321"]
+
+    for request_id in ("request_fresh_id_1", "request_fresh_id_2"):
+        found = submit(linear.binding, store, path, retry, audit_path=audit, request_id=request_id)
+        assert (found.evidence, found.decision) == ("receipt-timeout_uncertain", "suppress_ambiguous")
+    assert [sent.request_id for sent in retry.sent] == ["request_87654321", "request_fresh_id_1"]
+
+
+@pytest.mark.parametrize("changes", [{}, {"target": None, "field": None}])
+def test_guarded_first_send_rejects_an_id_audited_for_another_request(db, tmp_path, store, linear, changes):
+    park_plan_size(db)
+    audit = tmp_path / "settings-audit.jsonl"
+    audit_line(audit, linear, "refused", **changes)
+    transport = Transport()
+    found = submit(linear.binding, store, tmp_path / "orch.db", transport, audit_path=audit)
+    assert (found.evidence, found.decision) == ("request-id-audit-refused", "suppress_ambiguous")
+    assert (store.read(linear.binding.binding_key), transport.sent) == (None, [])
+
+
+def test_guarded_unreadable_audit_never_sends(db, tmp_path, store, linear):
+    park_plan_size(db)
+    transport = Transport()
+    found = submit(linear.binding, store, tmp_path / "orch.db", transport, audit_path=tmp_path)
+    assert (found.evidence, found.decision) == ("request-id-audit-unreadable", "suppress_ambiguous")
+    assert transport.sent == []
+
+
+def test_guarded_missing_event_is_ambiguous(db, tmp_path, store, binding):
+    hold(db)
+    transport = Transport(KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        submit(binding, store, tmp_path / "orch.db", transport)
+    found = submit(binding, store, tmp_path / "orch.db", transport)
+    assert (found.evidence, found.decision, len(transport.sent)) == ("receipt-pending", "suppress_ambiguous", 1)
+
+
+class FailingStore(max_actions.PrivateReceiptStore):
+    def __init__(self, root, writes):
+        super().__init__(root)
+        self.writes = writes
+
+    def write(self, receipt):
+        if self.writes == 0:
+            raise max_actions.ReceiptStoreError("disk full")
+        self.writes -= 1
+        super().write(receipt)
+
+
+@pytest.mark.parametrize("writes,evidence,sends", [(0, "receipt-store-error", 0), (1, "receipt-pending", 1)])
+def test_guarded_write_failure_is_ambiguous(db, tmp_path, root, binding, writes, evidence, sends):
+    hold(db)
+    transport = Transport((201, "456"))
+    found = submit(binding, FailingStore(root, writes), tmp_path / "orch.db", transport)
+    assert (found.evidence, found.decision) == (evidence, "suppress_ambiguous")
+    assert len(transport.sent) == sends
+
+
+def test_guarded_unsafe_lock_never_sends(db, tmp_path, store, root, binding):
+    hold(db)
+    root.mkdir(mode=0o700)
+    lock = root / f".{binding.binding_key}.lock"
+
+    def refused():
+        found = submit(binding, store, tmp_path / "orch.db", Transport())
+        return (found.evidence, found.decision) == ("receipt-store-error", "suppress_ambiguous")
+
+    lock.symlink_to(tmp_path / "elsewhere")
+    assert refused() and not (tmp_path / "elsewhere").exists()
+    lock.unlink()
+    lock.touch()
+    lock.chmod(0o644)
+    assert refused()
+    lock.unlink()
+    root.chmod(0o755)
+    assert refused()
+
+
+def test_guarded_stale_wait_refuses(db, tmp_path, store, binding):
+    hold(db)
+    db.execute("UPDATE ship_holds SET approve_comment_id = '124'")
+    db.commit()
+    found = submit(binding, store, tmp_path / "orch.db", Transport())
+    assert (found.wait, found.decision) == ("stale", "refuse_stale_wait")
+    assert store.read(binding.binding_key) is None
+
+
+def test_guarded_refused_allows_retry(db, tmp_path, store, binding):
+    hold(db)
+    path = tmp_path / "orch.db"
+    transport = Transport((409, None), (201, "456"))
+    assert submit(binding, store, path, transport).decision == "allow_submit"
+    found = submit(binding, store, path, transport, request_id="request_87654321")
+    assert (found.submitted, found.decision, len(transport.sent)) == ("submitted", "suppress_duplicate", 2)
+    assert store.read(binding.binding_key).request_id == "request_87654321"
+
+
+def test_guarded_never_writes_orch_db(db, tmp_path, store, binding):
+    hold(db)
+    path = tmp_path / "orch.db"
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    path.chmod(0o400)
+    before = hashlib.sha256(path.read_bytes()).digest()
+    assert submit(binding, store, path, Transport((201, "456"))).submitted == "submitted"
+    assert hashlib.sha256(path.read_bytes()).digest() == before
