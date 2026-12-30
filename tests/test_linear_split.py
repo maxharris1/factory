@@ -2217,6 +2217,30 @@ def _ordered_signature(ordered: tuple[OrderedSplitPart, ...]) -> list[tuple[obje
             _raw_part(3, "Verify", depends_on_parts=(1,)),
             _raw_part(4, "Verify", depends_on_parts=(2,)),
         ),
+        (
+            _raw_part(1, "Setup"),
+            _raw_part(2, "Setup"),
+            _raw_part(3, "Build", depends_on_parts=(1,)),
+        ),
+        (
+            _raw_part(1, "Setup"),
+            _raw_part(2, "Setup"),
+            _raw_part(3, "Middle", depends_on_parts=(1,)),
+            _raw_part(4, "Middle", depends_on_parts=(2,)),
+            _raw_part(5, "Build", depends_on_parts=(3,)),
+        ),
+        (
+            _raw_part(1, "Setup"),
+            _raw_part(2, "Setup"),
+            _raw_part(3, "Extra"),
+            _raw_part(4, "Middle", depends_on_parts=(1, 3)),
+            _raw_part(5, "Middle", depends_on_parts=(2,)),
+        ),
+        (
+            _raw_part(1, "Setup"),
+            _raw_part(2, "Setup"),
+            _raw_part(3, "Build", depends_on_parts=(1, 2)),
+        ),
     ],
     ids=[
         "chain",
@@ -2224,6 +2248,10 @@ def _ordered_signature(ordered: tuple[OrderedSplitPart, ...]) -> list[tuple[obje
         "independent",
         "same-title-different-touches",
         "same-content-different-dependencies",
+        "same-content-different-downstream",
+        "same-content-multihop-downstream",
+        "same-content-upstream-of-downstream",
+        "same-content-symmetric-twins",
     ],
 )
 def test_order_is_identical_across_permutations(shape):
@@ -2303,6 +2331,98 @@ Depends on: ABC-1 & part 3, and ABC-2
     ]
     assert [op.part.title for op in ordered_a] == ["Schema", "Api", "Worker", "Dashboard"]
     assert edges_a == edges_b
+
+
+def test_parsed_plan_with_duplicate_setup_blocks_orders_and_renders_identically():
+    def run(ref: int) -> tuple[list[tuple[object, ...]], tuple[NativeBlockerEdge, ...], list[str]]:
+        text = "## Proposed split\n" + "".join(
+            f"### {title}\n- ac-1: Validate {title}\nEstimate: 10\nDepends on: {dep}\n"
+            for title, dep in (("Setup", "none"), ("Setup", "none"), ("Build", f"part {ref}"))
+        )
+        raw, parse_defects = parse_linear_split_parts(text)
+        assert parse_defects == ()
+        ordered, edges, order_defects = order_linear_split_parts(raw, external_blockers=("OPS-1",))
+        assert order_defects == ()
+        depends_lines: list[str] = []
+        for op in ordered:
+            child = LinearChildSpec(
+                order=op.order,
+                part_id=op.part_id,
+                source_part_index=op.part.source_part_index,
+                title=op.part.title,
+                body="",
+                risk="low",
+                estimate=op.part.estimate,
+                project_id=None,
+                team_id=None,
+                assignee_id=None,
+                target_branch=None,
+                blocked_by_parts=op.blocked_by_parts,
+                external_blockers=op.external_blockers,
+            )
+            body = render_linear_child_body(
+                child,
+                source_key="ENG-100",
+                goal=f"Deliver {op.part.title}.",
+                criteria=op.part.criteria,
+            )
+            depends_lines.append(next(line for line in body.splitlines() if line.startswith("Depends on:")))
+        return _ordered_signature(ordered), edges, depends_lines
+
+    assert run(1) == run(2)
+
+
+def test_order_breaks_linked_component_and_regular_bipartite_symmetry():
+    linked = (
+        _raw_part(1, "Alpha"),
+        _raw_part(2, "Alpha"),
+        _raw_part(3, "Beta"),
+        _raw_part(4, "Beta"),
+        _raw_part(5, "Gamma", depends_on_parts=(1, 3)),
+        _raw_part(6, "Gamma", depends_on_parts=(2, 4)),
+    )
+    baseline_parts, baseline_edges, baseline_defects = order_linear_split_parts(linked)
+    assert baseline_defects == ()
+    baseline_sig = _ordered_signature(baseline_parts)
+    for perm in (
+        (0, 1, 3, 2, 4, 5),
+        (1, 0, 2, 3, 5, 4),
+        (5, 4, 3, 2, 1, 0),
+        (3, 5, 1, 2, 4, 0),
+    ):
+        ordered, edges, defects = order_linear_split_parts(_permute_raw_parts(linked, perm))
+        assert defects == ()
+        assert edges == baseline_edges
+        assert _ordered_signature(ordered) == baseline_sig
+
+    # Disjoint 6-cycle (3+3) and 8-cycle (4+4) regular bipartite DAG: 1-WL alone gives all 7 Setup nodes one color.
+    bipartite = (
+        _raw_part(1, "Setup"),
+        _raw_part(2, "Setup"),
+        _raw_part(3, "Setup"),
+        _raw_part(4, "Build", depends_on_parts=(1, 2)),
+        _raw_part(5, "Build", depends_on_parts=(2, 3)),
+        _raw_part(6, "Build", depends_on_parts=(3, 1)),
+        _raw_part(7, "Setup"),
+        _raw_part(8, "Setup"),
+        _raw_part(9, "Setup"),
+        _raw_part(10, "Setup"),
+        _raw_part(11, "Build", depends_on_parts=(7, 8)),
+        _raw_part(12, "Build", depends_on_parts=(8, 9)),
+        _raw_part(13, "Build", depends_on_parts=(9, 10)),
+        _raw_part(14, "Build", depends_on_parts=(10, 7)),
+    )
+    bp_parts, bp_edges, bp_defects = order_linear_split_parts(bipartite)
+    assert bp_defects == ()
+    bp_sig = _ordered_signature(bp_parts)
+    swapped = (6, 7, 8, 9, 10, 11, 12, 13, 0, 1, 2, 3, 4, 5)
+    reversed_perm = tuple(reversed(range(len(bipartite))))
+    interleaved = (6, 0, 7, 1, 8, 2, 9, 10, 3, 11, 4, 12, 5, 13)
+    for perm in (swapped, reversed_perm, interleaved):
+        ordered, edges, defects = order_linear_split_parts(_permute_raw_parts(bipartite, perm))
+        assert defects == ()
+        assert edges == bp_edges
+        assert _ordered_signature(ordered) == bp_sig
 
 
 def test_native_blocker_edges_are_exact():

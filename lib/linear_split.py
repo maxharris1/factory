@@ -634,6 +634,90 @@ def _join_part_numbers(numbers: Sequence[int]) -> str:
     return f"{', '.join(items[:-1])} and {items[-1]}"
 
 
+def _refine_part_colors(
+    nodes: Sequence[int],
+    content_keys: Mapping[int, tuple[str, str]],
+    deps: Mapping[int, set[int]],
+    dependents: Mapping[int, list[int]],
+    order_by_index: Mapping[int, int],
+) -> dict[int, int]:
+    raw = {index: (content_keys[index], order_by_index.get(index, 0)) for index in nodes}
+    palette = sorted(set(raw.values()))
+    rank = {value: color for color, value in enumerate(palette)}
+    colors = {index: rank[value] for index, value in raw.items()}
+    while True:
+        next_raw = {
+            index: (
+                colors[index],
+                tuple(sorted(colors[dep] for dep in deps[index])),
+                tuple(sorted(colors[dep] for dep in dependents[index])),
+            )
+            for index in nodes
+        }
+        next_palette = sorted(set(next_raw.values()))
+        if len(next_palette) == len(palette):
+            return colors
+        palette = next_palette
+        rank = {value: color for color, value in enumerate(palette)}
+        colors = {index: rank[value] for index, value in next_raw.items()}
+
+
+def _pick_next_ready_part(
+    ready: set[int],
+    nodes: Sequence[int],
+    content_keys: Mapping[int, tuple[str, str]],
+    deps: Mapping[int, set[int]],
+    dependents: Mapping[int, list[int]],
+    order_by_index: Mapping[int, int],
+) -> int:
+    base_keys = {
+        index: (*content_keys[index], tuple(sorted(order_by_index[dep] for dep in deps[index])))
+        for index in ready
+    }
+    best_base = min(base_keys.values())
+    tied = [index for index, key in base_keys.items() if key == best_base]
+    if len(tied) == 1:
+        return tied[0]
+
+    colors = _refine_part_colors(nodes, content_keys, deps, dependents, order_by_index)
+    best_color = min(colors[index] for index in tied)
+    tied = [index for index in tied if colors[index] == best_color]
+    if len(tied) == 1:
+        return tied[0]
+
+    twin_groups: dict[tuple[frozenset[int], frozenset[int]], list[int]] = {}
+    for index in tied:
+        neighborhood = (frozenset(deps[index]), frozenset(dependents[index]))
+        twin_groups.setdefault(neighborhood, []).append(index)
+    if len(twin_groups) == 1:
+        return min(tied)
+
+    next_order = len(order_by_index) + 1
+    best_signature: tuple[tuple[int, tuple[str, str], int, tuple[int, ...], tuple[int, ...]], ...] | None = None
+    winning: list[int] = []
+    for group in twin_groups.values():
+        tentative = {**order_by_index, min(group): next_order}
+        refined = _refine_part_colors(nodes, content_keys, deps, dependents, tentative)
+        signature = tuple(
+            sorted(
+                (
+                    refined[index],
+                    content_keys[index],
+                    tentative.get(index, 0),
+                    tuple(sorted(refined[dep] for dep in deps[index])),
+                    tuple(sorted(refined[dep] for dep in dependents[index])),
+                )
+                for index in nodes
+            )
+        )
+        if best_signature is None or signature < best_signature:
+            best_signature = signature
+            winning = list(group)
+        elif signature == best_signature:
+            winning.extend(group)
+    return min(winning)
+
+
 def order_linear_split_parts(
     parts: Iterable[RawSplitPart],
     external_blockers: Iterable[str] = (),
@@ -670,20 +754,14 @@ def order_linear_split_parts(
         for key in bad_inherited
     ]
 
+    nodes = tuple(by_index)
     in_degree = {index: len(part_deps) for index, part_deps in deps.items()}
     content_keys = {index: _canonical_part_key(part) for index, part in by_index.items()}
     order_by_index: dict[int, int] = {}
     ready = {index for index, degree in in_degree.items() if degree == 0}
     ordered_indices: list[int] = []
     while ready:
-        current = min(
-            ready,
-            key=lambda index: (
-                *content_keys[index],
-                tuple(sorted(order_by_index[dep] for dep in deps[index])),
-                index,
-            ),
-        )
+        current = _pick_next_ready_part(ready, nodes, content_keys, deps, dependents, order_by_index)
         ready.remove(current)
         ordered_indices.append(current)
         order_by_index[current] = len(ordered_indices)
