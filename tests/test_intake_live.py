@@ -1042,6 +1042,8 @@ class InterruptedHistory:
                 "toState": {"name": "In Progress"}}
         history = {"nodes": [move] if cursor == "p2" else [],
                    "pageInfo": {"hasNextPage": cursor == "p2", "endCursor": "p3"}}
+        if cursor == "p3":
+            history["nodes"] = getattr(self, "last_moves", [])
         return {"data": {"issue": {"id": self.node["id"], "updatedAt": self.version, "history": history}}}
 
 
@@ -1068,12 +1070,10 @@ def test_resume_history_across_failed_poll_never_restores_ticket_or_blockers():
     assert read() == []
 
 
-@pytest.mark.parametrize("invalidate", ["revision", "first-page", "assignee", "unversioned", "expiry"])
+@pytest.mark.parametrize("invalidate", ["revision", "first-page", "assignee", "expiry"])
 def test_history_progress_rechecked_before_trusting_the_mover(invalidate, monkeypatch):
     source = InterruptedHistory()
     client = LinearIntakeClient(source, {"p": "org/repo"})
-    if invalidate == "unversioned":
-        del source.node["updatedAt"]
     with pytest.raises(TimeoutError):
         client.linear_intake(frozenset({"p"}), "In Progress", {})
     if invalidate == "revision":
@@ -1122,3 +1122,24 @@ def test_history_page_bound_includes_pages_from_previous_polls(monkeypatch):
     with pytest.raises(GitHubAdapterError, match="page limit"):
         client.linear_intake(frozenset({"p"}), "In Progress", {})
     assert source.cursors == ["p2", "p3"]
+
+
+def test_no_unversioned_history_continuation():
+    source = InterruptedHistory()
+    del source.node["updatedAt"]
+    client = LinearIntakeClient(source, {"p": "org/repo"})
+    with pytest.raises(GitHubAdapterError, match="requires an issue revision"):
+        client.linear_intake(frozenset({"p"}), "In Progress", {})
+    assert not source.cursors
+
+
+def test_history_orders_fractional_seconds_after_resume_and_reuse():
+    source = InterruptedHistory()
+    source.last_moves = [{"createdAt": "2026-11-12T23:00:00.500Z", "actor": {"id": "untrusted"},
+                          "toState": {"name": "In Progress"}}]
+    client = LinearIntakeClient(source, {"p": "org/repo"})
+    with pytest.raises(TimeoutError):
+        client.linear_intake(frozenset({"p"}), "In Progress", {})
+    for _ in range(2):
+        assert client.linear_intake(frozenset({"p"}), "In Progress", {})[0].applied_by == "untrusted"
+    assert source.cursors == ["p2", "p3", "p3"]

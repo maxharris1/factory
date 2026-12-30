@@ -220,7 +220,7 @@ def test_identical_allowlists_leave_room_for_dirty_discovery(
         )
 
 
-def test_cold_intake_finishes_paginated_histories_across_budget_windows():
+def test_cold_intake_finishes_paginated_histories_across_budget_windows(monkeypatch):
     from lib.intake_live import LINEAR_HISTORY_QUERY
     from tests.test_intake_live import linear_node
 
@@ -248,6 +248,10 @@ def test_cold_intake_finishes_paginated_histories_across_budget_windows():
 
     version = "2026-12-01T00:00:00Z"
     linear, clock = LongHistory(), Clock()
+    # Each discovery is 60s apart. All three span more than one idle timeout.
+    monkeypatch.setattr("lib.intake_live._HISTORY_TTL", 90)
+    from types import SimpleNamespace
+    monkeypatch.setattr("lib.intake_live.time", SimpleNamespace(monotonic=clock))
     source, _ = source_for(replace(webhook_config(), poll_seconds=30), linear, clock=clock)
     source.linear_dirty = FakeDirty()
     source.active_tickets = lambda: frozenset((REPO, ticket) for ticket in TRACKED)
@@ -276,6 +280,8 @@ def test_cold_intake_finishes_paginated_histories_across_budget_windows():
         requests = linear.take()
         if any(intake_read(r) for r in requests):
             assert sum(map(intake_read, requests)) == 2
+            if len(counts) == 3:
+                assert all(r["query"] != LINEAR_HISTORY_QUERY for r in requests)
             assert any(r["variables"].get("id") in TRACKED for r in requests)
         assert source._linear_requests <= REQUEST_LIMIT
         assert source._linear_complexity <= COMPLEXITY_LIMIT

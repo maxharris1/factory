@@ -139,7 +139,7 @@ in separate calls, so a failed call drops only its own state's issues from that 
 
 Each poll reads the issue list and blockers again. If the request budget runs out
 midway through a history, intake returns no list for that state. The client remembers
-the latest move and next history cursor for up to ten minutes across polls, including
+the latest move and next history cursor for ten minutes after the last matching listing, including
 completed histories with multiple pages. It retains at most 2,048 entries in memory.
 Reuse requires the same repo, state, issue, revision, identifier, project, assignee,
 creator and first history page. A revision change during pagination stops the read.

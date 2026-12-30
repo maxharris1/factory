@@ -955,7 +955,7 @@ class _HistoryProgress:
     stamp: bytes
     cursor: str | None
     pages: int
-    latest: str | None
+    latest: datetime | None
     actor: str | None
     expires: float
 
@@ -1091,8 +1091,9 @@ class LinearIntakeClient:
         pages = 0
         cursor = None
         if saved and stamp == saved.stamp and time.monotonic() < saved.expires:
-            self._histories[key] = saved
-            expires = saved.expires
+            # A large queue may take more than one TTL to drain. Refresh only
+            # after the current listing has reconfirmed the full identity.
+            self._histories[key] = replace(saved, expires=expires)
             latest, actor, pages, cursor = saved.latest, saved.actor, saved.pages, saved.cursor
         while not pages or cursor is not None:
             if pages >= LINEAR_HISTORY_MAX_PAGES:
@@ -1101,9 +1102,8 @@ class LinearIntakeClient:
             if cursor is not None:
                 data = self._request(LINEAR_HISTORY_QUERY, {"issue": issue_id, "after": cursor})
                 issue = data.get("issue")
-                if not isinstance(issue, dict) or (stamp is not None and (
-                    issue.get("id") != issue_id or issue.get("updatedAt") != version
-                )):
+                if (not isinstance(issue, dict) or issue.get("id") != issue_id
+                        or issue.get("updatedAt") != version):
                     self._histories.pop(key, None)
                     raise GitHubAdapterError("Linear issue changed during history pagination")
                 connection = issue.get("history")
@@ -1113,21 +1113,28 @@ class LinearIntakeClient:
                 if not isinstance(entry, dict):
                     return incomplete()
                 if (entry.get("toState") or {}).get("name") == state:
-                    when = _text(entry.get("createdAt"))
-                    if not when:
+                    try:
+                        when = datetime.fromisoformat(_text(entry.get("createdAt")).replace("Z", "+00:00"))
+                    except ValueError:
+                        return incomplete()
+                    if when.tzinfo is None:
                         return incomplete()
                     if latest is None or when >= latest:
                         latest = when
                         actor = (entry.get("actor") or {}).get("id")
             pages += 1
             page = connection.get("pageInfo", {})
-            if not isinstance(page, dict) or (stamp is not None and type(page.get("hasNextPage")) is not bool):
+            if not isinstance(page, dict) or (
+                stamp is not None and not isinstance(page.get("hasNextPage"), bool)
+            ):
                 return incomplete()
             cursor = None
             if page.get("hasNextPage") is True:
                 cursor = page.get("endCursor")
                 if not isinstance(cursor, str) or not cursor:
                     return incomplete()
+                if stamp is None:
+                    raise GitHubAdapterError("Linear history pagination requires an issue revision")
             if stamp is not None and (cursor is not None or pages > 1):
                 self._histories[key] = _HistoryProgress(
                     stamp, cursor, pages, latest, actor, expires,
