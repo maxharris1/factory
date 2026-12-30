@@ -24,6 +24,9 @@ Reads:
   state;
 * linear_split_source and linear_team_scope: one issue and its plan comment as
   split snapshots, and the state and label ids an issue in one team can use;
+* linear_split_children: every issue, archived ones included, whose description
+  carries a source issue's split marker, each node as Linear returned it;
+* linear_blocks: the id of every issue that blocks one issue;
 * tree_paths: every file path at a commit, or under one folder of it
   (one recursive `git/trees` read of `<sha>` or `<sha>:<folder>`), and
   whether GitHub truncated it, to find the verify skill (#1029);
@@ -46,8 +49,9 @@ Reads:
 Writes (each one exactly once per call; the feeder makes them idempotent):
 the empty start commit (git data API: the base commit's tree, one parent),
 the branch ref, the draft PR, the PR labels, PR comments, Linear comments,
-and `create_linear_issue` (returns the issue node, LinearWriteUnconfirmed,
-or LinearWriteRefused instead of raising).
+`create_linear_issue` (returns the issue node) and `create_linear_blocks`
+(returns the relation id); when Linear does not confirm the write or the write
+gate refuses it, these two return LinearWriteUnconfirmed or LinearWriteRefused.
 """
 
 from __future__ import annotations
@@ -84,7 +88,7 @@ from lib.github_actions import (
     _repo_path,
     _status,
 )
-from lib.linear_split import LinearIssueSnapshot, LinearPlanSnapshot
+from lib.linear_split import LinearIssueSnapshot, LinearPlanSnapshot, child_marker_prefix
 from lib.outbound import mask
 from lib.update_check import StackUnbounded
 
@@ -149,6 +153,23 @@ LINEAR_TEAM_SCOPE_QUERY = (
     "issueLabels(first: 250, filter: { or: [{ team: { id: { eq: $labelTeam } } }, { team: { null: true } }] }) "
     "{ nodes { id name isGroup team { id } } pageInfo { hasNextPage } } }"
 )
+_LINEAR_CHILD_FIELDS = (
+    "id identifier title description gitBranchName: branchName "
+    "project { id } team { id } assignee { id }"
+)
+LINEAR_SPLIT_CHILDREN_PAGE = 50
+LINEAR_SPLIT_CHILDREN_MAX_PAGES = 20
+LINEAR_SPLIT_CHILDREN_QUERY = (
+    "query($marker: String!, $after: String) { "
+    f"issues(first: {LINEAR_SPLIT_CHILDREN_PAGE}, after: $after, includeArchived: true, "
+    "filter: { description: { contains: $marker } }) "
+    f"{{ nodes {{ {_LINEAR_CHILD_FIELDS} }} pageInfo {{ hasNextPage endCursor }} }} }}"
+)
+LINEAR_BLOCKS_QUERY = (
+    "query($issue: String!, $after: String) { issue(id: $issue) { id "
+    f"inverseRelations(first: {LINEAR_RELATIONS_PAGE}, after: $after) "
+    "{ nodes { type issue { id } } pageInfo { hasNextPage endCursor } } } }"
+)
 _LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 # One aliased read per blocker repo per poll (#156), cached like the poller's
 # reads, so a long chain costs one GraphQL call per repo, not one per ticket.
@@ -205,8 +226,14 @@ LINEAR_COMMENT_MUTATION = (
 )
 LINEAR_ISSUE_CREATE_MUTATION = (
     "mutation($input: IssueCreateInput!) { issueCreate(input: $input) { "
-    "success issue { id identifier title description gitBranchName: branchName "
-    "project { id } team { id } assignee { id } } } }"
+    f"success issue {{ {_LINEAR_CHILD_FIELDS} }} }} }}"
+)
+# The write gate reads the ticket from a top-level issueId, so the blocker is not
+# nested in an input variable.
+LINEAR_ISSUE_RELATION_CREATE_MUTATION = (
+    "mutation($issueId: String!, $relatedIssueId: String!) { issueRelationCreate(input: "
+    "{ issueId: $issueId, relatedIssueId: $relatedIssueId, type: blocks }) { "
+    "success issueRelation { id type issue { id } relatedIssue { id } } } }"
 )
 
 
@@ -915,6 +942,19 @@ def _linear_blocker_keys(relations: Sequence[dict[str, Any]]) -> tuple[str, ...]
     return tuple(keys)
 
 
+def _linear_blocker_ids(relations: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    """Each blocking issue's id once; an unreadable type or id fails."""
+    ids: dict[str, None] = {}
+    for relation in relations:
+        if _linear_string(relation, "type") != "blocks":
+            continue
+        blocker_id = _linear_string(_linear_object(relation, "issue"), "id")
+        if not blocker_id.strip():
+            raise GitHubAdapterError("Linear blocks relation is not readable")
+        ids[blocker_id] = None
+    return tuple(ids)
+
+
 @dataclass(frozen=True)
 class LinearTeamScope:
     """The workflow states and labels an issue in one team can use.
@@ -1287,12 +1327,15 @@ class LinearIntakeClient:
                     self._histories.popitem(last=False)
         return actor if latest is not None else (node.get("creator") or {}).get("id")
 
-    def _relations(self, issue_id: str, node: dict[str, Any], *, strict: bool = False) -> list[Any]:
-        """Every inverse relation of the issue: the intake page, then the rest.
+    def _relations(
+        self, issue_id: str, node: dict[str, Any], *,
+        strict: bool = False, query: str = LINEAR_RELATIONS_QUERY,
+    ) -> list[Any]:
+        """Every inverse relation of the issue: the page in node, then the rest through query.
         A strict read fails on a page that is malformed or another issue's."""
         connection = node.get("inverseRelations") or {}
         found: list[Any] = []
-        for _ in range(LINEAR_RELATIONS_MAX_PAGES):
+        for page_number in range(1, LINEAR_RELATIONS_MAX_PAGES + 1):
             if strict:
                 if node.get("id") != issue_id:
                     raise GitHubAdapterError("Linear returned another issue's relations")
@@ -1304,9 +1347,11 @@ class LinearIntakeClient:
             if not isinstance(page, dict) or page.get("hasNextPage") is not True:
                 return found
             cursor = page.get("endCursor")
-            if not isinstance(cursor, str) or not cursor:
+            if not isinstance(cursor, str) or not cursor or (strict and not cursor.strip()):
                 raise GitHubAdapterError("Linear relations have a next page but no endCursor")
-            data = self._request(LINEAR_RELATIONS_QUERY, {"issue": issue_id, "after": cursor})
+            if page_number == LINEAR_RELATIONS_MAX_PAGES:
+                break
+            data = self._request(query, {"issue": issue_id, "after": cursor})
             node = _linear_object(data, "issue") if strict else data.get("issue") or {}
             connection = node.get("inverseRelations")
         raise GitHubAdapterError(
@@ -1389,6 +1434,30 @@ class LinearIntakeClient:
             labels=tuple(labels),
         )
 
+    def linear_split_children(self, source_issue_id: str) -> tuple[dict[str, Any], ...]:
+        """Every issue whose description carries the source's split marker, each node verbatim."""
+        marker = child_marker_prefix(source_issue_id)
+        found: list[dict[str, Any]] = []
+        after: str | None = None
+        for _ in range(LINEAR_SPLIT_CHILDREN_MAX_PAGES):
+            data = self._request(LINEAR_SPLIT_CHILDREN_QUERY, {"marker": marker, "after": after})
+            nodes, more = _linear_page(data, "issues")
+            found.extend(nodes)
+            if not more:
+                return tuple(found)
+            after = _linear_string(data["issues"]["pageInfo"], "endCursor")
+            if not after.strip():
+                raise GitHubAdapterError("Linear split children have a next page but no endCursor")
+        raise GitHubAdapterError(f"Linear split children have over {LINEAR_SPLIT_CHILDREN_MAX_PAGES} pages")
+
+    def linear_blocks(self, issue_id: str) -> tuple[str, ...]:
+        """The id of every issue whose blocks relation names this one."""
+        if not isinstance(issue_id, str) or not issue_id.strip():
+            raise GitHubAdapterError("Linear issue id is not readable")
+        data = self._request(LINEAR_BLOCKS_QUERY, {"issue": issue_id, "after": None})
+        issue = _linear_object(data, "issue")
+        return _linear_blocker_ids(self._relations(issue_id, issue, strict=True, query=LINEAR_BLOCKS_QUERY))
+
     def linear_comments(self, issue_id: str) -> list[Comment]:
         data = self._request(LINEAR_COMMENTS_QUERY, {"issue": issue_id})
         nodes = (((data.get("issue") or {}).get("comments") or {}).get("nodes")) or []
@@ -1449,3 +1518,33 @@ class LinearIntakeClient:
         ):
             return LinearWriteUnconfirmed("issueCreate", "Linear issue creation was not confirmed")
         return issue
+
+    def create_linear_blocks(
+        self, blocker_id: str, blocked_id: str,
+    ) -> str | LinearWriteUnconfirmed | LinearWriteRefused:
+        """Make one issue block another and return the relation id or an explicit write outcome."""
+        if not isinstance(blocker_id, str) or not isinstance(blocked_id, str):
+            raise TypeError("blocker_id and blocked_id must be strings")
+        if not blocker_id.strip() or not blocked_id.strip() or blocker_id == blocked_id:
+            raise ValueError("blocker_id and blocked_id must name two different issues")
+        result = self._mutate(
+            "issueRelationCreate",
+            LINEAR_ISSUE_RELATION_CREATE_MUTATION,
+            {"issueId": blocker_id, "relatedIssueId": blocked_id},
+        )
+        if isinstance(result, (LinearWriteUnconfirmed, LinearWriteRefused)):
+            return result
+        unconfirmed = LinearWriteUnconfirmed("issueRelationCreate", "Linear blocks relation was not confirmed")
+        relation = result.get("issueRelation")
+        if result.get("success") is not True or not isinstance(relation, dict):
+            return unconfirmed
+        relation_id = relation.get("id")
+        if (
+            not isinstance(relation_id, str)
+            or not relation_id.strip()
+            or relation.get("type") != "blocks"
+            or relation.get("issue") != {"id": blocker_id}
+            or relation.get("relatedIssue") != {"id": blocked_id}
+        ):
+            return unconfirmed
+        return relation_id
