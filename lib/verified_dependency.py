@@ -2,9 +2,9 @@ import hashlib
 import hmac
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import isfinite
-from typing import Literal, get_args
+from typing import Literal, TypeGuard, get_args
 
 from lib.feeder_gates import GateLines, Ref, RefStatus, Wait, blocker_waits
 from lib.redact import redact
@@ -22,6 +22,14 @@ ReasonCode = Literal[
 REASON_CODES = frozenset(get_args(ReasonCode))
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def is_full_sha(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _FULL_SHA.fullmatch(value) is not None
+
+
+def is_sha256_digest(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _SHA256_DIGEST.fullmatch(value) is not None
 
 
 @dataclass(frozen=True)
@@ -145,6 +153,7 @@ class VerifiedDependencyResult:
     base_sha: str | None = None
     pr_number: int | None = None
     artifact_digest: str | None = None
+    verified_policy: VerifiedDependencyPolicy | None = field(default=None, repr=False)
 
 
 def _reject(policy: VerifiedDependencyPolicy, code: ReasonCode, detail: str) -> VerifiedDependencyResult:
@@ -228,7 +237,7 @@ def verify_review_target(
     ):
         return _reject(policy, "pr-mismatch", "PR repository, number or base branch differs")
 
-    if not _FULL_SHA.fullmatch(pr.head_sha or "") or not _FULL_SHA.fullmatch(pr.base_sha or ""):
+    if not is_full_sha(pr.head_sha) or not is_full_sha(pr.base_sha):
         return _reject(policy, "invalid-sha", "PR head and base require full lowercase commit IDs")
     if policy.expected_source_sha is not None and pr.head_sha != policy.expected_source_sha:
         return _reject(policy, "moved-head", "PR head differs from the expected commit")
@@ -364,12 +373,12 @@ def evaluate_verified_dependency(
     if (artifact.head_sha, artifact.base_sha) != revision:
         return _reject(policy, "stale-evidence", "Contract artifact does not cover the current head and base")
     content = artifact.content
-    if type(content) is not bytes or not _SHA256_DIGEST.fullmatch(approved_digest):
+    if type(content) is not bytes or not is_sha256_digest(approved_digest):
         return _reject(policy, "contract-digest-mismatch", "Missing contract content or malformed approved digest")
     digest = "sha256:" + hashlib.sha256(content).hexdigest()
     if not hmac.compare_digest(digest, approved_digest):
         return _reject(policy, "contract-digest-mismatch", "Contract content differs from the approved digest")
-    return replace(target, artifact_digest=digest)
+    return replace(target, artifact_digest=digest, verified_policy=policy)
 
 
 def evaluate_blocker_waits(

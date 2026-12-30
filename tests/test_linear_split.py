@@ -13,7 +13,7 @@ from typing import NamedTuple
 import pytest
 
 from lib.dispatch.plan import PlanCoordinator
-from lib.factory_md import FactoryConfig, HoldConfig, QaConfig, QaLane
+from lib.factory_md import RECOMMENDED_MAX_DEPTH, FactoryConfig, HoldConfig, QaConfig, QaLane
 from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.followups import SplitPart, split_issue
@@ -46,6 +46,7 @@ from lib.linear_split import (
     proposal_fingerprint,
     render_linear_child_body,
     source_revision_binding,
+    split_depths,
 )
 from lib.orch_yml import Intake, Project
 from lib.split_coverage import (
@@ -504,6 +505,11 @@ def test_collection_element_type_validation():
         _make_split_target(ancestry={"LIN-2": ("not-an-edge",)})
     with pytest.raises(TypeError):
         _make_split_target(ancestry={"LIN-2": LinearAncestryEdge("LIN-2", "LIN-1")})
+
+
+def test_ancestry_edge_must_match_key():
+    with pytest.raises(ValueError, match="LIN-9"):
+        _make_split_target(ancestry={"LIN-2": (LinearAncestryEdge("LIN-9", "LIN-1"),)})
 
 
 def test_ancestry_edge_validation():
@@ -2820,6 +2826,83 @@ def test_over_size_summary_rejects_an_invalid_criteria_count(criteria_count, err
         over_size_summary(_make_revision_binding(estimate=500), criteria_count, _policy_factory())
 
 
+def _depth_target(*edges, split_max_depth=5):
+    ancestry = {}
+    for child, parent, kind in edges:
+        ancestry.setdefault(child, []).append(LinearAncestryEdge(child, parent, kind))
+    return _policy_target(factory=_policy_factory(split_max_depth=split_max_depth), ancestry=ancestry)
+
+
+@pytest.mark.parametrize("ancestry", [{}, {"LIN-3": ()}, {"LIN-2": (LinearAncestryEdge("LIN-2", "LIN-1"),)}])
+def test_split_depths_source_with_no_ancestry(ancestry):
+    assert split_depths("LIN-3", _policy_target(ancestry=ancestry)) == ((0, 1, 2), ())
+
+
+def test_split_depths_chain():
+    target = _depth_target(("LIN-3", "LIN-2", "split"), ("LIN-2", "LIN-1", "split"))
+    assert split_depths("LIN-3", target) == ((2, 3, 5), ())
+    assert split_depths("LIN-2", target) == ((1, 2, 5), ())
+
+
+def test_split_depths_diamond_longest_path_wins():
+    short, long = ("LIN-4", "LIN-1", "split"), ("LIN-4", "LIN-3", "split")
+    above = (("LIN-3", "LIN-2", "split"), ("LIN-2", "LIN-1", "split"))
+    assert split_depths("LIN-4", _depth_target(short, long, *above)) == ((3, 4, 5), ())
+    assert split_depths("LIN-4", _depth_target(long, short, *above)) == ((3, 4, 5), ())
+
+
+def test_split_depths_walks_followups_without_counting_them():
+    mixed = _depth_target(
+        ("LIN-4", "LIN-3", "split"), ("LIN-3", "LIN-2", "followup"), ("LIN-2", "LIN-1", "split")
+    )
+    assert split_depths("LIN-4", mixed) == ((2, 3, 5), ())
+    followups = _depth_target(("LIN-3", "LIN-2", "followup"), ("LIN-2", "LIN-1", "followup"))
+    assert split_depths("LIN-3", followups) == ((0, 1, 5), ())
+
+
+@pytest.mark.parametrize("configured, limit", [(None, RECOMMENDED_MAX_DEPTH), (3, 3), (0, 0)])
+def test_split_depths_max_depth_default_and_explicit(configured, limit):
+    target = _depth_target(("LIN-2", "LIN-1", "split"), split_max_depth=configured)
+    assert split_depths("LIN-2", target) == ((1, 2, limit), ())
+
+
+@pytest.mark.parametrize(
+    "source_key, target, exc_type",
+    [
+        ("LIN-2", _depth_target(split_max_depth="1"), TypeError),
+        ("LIN-2", _depth_target(split_max_depth=-1), ValueError),
+        ("LIN-2", object(), TypeError),
+        (" ", _depth_target(), ValueError),
+    ],
+    ids=["text-limit", "negative-limit", "not-a-target", "blank-source"],
+)
+def test_split_depths_rejects_invalid_input(source_key, target, exc_type):
+    with pytest.raises(exc_type):
+        split_depths(source_key, target)
+
+
+@pytest.mark.parametrize(
+    "edges, cycle",
+    [
+        ([("LIN-3", "LIN-2", "split"), ("LIN-2", "LIN-1", "split"), ("LIN-1", "LIN-2", "split")], {"LIN-1", "LIN-2"}),
+        ([("LIN-3", "LIN-3", "split")], {"LIN-3"}),
+        ([("LIN-3", "LIN-3", "followup")], {"LIN-3"}),
+    ],
+    ids=["cycle", "split-self-edge", "followup-self-edge"],
+)
+def test_split_depths_reports_an_ancestry_cycle(edges, cycle):
+    depths, defects = split_depths("LIN-3", _depth_target(*edges))
+    assert depths is None
+    assert [(defect.code, defect.field) for defect in defects] == [("ancestry-cycle", "ancestry")]
+    assert set(re.findall(r"LIN-\d+", defects[0].message)) == cycle
+    assert split_depths("LIN-3", _depth_target(*reversed(edges))) == (None, defects)
+
+
+def test_split_depths_ignores_a_cycle_the_source_cannot_reach():
+    target = _depth_target(("LIN-3", "LIN-2", "split"), ("LIN-8", "LIN-9", "split"), ("LIN-9", "LIN-8", "split"))
+    assert split_depths("LIN-3", target) == ((1, 2, 5), ())
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -2828,6 +2911,7 @@ def test_module_is_pure():
         "__future__",
         "collections.abc",
         "dataclasses",
+        "graphlib",
         "hashlib",
         "json",
         "re",
@@ -2844,8 +2928,9 @@ def test_module_is_pure():
     }
     allowed_symbols = {
         "dataclasses": {"asdict", "dataclass"},
+        "graphlib": {"CycleError", "TopologicalSorter"},
         "lib.evidence.criteria": {"criteria_evidence"},
-        "lib.factory_md": {"effective_estimate", "padded_estimate", "padding_text"},
+        "lib.factory_md": {"RECOMMENDED_MAX_DEPTH", "effective_estimate", "padded_estimate", "padding_text"},
         "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
         "lib.feeder_gates": {"github_refs", "parse_gate_lines", "unfenced_lines"},
         "lib.followups": {
