@@ -946,6 +946,9 @@ def _print_receipt(
     line("retry", report.decision)
 
 
+_CANONICAL_KEY = {"linear": re.compile(r"[A-Z][A-Z0-9]*-[1-9][0-9]*"), "github": re.compile(r"[1-9][0-9]*")}
+
+
 def _release_preview(argv: list[str]) -> int:
     """Preview both sides of one coordinated release from private fixtures; offline and read-only.
 
@@ -984,19 +987,33 @@ def _release_fixtures(
         raise ValueError("unknown pair schema")
     listed = _decode(tuple[tuple[Ref, RefStatus], ...], pair.pop("statuses", None))
     statuses = dict(listed)
-    if len(statuses) != len(listed):
+    # A Linear identifier names one ticket whichever repo its row is filed under.
+    linear_rows = {(ref.key, status) for ref, status in listed if ref.tracker == "linear"}
+    linear = dict(linear_rows)
+    if len(statuses) != len(listed) or len(linear) != len(linear_rows):
         raise ValueError("a ticket has two statuses")
     projects = {project.repo.lower(): project for project in config.projects}
     sides = {}
     for tracker in ("linear", "github"):
         side = pair.pop(tracker, None)
         consumer = _decode(Ref, side.get("consumer") if isinstance(side, dict) else None)
-        project = projects.get(normalize_repo(consumer.repo))
+        project = projects.get(consumer.repo)
         if project is None:
             raise ValueError("a side has no configured project")
         receipt = _decode(IntakeIssue, _read_object(receipts / f"{tracker}.json"))
+        for key, _ in receipt.blocked_by:
+            related = _canonical_ref(Ref("linear", consumer.repo, key))
+            if key in linear:
+                statuses[related] = linear[key]
         sides[tracker] = _decode(ReleaseSide, side, project=project, config=config, receipt=receipt)
     return _decode(ReleasePair, pair, **sides), statuses
+
+
+def _canonical_ref(ref: Ref) -> Ref:
+    """The spelling gate lines use, so one ticket is always one key. Raises ValueError for any other ticket key."""
+    if not _CANONICAL_KEY[ref.tracker].fullmatch(ref.key):
+        raise ValueError("ticket key is not canonical")
+    return replace(ref, repo=normalize_repo(ref.repo))
 
 
 def _read_object(path: Path) -> dict[str, Any]:
@@ -1021,7 +1038,8 @@ def _decode(kind: Any, value: Any, **trusted: object) -> Any:
             name for name, item in wanted.items() if item.default is MISSING and item.default_factory is MISSING
         }
         if required <= value.keys() <= wanted.keys():
-            return kind(**trusted, **{name: _decode(hints[name], item) for name, item in value.items()})
+            decoded = kind(**trusted, **{name: _decode(hints[name], item) for name, item in value.items()})
+            return _canonical_ref(decoded) if kind is Ref else decoded
     elif origin in (Union, UnionType):
         if value is None and NoneType in args:
             return None

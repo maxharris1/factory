@@ -662,3 +662,51 @@ def test_release_preview_cli_reports_both_sides(release_cli):
             word for word in private
             if word.strip() and word.lower() not in WORDS_ALSO_IN_FIXED_VOCABULARY and word.lower() in out.lower()
         ]
+
+
+def test_release_preview_cli_matches_statuses_to_canonical_tickets(release_cli):
+    done, still_open = RefStatus(Progress.DONE), RefStatus(Progress.OPEN)
+    upstream = Ref("github", "private-sentinel/upstream", "1")
+    mixed = replace(upstream, repo="Private-Sentinel/Upstream")
+    related = replace(CLI_LINEAR, receipt=replace(CLI_LINEAR.receipt, blocked_by=(("TEAM-8", "started"),)))
+    relation = Ref("linear", LINEAR_REPO, "TEAM-8")
+
+    for sides, ref, waiting in (
+        ({"github": with_blocker("github", 1)}, upstream, 2),
+        ({"github": with_blocker("github", 1)}, mixed, 2),
+        ({"linear": related}, relation, 1),
+        ({"linear": related}, replace(relation, repo=LINEAR_REPO.upper()), 1),
+        ({"linear": related}, replace(relation, repo=BLOCKER.repo), 1),
+    ):
+        for status, shown in ((still_open, "waits (blocker-open)"), (done, "ready")):
+            release_cli.write(**sides, statuses={**STATUSES, ref: status})
+            code, out, err = release_cli()
+            assert (code, err) == (0, "")
+            lines = out.splitlines()
+            assert lines[waiting].endswith(f": {shown}") and lines[3 - waiting].endswith(": ready"), ref
+
+    ready = render_preview(preview())
+    mixed_blocker = replace(BLOCKER, repo=BLOCKER.repo.upper())
+    for blocker, statuses in ((mixed_blocker, STATUSES), (BLOCKER, {mixed_blocker: still_open})):
+        release_cli.write(blocker=asdict(blocker), statuses=statuses)
+        assert release_cli() == (0, ready, "")
+    release_cli.write(statuses={**STATUSES, relation: still_open, replace(relation, repo=GITHUB_REPO): still_open})
+    assert release_cli() == (0, ready, "")
+
+    for rows in (
+        {upstream: done, mixed: still_open},
+        {upstream: done, mixed: done},
+        {relation: done, replace(relation, repo=GITHUB_REPO): still_open},
+        {replace(upstream, key="01"): still_open},
+        {replace(upstream, key="1 "): still_open},
+        {replace(upstream, repo=MALFORMED_REPO): still_open},
+        {replace(relation, key="team-8"): still_open},
+    ):
+        release_cli.write(github=with_blocker("github", 1), statuses={**STATUSES, **rows})
+        assert release_cli() == (2, "", UNREADABLE), rows
+
+    release_cli.write(blocker=asdict(replace(BLOCKER, key=BLOCKER.key.lower())))
+    assert release_cli() == (2, "", UNREADABLE)
+    lower = replace(related, receipt=replace(related.receipt, blocked_by=(("team-8", "started"),)))
+    release_cli.write(linear=lower, statuses={**STATUSES, relation: still_open})
+    assert release_cli() == (2, "", UNREADABLE)
