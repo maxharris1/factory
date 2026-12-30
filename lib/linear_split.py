@@ -2940,6 +2940,18 @@ def _add_native_blockers(
             return stop(SplitDefect("self-blocker-edge", "a part cannot block itself", part_id, "blocker_edges"))
         blockers_by_part.setdefault(part_id, []).append(blocker_id)
 
+    # An external key can name a sibling created by this split, so the preview's cycle check cannot see that edge.
+    part_by_id = {child.linear_id: child.part_id for child in children}
+    sibling_blockers = {
+        part_id: [part_by_id[blocker_id] for blocker_id in blocker_ids if blocker_id in part_by_id]
+        for part_id, blocker_ids in blockers_by_part.items()
+    }
+    try:
+        TopologicalSorter(sibling_blockers).prepare()
+    except CycleError as error:
+        msg = f"created children form a dependency cycle, blocker to blocked: {' -> '.join(error.args[1])}"
+        return stop(SplitDefect("dependency-cycle", msg, field="blocker_edges"))
+
     for child in children:
         if child.part_id not in blockers_by_part:
             continue
@@ -2961,7 +2973,10 @@ def _add_native_blockers(
             reconciled = _read_existing_blocks(client, child.linear_id, child.part_id)
             if isinstance(reconciled, SplitDefect) or blocker_id not in reconciled:
                 return stop(relation)
-            existing |= reconciled
+            if existing.intersection(blockers_by_part[child.part_id]) - reconciled:
+                msg = "a required Linear blocks relation disappeared during reconciliation"
+                return stop(SplitDefect("reconcile-drift", msg, part_id=child.part_id, field="blocker_edges"))
+            existing = reconciled
     return LinearSplitCreateResult(children=children, relations_added=tuple(relations_added))
 
 
