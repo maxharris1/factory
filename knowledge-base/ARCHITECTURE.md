@@ -394,11 +394,15 @@ for a missing receipt. The [store tests](../tests/test_operator_receipt.py) cove
 symlinks, foreign owners, loose modes and mismatched content, which it refuses.
 
 [Linear action application](../lib/linear_act.py) accepts only pre-PR Linear
-tickets. Passing `receipt_dir` to `apply` requires explicit `approvals`. A repeat
-click checks the original request's receipt and, when needed, its Linear comment
-marker. A confirmed or uncertain post blocks another write for the same binding
-([retry tests](../tests/test_operator_receipt.py)). The [settings worker](../lib/settings_apply.py)
-omits `receipt_dir` and still checks the incoming request's marker.
+tickets. It checks explicit `approvals` before opening the database or contacting
+Linear. Passing `receipt_dir` requires those approvals. A repeat click checks the
+original receipt and, when needed, its Linear comment marker. If the initial
+marker lookup fails, it leaves no pending receipt. While a post remains uncertain,
+the worker returns `failed` for that request ID because [audit reconciliation](../lib/max_actions.py)
+treats `refused` as permission to retry. A confirmed or uncertain post blocks
+another write for the same binding ([retry tests](../tests/test_operator_receipt.py)).
+The [settings worker](../lib/settings_apply.py) omits `receipt_dir` and still
+checks the incoming request's marker.
 
 ## Two routing questions
 

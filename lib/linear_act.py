@@ -108,18 +108,14 @@ def _marker(request_id: str) -> str:
     return f"<!-- dashboard-act {request_id} -->"
 
 
-def _post(linear: LinearClient, issue: str, request_id: str, body: str) -> str:
-    marker = _marker(request_id)
-    found = linear.find_comment(issue, marker)
-    return found if found is not None else linear.comment(issue, body.rstrip("\n") + "\n\n" + marker)
+def _post(linear: LinearClient, issue: str, request: LinearActRequest) -> str:
+    return linear.comment(issue, request.body.rstrip("\n") + "\n\n" + _marker(request.id))
 
 
 def _guarded_post(
     request: LinearActRequest, *, approver: str, approvals: Approvals | None, db: Path, receipt_dir: Path,
     linear: LinearClient, clock: Callable[[], float],
 ) -> tuple[str, str | None, str | None]:
-    if not max_actions.is_authorized_actor(request.actor, approver=approver, approvals=approvals):
-        return REFUSED, "not-approver", None
     with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as connection:
         context = max_actions.ticket_action_context(connection, request.repo, request.ticket_id)
     if context is None or context.channel != "pre-pr-linear" or _wait_refusal(request, context.ticket_wait):
@@ -132,45 +128,66 @@ def _guarded_post(
 
     issue = linear.issue_id(request.ticket_id)
     store = max_actions.PrivateReceiptStore(receipt_dir)
-    transport_failed = False
+    attempted = False
+    returned = False
 
-    def transport(pending: max_actions.OperatorActionReceipt) -> tuple[int, str]:
-        nonlocal transport_failed
-        try:
-            return 200, _post(linear, issue, pending.request_id, request.body)
-        except Exception:
-            transport_failed = True
-            raise
+    def lookup(receipt: max_actions.OperatorActionReceipt) -> str | None:
+        return linear.find_comment(issue, _marker(receipt.request_id))
 
-    report = max_actions.submit_guarded_action(
-        binding, actor=request.actor, request_id=request.id, approver=approver, approvals=approvals,
-        db=db, store=store, transport=transport, clock=clock,
-        tracker_lookup=lambda receipt: linear.find_comment(issue, _marker(receipt.request_id)),
+    report = max_actions.reconcile_receipt(
+        binding, actor=request.actor, approver=approver, approvals=approvals, db=db, store=store, tracker_lookup=lookup,
     )
-    if report.decision == "suppress_duplicate":
-        try:
-            receipt = store.read(report.binding_key)
-        except max_actions.ReceiptStoreError:
-            return REFUSED, "receipt-ambiguous", None
-        if report.comment_id and receipt and receipt.request_id == request.id:
-            return APPLIED, None, report.comment_id
-        return REFUSED, "already-posted", report.comment_id
+    if report.decision == "allow_submit":
+        # A failed marker read must leave no pending receipt. The guard rechecks the wait under lock.
+        found = linear.find_comment(issue, _marker(request.id))
+
+        def transport(_pending: max_actions.OperatorActionReceipt) -> tuple[int, str]:
+            nonlocal attempted, returned
+            if found is not None:
+                return 200, found
+            attempted = True
+            comment_id = _post(linear, issue, request)
+            returned = True
+            return 200, comment_id
+
+        report = max_actions.submit_guarded_action(
+            binding, actor=request.actor, request_id=request.id, approver=approver, approvals=approvals,
+            db=db, store=store, transport=transport, clock=clock, tracker_lookup=lookup,
+        )
+    # A refusal in the settings audit would authorize another submission.
+    if attempted and report.decision != "suppress_duplicate":
+        return FAILED, "receipt-ambiguous" if returned else "linear-uncertain", None
     if report.decision == "refuse_stale_wait":
         return REFUSED, "changed", None
     if report.decision == "refuse_unauthorized":
         return REFUSED, "not-approver", None
-    if report.decision == "suppress_ambiguous":
-        if transport_failed:
-            return FAILED, "linear-uncertain", None
-        return REFUSED, "receipt-ambiguous", None
-    return FAILED, "receipt-ambiguous", None
+    try:
+        receipt = store.read(report.binding_key)
+    except max_actions.ReceiptStoreError:
+        if report.evidence == "receipt-store-error":
+            return REFUSED, "receipt-ambiguous", None
+        return FAILED, "receipt-ambiguous", None
+    same_request = receipt is not None and receipt.request_id == request.id
+    if report.decision == "suppress_duplicate":
+        if same_request and report.comment_id:
+            return APPLIED, None, report.comment_id
+        if receipt and not same_request and not attempted:
+            return REFUSED, "already-posted", report.comment_id
+        return FAILED, "receipt-ambiguous", None
+    if same_request:
+        return FAILED, "receipt-ambiguous", None
+    return REFUSED, "receipt-ambiguous", None
 
 
 def apply(request: LinearActRequest, *, approver: str, db: Path | None, clock: Callable[[], float],
           linear: LinearClient | None = None, linear_configured: bool = False,
           approvals: Approvals | None = None, receipt_dir: Path | None = None) -> AuditEntry:
     new = None
-    if not is_approver(request.actor, approver):
+    if receipt_dir is None and approvals is None:
+        authorized = is_approver(request.actor, approver)
+    else:
+        authorized = max_actions.is_authorized_actor(request.actor, approver=approver, approvals=approvals)
+    if not authorized:
         result, error = REFUSED, "not-approver"
     elif db is None or not _has_file(db):
         result, error = REFUSED, "no-orch-db"
@@ -183,7 +200,10 @@ def apply(request: LinearActRequest, *, approver: str, db: Path | None, clock: C
             elif linear is None:
                 result, error = FAILED, "no-linear-key"
             elif receipt_dir is None:
-                new = _post(linear, linear.issue_id(request.ticket_id), request.id, request.body)
+                issue = linear.issue_id(request.ticket_id)
+                new = linear.find_comment(issue, _marker(request.id))
+                if new is None:
+                    new = _post(linear, issue, request)
                 result, error = APPLIED, None
             else:
                 result, error, new = _guarded_post(

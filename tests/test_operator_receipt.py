@@ -1361,13 +1361,38 @@ def test_linear_act_pr_attached_during_issue_lookup_stops_submission(db, plan_re
     assert not (client.markers or client.posts)
 
 
+def test_linear_act_pr_attached_during_marker_lookup_stops_submission(
+    db, plan_request, apply_plan, client, monkeypatch,
+):
+    def attach_pr(issue, marker):
+        source_row(db, "ENG-7", "ENG-7", "42")
+        db.commit()
+
+    monkeypatch.setattr(client, "find_comment", attach_pr)
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.error) == ("refused", "changed")
+    assert client.posts == []
+
+
 @pytest.mark.parametrize("actor,approvals", [
     ("bob", Approvals()), ("alice", None), ("alice", Approvals(logins=frozenset({"bob"}))),
 ])
-def test_linear_act_unauthorized_actor_touches_nothing(plan_request, apply_plan, client, root, actor, approvals):
+def test_linear_act_unauthorized_actor_touches_nothing(
+    plan_request, apply_plan, client, root, actor, approvals, monkeypatch,
+):
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened orch.db"))
     entry = apply_plan(replace(plan_request, actor=actor), approvals=approvals)
     assert (entry.result, entry.error) == ("refused", "not-approver")
     assert not (client.lookups or client.markers or client.posts or root.exists())
+
+
+@pytest.mark.parametrize("options", [
+    {"receipt_dir": None}, {"db": None}, {"linear": None}, {"linear": None, "linear_configured": True},
+])
+def test_linear_act_explicit_approvals_take_precedence(plan_request, apply_plan, client, options):
+    entry = apply_plan(plan_request, approvals=Approvals(logins=frozenset({"bob"})), **options)
+    assert (entry.result, entry.error) == ("refused", "not-approver")
+    assert not (client.lookups or client.markers or client.posts)
 
 
 def test_linear_act_unsafe_receipt_store_never_posts(plan_request, apply_plan, client, root):
@@ -1391,7 +1416,63 @@ def test_linear_act_issue_lookup_failure_leaves_no_receipt(plan_request, apply_p
     assert not (client.posts or root.exists())
 
 
+@pytest.mark.parametrize("request_id", ["request_12345678", "request_87654321"])
+def test_linear_act_marker_lookup_failure_allows_retry(plan_request, apply_plan, client, monkeypatch, request_id, root):
+    def unavailable(issue, marker):
+        raise LinearError("comments: HTTP 502")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "find_comment", unavailable)
+        entry = apply_plan(plan_request)
+    assert (entry.result, entry.error) == ("failed", "comments: HTTP 502")
+    assert not (client.posts or root.exists())
+    retry = apply_plan(replace(plan_request, id=request_id))
+    assert (retry.result, retry.new, len(client.posts)) == ("applied", UUID, 1)
+
+
+@pytest.mark.parametrize("fault", ["unconfirmed-id", "write", "read", "replay", "confirmed-read"])
+def test_linear_act_ambiguous_audit_blocks_resubmission(
+    plan_request, apply_plan, client, monkeypatch, tmp_path, store, spooled, fault,
+):
+    worker = partial(apply_plan, receipt_dir=tmp_path / "worker")
+
+    def unavailable(*args):
+        raise max_actions.ReceiptStoreError("unavailable")
+
+    with monkeypatch.context() as patch:
+        def send(issue, body):
+            client.posts.append((issue, body))
+            if fault in ("read", "write"):
+                patch.setattr(max_actions.PrivateReceiptStore, fault, unavailable)
+            return "invalid" if fault == "unconfirmed-id" else UUID
+
+        def confirm_then_lose_store(issue, marker):
+            if client.posts:
+                patch.setattr(max_actions.PrivateReceiptStore, "read", unavailable)
+                return UUID
+
+        if fault == "replay":
+            client.timeout = "before"
+            assert worker(plan_request).result == "failed"  # Crash before appending the audit.
+        elif fault == "confirmed-read":
+            client.timeout = "after"
+            patch.setattr(client, "find_comment", confirm_then_lose_store)
+        else:
+            patch.setattr(client, "comment", send)
+        entry = worker(plan_request)
+    assert len(client.posts) == 1
+    audit = tmp_path / "settings-audit.jsonl"
+    append_audit(audit, entry)
+    transport = Transport((202, None))
+    report = submit(
+        spooled.binding, store, tmp_path / "orch.db", transport, request_id="request_87654321", audit_path=audit,
+    )
+    assert (report.submitted, report.evidence, report.decision, transport.sent) == (
+        "unknown", "audit-failed", "suppress_ambiguous", [])
+    assert (entry.result, entry.new) == ("failed", None)
+
+
 def test_linear_act_unconfirmed_comment_id_is_ambiguous(plan_request, apply_plan, client, monkeypatch):
     monkeypatch.setattr(client, "comment", lambda issue, body: "invalid")
     entry = apply_plan(plan_request)
-    assert (entry.result, entry.error, entry.new) == ("refused", "receipt-ambiguous", None)
+    assert (entry.result, entry.error, entry.new) == ("failed", "receipt-ambiguous", None)
