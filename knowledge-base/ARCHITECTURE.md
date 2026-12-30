@@ -227,6 +227,16 @@ consumer keeps its configured base and own branch: a PR on another base or a sta
 target holds it, on every retry too, even once its blockers finish. The upstream is only read
 ([intake tests](../tests/test_verified_dependency_lifecycle.py)).
 
+Each later poll rechecks the fresh pins of tickets with open work. The pin is extended only
+if the proof still passes for the same PR, head, base and artifact. Any other result, a failed
+read included, marks it stale with a reason. The [ship gate](../lib/dispatch/holds.py) reads
+the proof again and refuses the APPROVE if a pin is stale, expired or no longer matches,
+whether or not the repo has a hold. The APPROVE stays unhandled. A pin that goes stale later
+also stops the merge, the handoff retry and the approver's ship, while PRs behind it in the
+merge queue can still merge. A stale pin never recovers, even if a new policy matches the new
+upstream head: only a newly recorded decision replaces it
+([recheck and ship tests](../tests/test_verified_dependency_lifecycle.py)).
+
 The offline [correction helper](../lib/correction_input.py) is disabled by default.
 It requires private operator authorization and a successful decision for the same
 source policy. It binds the source head, trusted base, artifact digest and allowed

@@ -20,7 +20,8 @@ from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, locked_write, must_write
-from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
+from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS, TERMINAL_STATES
+from lib.dispatch.holds import check_pin, pin_key, pin_stands
 from lib.dispatch.plan import (
     CYCLE_DEPTH,
     IssueAncestry,
@@ -162,8 +163,10 @@ from lib.queue import (
     SQLiteJobQueue,
     VerifiedPin,
     _has_table,
+    mark_pin_stale,
     pinned_blocked,
     rank,
+    refresh_pin,
     set_ticket_priority,
     stamp_pin,
 )
@@ -603,6 +606,22 @@ class _PinDecision(NamedTuple):
         return self.at + self.policy.max_read_age_seconds
 
 
+def _live_fresh_pins(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Fresh pins of tickets with work out, not of interrupted feeds: their retry gates them."""
+    ticket = "repo = pin.repo AND ticket_id = pin.ticket_id"
+    open_work = f"EXISTS (SELECT 1 FROM {FEEDER_TABLE} WHERE {ticket} AND state IN {FED} AND released = 0)"
+    if _has_table(connection, "ticket_state"):
+        tracked = f"SELECT 1 FROM ticket_state WHERE {ticket}"
+        ended = ", ".join(repr(state) for state in sorted(TERMINAL_STATES))
+        open_work = f"({open_work} OR EXISTS ({tracked})) AND NOT EXISTS ({tracked} AND workflow_state IN ({ended}))"
+    return connection.execute(
+        f"""SELECT * FROM verified_pins AS pin WHERE state = 'fresh' AND ({open_work} OR EXISTS (
+            SELECT 1 FROM jobs WHERE lower(repo) = pin.repo AND ticket_id = pin.ticket_id
+              AND state IN ('queued', 'running') AND recipient != 'grok'
+        ))"""
+    ).fetchall()
+
+
 def _check_proof_fresh(pins: Sequence[_PinDecision], now: float, repo: str, number: int) -> None:
     """Hold a verified feed whose proof ran out, so the next poll reads it again."""
     expired = [pin.blocker.label(repo) for pin in pins if pin.fresh_until <= now]
@@ -716,6 +735,7 @@ class Feeder:
         waits, critical, holds, recovery, gate_read, unblocks, tiers, pins = self._gates(
             candidates, states, pulls, refusals() | unfed, unlanded.keys() & refusable - split
         )
+        pin_errors = self._recheck_pins()
         for candidate in candidates:
             if candidate.ref in unlanded and candidate.ref not in waits:
                 template = candidate.template
@@ -753,7 +773,7 @@ class Feeder:
         held_pulls: dict[Ref, int] = {}
         busy = {candidate.ref.repo for candidate in candidates} if paused else set()
         errors = read_errors + stop_errors + target_errors + parent_errors + map_errors + recovery.errors
-        errors += linear_errors
+        errors += linear_errors + pin_errors
         if not gate_read:
             errors += 1
         order = sorted(candidates, key=lambda item: (
@@ -2932,6 +2952,30 @@ class Feeder:
                     _PinDecision(blocker, active[consumer, blocker], result, at)
                 )
         return results, pins
+
+    def _recheck_pins(self) -> int:
+        with self.queue.connect() as connection:
+            pins = _live_fresh_pins(connection)
+        if not pins:
+            return 0
+        checks = [(pin, check_pin(pin, self.verified_pins, clock=self.queue.now, log=self.log)) for pin in pins]
+
+        def work(connection: sqlite3.Connection) -> None:
+            for pin, check in checks:
+                if not pin_stands(connection, pin):
+                    continue
+                if check.reason_code is None and check.fresh_until > self.queue.now():
+                    refresh_pin(connection, *pin_key(pin), checked_at=check.at, fresh_until=check.fresh_until)
+                else:
+                    mark_pin_stale(
+                        connection, *pin_key(pin), at=check.at, stage="recheck",
+                        reason_code=check.reason_code or "stale-read",
+                    )
+
+        if bookkeeping_write(self.queue.connect, work, site="_recheck_pins", ledger=self.ledger):
+            return 0
+        self.log("feeder: verified pins not rechecked, orch.db is locked; retrying next poll")
+        return 1
 
     def _split_lineage(self, refs: Collection[Ref]) -> dict[Ref, frozenset[Ref]]:
         """Each GitHub ticket's trusted split ancestors, as their issue and PR refs."""

@@ -417,10 +417,9 @@ class T4Mixin:
         self.qa.enqueue(
             ticket, comment, head=current_head, review_round=reported_round or 0, trigger="approve"
         )
-        if _holds(ticket):
-            held = self.holds.gate(ticket, comment, current_head, accepted_ready=accepted_ready)
-            if held is not None:
-                return held
+        held = self.holds.gate(ticket, comment, current_head, accepted_ready=accepted_ready)
+        if held is not None:
+            return held
         with self._connect() as connection:
             self.followups.record(connection, ticket, comment, reported_round)
             if accepted_ready:

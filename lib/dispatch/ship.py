@@ -528,6 +528,8 @@ class ShipCoordinator:
                 if was_capped:
                     self._tell_not_handed_off(ticket, _HELD)
                 continue
+            if self.port.holds.refuse_stale_pins(ticket):
+                continue
             if self.port._checks_unproven(ticket, head) or self.port._pre_ready_unmet(ticket, head):
                 continue
             if was_capped and self.port._objected_since(ticket, comment, head):
