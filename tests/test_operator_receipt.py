@@ -10,7 +10,11 @@ import pytest
 
 from lib import max_actions, ownership
 from lib.orch_yml import Approvals, load_approvals
-from tests.test_dashboard import add_ticket, make_db
+from lib.settings_apply import AuditEntry, append_audit
+from tests.test_dashboard import add_job, add_ticket, make_db
+from tests.test_max_actions import body
+from tests.test_plan_size import MAX, SLASH_GO, parked
+from tests.test_settings_apply import Box
 
 REPO = "owner/repo"
 HEAD = "a" * 40
@@ -559,3 +563,394 @@ def test_store_refuses_oversize_or_mismatched_content(store, root, receipt):
     plant(root, other, valid)
     with pytest.raises(max_actions.ReceiptStoreError):
         store.read(other)
+
+
+UUID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+SLOTS = (
+    "CREATE TABLE IF NOT EXISTS device_slots (job_id TEXT PRIMARY KEY, device TEXT NOT NULL, "
+    "harness TEXT NOT NULL, os_user TEXT NOT NULL, placed_at REAL NOT NULL)"
+)
+
+
+def reconcile(binding, store, db, **options):
+    options = {"actor": "alice", "approver": "alice", "approvals": Approvals(), **options}
+    return max_actions.reconcile_receipt(binding, db=db, store=store, **options)
+
+
+def unposted(receipt, state, status=None):
+    return replace(receipt, submission_state=state, comment_id=None, http_status=status)
+
+
+def hold(db):
+    add_ticket(db, REPO, "42", state="awaiting-ok")
+    db.execute(
+        "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+        "VALUES (?, '42', ?, 'alice', 'label', '123', 0)", (REPO, HEAD),
+    )
+    db.commit()
+
+
+def handle(db, outcome):
+    db.execute("INSERT INTO handled_comments VALUES (?, '42', '456', ?)", (REPO, outcome))
+    db.execute("INSERT INTO handled_times VALUES (?, '42', '456', 7.0)", (REPO,))
+    db.commit()
+
+
+def linked_job(db, job_id, key, state="queued", created_at=1.0):
+    add_job(db, job_id, repo=REPO, ticket_id="42", state=state, created_at=created_at)
+    db.execute("UPDATE jobs SET source_comment_id = '456', dedupe_key = ? WHERE id = ?", (key, job_id))
+    db.commit()
+
+
+def parked_receipt(tmp_path, store, action):
+    flow = parked(tmp_path)
+    with closing(sqlite3.connect(flow.queue.path)) as connection:
+        binding = max_actions.binding_for(max_actions.ticket_action_context(connection, REPO, "42"), action)
+    store.write(max_actions.OperatorActionReceipt(binding, MAX, "request_12345678", 0, "submitted", "501", 201))
+
+    def report():
+        return reconcile(binding, store, flow.queue.path, actor=MAX, approver=MAX)
+
+    return flow, report
+
+
+def test_reconcile_replays_approve_plan_through_dispatcher(tmp_path, store):
+    flow, report = parked_receipt(tmp_path, store, "approve-plan")
+    before = report()
+    assert (before.submitted, before.evidence, before.comment_id) == ("submitted", "receipt", "501")
+    assert (before.handled, before.job_pickup, before.wait) == ("not_handled", "unknown", "current")
+    assert before.decision == "suppress_duplicate"
+
+    assert flow.say("501", SLASH_GO, MAX) == "resumed-build"
+    queued = report()
+    assert (queued.handled, queued.outcome, queued.handled_at) == ("handled", "resumed-build", flow.now[0])
+    assert (queued.job_pickup, queued.job_state, queued.device) == ("queued", "queued", None)
+    assert (queued.wait, queued.decision) == ("stale", "suppress_duplicate")
+
+    job = flow.claim("build")
+    with flow.queue.connect() as connection:
+        connection.execute(SLOTS)
+        connection.execute(
+            "INSERT INTO device_slots (job_id, device, harness, os_user, placed_at) VALUES (?, 'pc', 'claude', 'u', 0)",
+            (job.id,),
+        )
+    picked = report()
+    assert (picked.job_pickup, picked.job_id, picked.job_state, picked.device) == (
+        "picked_up", job.id, "running", "pc")
+    assert flow.restart_and_replay("501") == "resumed-build"
+    assert replace(report(), handled_at=None) == replace(picked, handled_at=None)
+    with flow.queue.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM jobs WHERE action = 'build'").fetchone()[0] == 1
+
+
+def test_reconcile_replays_split_as_not_applicable(tmp_path, store):
+    flow, report = parked_receipt(tmp_path, store, "split")
+    assert flow.say("501", body("split", plan_comment_id="500"), MAX) == "abandoned"
+    found = report()
+    assert (found.submitted, found.handled, found.outcome) == ("submitted", "handled", "abandoned")
+    assert (found.job_pickup, found.job_id) == ("not_applicable", None)
+    assert (found.wait, found.decision) == ("stale", "suppress_duplicate")
+
+
+@pytest.mark.parametrize("state,status,submitted,evidence", [
+    ("submitted", 200, "unknown", "http-status-insufficient"),
+    ("submitted", 201, "unknown", "http-status-insufficient"),
+    ("pending", 201, "unknown", "http-status-insufficient"),
+    ("spooled", 202, "spooled", "receipt-spooled"),
+])
+def test_reconcile_http_status_alone_is_not_submitted(
+    db, tmp_path, store, receipt, state, status, submitted, evidence,
+):
+    hold(db)
+    store.write(unposted(receipt, state, status))
+    found = reconcile(receipt.binding, store, tmp_path / "orch.db")
+    assert (found.submitted, found.evidence, found.comment_id) == (submitted, evidence, None)
+    assert (found.handled, found.job_pickup) == ("unknown", "unknown")
+
+
+@pytest.fixture
+def spooled(receipt, store):
+    binding = max_actions.ActionBinding(
+        REPO, "ENG-7", "pre-pr-linear", None, "waiting-max", "plan-size", "123", "approve-plan",
+    )
+    found = unposted(replace(receipt, binding=binding), "spooled", 202)
+    store.write(found)
+    return found
+
+
+def audit_line(path, receipt, result, new=None, **changes):
+    entry = AuditEntry(
+        id=receipt.request_id, actor="alice", requested_at=None, applied_at="now", device=None,
+        field=receipt.binding.action, previous="waiting-max", new=new, result=result, target="linear-act",
+    )
+    append_audit(path, replace(entry, **changes))
+
+
+@pytest.mark.parametrize("result,new,submitted,evidence", [
+    ("applied", UUID, "submitted", "audit"),
+    ("applied", "not an id", "unknown", "audit-applied-missing-id"),
+    ("refused", None, "not_submitted", "audit-refused"),
+    ("failed", None, "unknown", "audit-failed"),
+])
+def test_reconcile_spooled_linear_confirms_from_audit(
+    db, tmp_path, store, spooled, result, new, submitted, evidence,
+):
+    audit = tmp_path / "settings-audit.jsonl"
+    options = {"audit_path": audit}
+    assert reconcile(spooled.binding, store, tmp_path / "orch.db", **options).evidence == "receipt-spooled"
+    for changes in ({"id": "another_request_1"}, {"field": "split"}, {"target": "settings"}):
+        audit_line(audit, spooled, "applied", UUID, **changes)
+    assert reconcile(spooled.binding, store, tmp_path / "orch.db", **options).evidence == "receipt-spooled"
+    audit_line(audit, spooled, result, new)
+    with audit.open("ab") as file:
+        file.write(b"{broken\n\xff\n[]\n")
+    found = reconcile(spooled.binding, store, tmp_path / "orch.db", **options)
+    assert (found.submitted, found.evidence) == (submitted, evidence)
+    assert found.comment_id == (UUID if submitted == "submitted" else None)
+
+
+def park_plan_size(db):
+    add_ticket(db, REPO, "ENG-7", tracker="linear", state="waiting-max")
+    db.execute("UPDATE ticket_state SET paused_question_id = '123' WHERE ticket_id = 'ENG-7'")
+    db.execute(
+        "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, 'ENG-7', '123', 'waiting-max-size')",
+        (REPO,),
+    )
+    db.commit()
+
+
+@pytest.mark.parametrize("mode,omit,error", [(0o666, (), "untrusted-mode"), (0o644, ("body",), "bad-keys")])
+def test_reconcile_reads_a_refusal_made_before_the_request_was_parsed(
+    db, tmp_path, store, spooled, mode, omit, error,
+):
+    park_plan_size(db)
+    box = Box(tmp_path)
+    request_id = box.linear_act(action="approve-plan", omit=omit)
+    (box.spool / f"{request_id}.json").chmod(mode)
+    store.write(replace(spooled, request_id=request_id))
+
+    def report():
+        return reconcile(spooled.binding, store, tmp_path / "orch.db", audit_path=box.applier.audit_path)
+
+    assert (report().evidence, report().decision) == ("receipt-spooled", "suppress_duplicate")
+    (entry,) = box.run()
+    assert (entry.result, entry.error, entry.target, entry.field) == ("refused", error, None, None)
+    assert box.run() == []
+    found = report()
+    assert (found.submitted, found.evidence, found.wait, found.decision) == (
+        "not_submitted", "audit-refused", "current", "allow_submit")
+    db.execute("UPDATE ticket_state SET paused_question_id = '124'")
+    db.commit()
+    assert report().decision == "refuse_stale_wait"
+
+
+@pytest.mark.parametrize("changes", [
+    {"id": "another_request_1"}, {"device": "pc"}, {"field": "slot_max"}, {"target": "job"}, {"result": "pending"},
+])
+def test_reconcile_ignores_untargeted_lines_that_are_not_its_refusal(db, tmp_path, store, spooled, changes):
+    audit = tmp_path / "settings-audit.jsonl"
+    audit_line(audit, spooled, **{"result": "refused", "target": None, "field": None, **changes})
+    found = reconcile(spooled.binding, store, tmp_path / "orch.db", audit_path=audit)
+    assert (found.evidence, found.decision) == ("receipt-spooled", "suppress_duplicate")
+
+
+APPLIED, MISSING_ID, FAILED = ("applied", UUID), ("applied", "not an id"), ("failed", None)
+REFUSED, UNPARSED = ("refused", None), ("refused", None, {"target": None, "field": None})
+
+
+@pytest.mark.parametrize("lines,submitted,evidence,decision", [
+    ((APPLIED, REFUSED), "submitted", "audit", "suppress_duplicate"),
+    ((APPLIED, UNPARSED), "submitted", "audit", "suppress_duplicate"),
+    ((APPLIED, FAILED), "submitted", "audit", "suppress_duplicate"),
+    ((APPLIED, MISSING_ID), "submitted", "audit", "suppress_duplicate"),
+    ((MISSING_ID, REFUSED), "unknown", "audit-applied-missing-id", "suppress_ambiguous"),
+    ((MISSING_ID, FAILED), "unknown", "audit-applied-missing-id", "suppress_ambiguous"),
+    ((FAILED, REFUSED), "unknown", "audit-failed", "suppress_ambiguous"),
+    ((FAILED, UNPARSED), "unknown", "audit-failed", "suppress_ambiguous"),
+    ((REFUSED, UNPARSED), "not_submitted", "audit-refused", "allow_submit"),
+])
+def test_reconcile_audit_keeps_the_strongest_evidence_in_any_order(
+    db, tmp_path, store, spooled, lines, submitted, evidence, decision,
+):
+    park_plan_size(db)
+    for name, ordered in (("forward", lines), ("backward", lines[::-1])):
+        audit = tmp_path / name
+        for result, new, *changes in ordered:
+            audit_line(audit, spooled, result, new, **(changes[0] if changes else {}))
+        found = reconcile(spooled.binding, store, tmp_path / "orch.db", audit_path=audit)
+        assert (found.submitted, found.evidence, found.wait, found.decision) == (
+            submitted, evidence, "current", decision)
+        assert found.comment_id == (UUID if submitted == "submitted" else None)
+
+
+def test_reconcile_reads_only_a_bounded_regular_audit_file(db, tmp_path, store, spooled, monkeypatch):
+    audit = tmp_path / "settings-audit.jsonl"
+    audit_line(audit, spooled, "applied", UUID)
+    line = audit.read_bytes()
+    monkeypatch.setattr(max_actions, "_MAX_AUDIT_BYTES", len(line) + 10)
+
+    def evidence(path):
+        return reconcile(spooled.binding, store, tmp_path / "orch.db", audit_path=path).evidence
+
+    audit.write_bytes(b"x" * 100 + b"\n" + line)
+    assert evidence(audit) == "audit"
+    audit.write_bytes(line + b"x" * 100 + b"\n")
+    assert evidence(audit) == "receipt-spooled"
+    link = tmp_path / "link"
+    link.symlink_to(audit)
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    for path in (link, fifo, tmp_path):
+        assert evidence(path) == "audit-unreadable"
+
+
+def test_reconcile_tracker_lookup_confirms_and_ignores_bad_ids(db, tmp_path, store, receipt):
+    lost = unposted(receipt, "timeout_uncertain")
+    store.write(lost)
+    seen = []
+
+    def lookup(answer):
+        def call(found):
+            seen.append(found)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return reconcile(receipt.binding, store, tmp_path / "orch.db", tracker_lookup=call)
+
+    found = lookup("456")
+    assert (found.submitted, found.comment_id, found.evidence) == ("submitted", "456", "tracker")
+    for bad in (None, "not an id", 456):
+        found = lookup(bad)
+        assert (found.submitted, found.comment_id, found.evidence) == ("unknown", None, "receipt-timeout_uncertain")
+    found = lookup(RuntimeError("down"))
+    assert (found.submitted, found.evidence) == ("unknown", "tracker-lookup-error")
+    assert found.decision == "suppress_ambiguous"
+    assert seen == [lost] * 5
+
+
+@pytest.mark.parametrize("outcome,key", [
+    ("resumed-build", "t5:x"),
+    ("queued-retry-fix", "retry:x"),
+    ("overruled-finding", "t1:x"),
+])
+def test_reconcile_job_pickup_states_and_latest_event(db, tmp_path, store, receipt, outcome, key):
+    store.write(receipt)
+    hold(db)
+    handle(db, outcome)
+    linked_job(db, "wake", "t7:x", created_at=0.0)
+
+    def report():
+        db.commit()
+        return reconcile(receipt.binding, store, tmp_path / "orch.db")
+
+    missing = report()
+    assert (missing.handled, missing.handled_at, missing.job_pickup, missing.job_id) == (
+        "handled", 7.0, "unknown", None)
+    linked_job(db, "work", key)
+    linked_job(db, "later", f"{key}:2", created_at=2.0)
+    assert (report().job_pickup, report().job_id) == ("queued", "work")
+    db.execute(SLOTS)
+    db.execute(
+        "INSERT INTO device_slots (job_id, device, harness, os_user, placed_at) VALUES ('work', 'pc', 'claude', 'u', 0)")
+    assert (report().job_pickup, report().device) == ("picked_up", "pc")
+    db.executemany(
+        "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at) "
+        "VALUES ('work', ?, '42', 'build', 'claude', ?, '', 0)",
+        [(REPO, "released-claimed"), (REPO, "dead")],
+    )
+    for state in ("done", "failed", "cancelled"):
+        db.execute("UPDATE jobs SET state = ? WHERE id = 'work'", (state,))
+        found = report()
+        assert (found.job_pickup, found.job_state, found.job_event) == ("finished", state, "dead")
+    db.execute("DROP TABLE jobs")
+    assert report().job_pickup == "unknown"
+
+
+def test_reconcile_never_writes_orch_db(db, tmp_path, store, receipt):
+    store.write(receipt)
+    hold(db)
+    handle(db, "queued-retry-fix")
+    linked_job(db, "work", "retry:x")
+    path = tmp_path / "orch.db"
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    path.chmod(0o400)
+    before = hashlib.sha256(path.read_bytes()).digest()
+    found = reconcile(receipt.binding, store, path)
+    assert (found.handled, found.job_pickup, found.wait) == ("handled", "queued", "current")
+    assert hashlib.sha256(path.read_bytes()).digest() == before
+
+
+class Untouchable:
+    def __getattr__(self, name):
+        raise AssertionError(f"read {name}")
+
+    def __fspath__(self):
+        raise AssertionError("opened")
+
+    def __call__(self, receipt):
+        raise AssertionError("looked up")
+
+
+@pytest.mark.parametrize("options", [{"actor": "mallory"}, {"approver": None}, {"approvals": None}])
+def test_unauthorized_reads_nothing(binding, options):
+    trap = Untouchable()
+    assert reconcile(binding, trap, trap, audit_path=trap, tracker_lookup=trap, **options) == max_actions.ReceiptReport(
+        binding.binding_key, evidence="unauthorized", decision="refuse_unauthorized",
+    )
+
+
+@pytest.mark.parametrize("state,status,current,stale", [
+    (None, None, "allow_submit", "refuse_stale_wait"),
+    ("refused", 409, "allow_submit", "refuse_stale_wait"),
+    ("posted", 201, "suppress_duplicate", "suppress_duplicate"),
+    ("spooled", 202, "suppress_duplicate", "suppress_duplicate"),
+    ("pending", None, "suppress_ambiguous", "suppress_ambiguous"),
+    ("timeout_uncertain", None, "suppress_ambiguous", "suppress_ambiguous"),
+    ("failed", 502, "suppress_ambiguous", "suppress_ambiguous"),
+    ("submitted", 201, "suppress_ambiguous", "suppress_ambiguous"),
+    ("unknown", None, "suppress_ambiguous", "suppress_ambiguous"),
+])
+def test_reconcile_decision_table(db, tmp_path, store, receipt, state, status, current, stale):
+    hold(db)
+    if state == "posted":
+        store.write(receipt)
+    elif state is not None:
+        store.write(unposted(receipt, state, status))
+    path = tmp_path / "orch.db"
+    unreadable = "suppress_duplicate" if current == "suppress_duplicate" else "suppress_ambiguous"
+
+    found = reconcile(receipt.binding, store, path)
+    assert (found.wait, found.decision) == ("current", current)
+    db.execute("UPDATE ship_holds SET approve_comment_id = '124'")
+    db.commit()
+    found = reconcile(receipt.binding, store, path)
+    assert (found.wait, found.decision) == ("stale", stale)
+    db.execute("ALTER TABLE tracked_tickets DROP COLUMN tracker")
+    db.commit()
+    found = reconcile(receipt.binding, store, path)
+    assert (found.wait, found.decision) == ("unknown", unreadable)
+    found = reconcile(receipt.binding, store, tmp_path / "missing.db")
+    assert (found.handled, found.job_pickup, found.wait, found.decision) == (
+        "unknown", "unknown", "unknown", unreadable)
+    assert not (tmp_path / "missing.db").exists()
+
+
+def test_reconcile_decision_refuses_a_changed_plan_event(tmp_path, store):
+    flow = parked(tmp_path)
+    with flow.queue.connect() as connection:
+        binding = max_actions.binding_for(max_actions.ticket_action_context(connection, REPO, "42"), "approve-plan")
+    assert reconcile(binding, store, flow.queue.path).decision == "allow_submit"
+    with flow.queue.connect() as connection:
+        connection.execute("DELETE FROM plan_events")
+    assert reconcile(binding, store, flow.queue.path).decision == "refuse_stale_wait"
+
+
+def test_reconcile_decision_fails_closed_on_a_bad_receipt(db, tmp_path, store, root, receipt):
+    hold(db)
+    plant(root, receipt.binding.binding_key, b"{private")
+    trap = Untouchable()
+    assert reconcile(
+        receipt.binding, store, tmp_path / "orch.db", audit_path=trap, tracker_lookup=trap,
+    ) == max_actions.ReceiptReport(
+        receipt.binding.binding_key, evidence="receipt-store-error", decision="suppress_ambiguous",
+    )
