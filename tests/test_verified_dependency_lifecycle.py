@@ -58,6 +58,43 @@ def test_expired_pin_refuses_claim(jobs):
     assert jobs.claim("codex") is None
 
 
+def test_stale_pin_allows_driver_wake(jobs):
+    wake = jobs.enqueue(replace(REQUEST, action="blocked", recipient="grok"), dedupe_key="wake")
+    with jobs.connect() as db:
+        stale(db)
+    assert jobs.claim("codex") is None
+    assert jobs.claim("grok").id == wake.id
+    released = jobs.release(wake.id, owner="grok")
+    jobs.clock = lambda: 620
+    assert jobs.mark_timed_out(released)
+
+
+@pytest.mark.parametrize("reason", ["expired", "stale"])
+def test_pin_hold_prevents_queued_timeout(tmp_path, reason):
+    jobs = queue.SQLiteJobQueue(tmp_path / "queue.db", clock=lambda: 10)
+    job = jobs.enqueue(REQUEST, dedupe_key="job")
+    other = jobs.enqueue(replace(REQUEST, repo="other/repo", recipient="claude"), dedupe_key="other")
+    with jobs.connect() as db:
+        pin = PIN if reason == "expired" else replace(PIN, fresh_until=700)
+        queue.stamp_pin(db, pin, at=10)
+        if reason == "stale":
+            stale(db)
+    jobs.clock = lambda: 620
+    assert jobs.claim("codex") is None
+    assert not jobs.mark_timed_out(job)
+    assert jobs.mark_timed_out(other)
+    assert jobs.outstanding() == (job,)
+    with jobs.connect() as db:
+        rows = db.execute("SELECT job_id FROM job_events WHERE event = 'timed-out'")
+        assert [row[0] for row in rows] == [other.id]
+
+
+def test_pin_expiry_does_not_protect_running_job_from_timeout(jobs):
+    running = jobs.claim("codex")
+    jobs.clock = lambda: 620
+    assert jobs.mark_timed_out(running)
+
+
 def test_fresh_pin_claims(jobs):
     assert jobs.claim("codex").request == REQUEST
 

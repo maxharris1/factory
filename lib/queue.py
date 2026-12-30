@@ -1141,18 +1141,28 @@ class SQLiteJobQueue:
         with self._connect() as connection:
             from lib.qa_proof_placement import no_qualification_hold, no_submitted_attempt_for_job
 
+            params = [now, now, job.id, expected]
             predicate += no_submitted_attempt_for_job(connection)
             if job.state == "running":
                 predicate += _no_remote_start(connection) + _not_claimed(connection)
             elif job.request.recipient in HARNESSES:
                 predicate += no_qualification_hold(connection)
+            if job.state == "queued" and job.request.recipient != "grok" and _has_table(connection, "verified_pins"):
+                predicate += f"""
+                    AND NOT EXISTS (
+                        SELECT 1 FROM verified_pins
+                        WHERE repo = lower(jobs.repo) AND ticket_id = jobs.ticket_id
+                          AND ({_BLOCKING_PIN})
+                    )
+                """
+                params.append(now)
             changed = connection.execute(
                 f"""
                 UPDATE jobs
                 SET state = 'failed', finished_at = ?, last_activity_at = ?
                 WHERE id = ? AND {predicate}
                 """,
-                (now, now, job.id, expected),
+                params,
             ).rowcount
             if changed:
                 _ensure_job_events(connection)
@@ -1276,6 +1286,7 @@ class VerifiedPin:
 
 
 _PIN_STAGES = ("intake", "recheck", "claim", "handoff")
+_BLOCKING_PIN = "state = 'stale' OR fresh_until <= ?"
 
 
 def ensure_verified_pin_tables(connection: sqlite3.Connection) -> None:
@@ -1379,7 +1390,7 @@ def pinned_blocked(connection: sqlite3.Connection, now: float) -> frozenset[tupl
         return frozenset()
     return frozenset(
         (repo, ticket_id) for repo, ticket_id in connection.execute(
-            "SELECT repo, ticket_id FROM verified_pins WHERE state = 'stale' OR fresh_until <= ?",
+            f"SELECT repo, ticket_id FROM verified_pins WHERE {_BLOCKING_PIN}",
             (now,),
         )
     )
@@ -1678,7 +1689,7 @@ def claim_order(
     )
     held = held_repos(connection)
     blocked = ownership.Blocked(connection)
-    blocked_by_pins = pinned_blocked(connection, now)
+    blocked_by_pins = frozenset() if recipient == "grok" else pinned_blocked(connection, now)
     candidates = [
         Candidate(
             str(job_id), str(repo), str(ticket_id), str(action), float(created_at), is_resume(detail)

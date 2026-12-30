@@ -195,9 +195,12 @@ alone is insufficient ([target tests](../tests/test_verified_dependency.py)).
 
 The [queue](../lib/queue.py) stores each verified dependency pin by repository,
 ticket and blocker. If any pin is stale or has reached its stored expiry,
-`claim_order` skips that ticket, even after a restart without a recheck. Claims
-leave the history alone. A recheck can extend a fresh pin. Replacing a stale
-pin requires a new decision and preserves the earlier events
+`claim_order` skips queued work for that ticket, even after a restart without
+a recheck. The timeout sweep leaves that work queued while the pin blocks it.
+Pins never block driver notifications to `grok`. Those notifications and
+already running jobs keep their usual timeouts. Claims leave the history alone.
+A recheck can extend a fresh pin. Replacing a stale pin requires a new decision
+and preserves the earlier events
 ([lifecycle tests](../tests/test_verified_dependency_lifecycle.py)).
 
 A new `followup_filings` row records the source issue of the PR whose review made the
