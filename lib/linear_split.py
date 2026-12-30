@@ -2613,18 +2613,10 @@ def _resolve_child_write_inputs(
     return child.team_id, child.project_id, state_id, label_ids
 
 
-def _settle_unconfirmed_child(
-    proposal: LinearSplitProposal,
-    child: LinearChildSpec,
+def _check_resolved_drift(
     resolved: Mapping[str, CreatedLinearChild],
-    client: LinearSplitClient,
-    project: Project,
-    specs_by_part: Mapping[str, LinearChildSpec],
-    unconfirmed_message: str,
-) -> CreatedLinearChild | SplitDefect:
-    reconciled = _reconcile_children(proposal, client, project, specs_by_part)
-    if isinstance(reconciled, SplitDefect):
-        return reconciled
+    reconciled: Mapping[str, CreatedLinearChild],
+) -> SplitDefect | None:
     for part_id, prior in resolved.items():
         current = reconciled.get(part_id)
         if current is None or (current.linear_id, current.identifier, current.branch) != (
@@ -2634,12 +2626,48 @@ def _settle_unconfirmed_child(
         ):
             msg = f"previously verified child {part_id} changed during reconciliation"
             return SplitDefect("reconcile-drift", msg, part_id=part_id, field="children")
-    if unexpected := sorted(set(reconciled) - set(resolved) - {child.part_id}):
-        msg = f"unexpected child {', '.join(unexpected)} appeared during reconciliation"
-        return SplitDefect("reconcile-drift", msg, part_id=unexpected[0], field="children")
-    if (settled := reconciled.get(child.part_id)) is not None:
-        return settled
-    return SplitDefect("write-unconfirmed", unconfirmed_message, part_id=child.part_id, field="create")
+    return None
+
+
+def _reconcile_before_create(
+    proposal: LinearSplitProposal,
+    resolved: dict[str, CreatedLinearChild],
+    client: LinearSplitClient,
+    project: Project,
+    specs_by_part: Mapping[str, LinearChildSpec],
+) -> SplitDefect | None:
+    reconciled = _reconcile_children(proposal, client, project, specs_by_part)
+    if isinstance(reconciled, SplitDefect):
+        return reconciled
+    if (drift := _check_resolved_drift(resolved, reconciled)) is not None:
+        return drift
+    for part_id, found in reconciled.items():
+        resolved.setdefault(part_id, found)
+    return None
+
+
+def _settle_unconfirmed_child(
+    proposal: LinearSplitProposal,
+    child: LinearChildSpec,
+    resolved: dict[str, CreatedLinearChild],
+    client: LinearSplitClient,
+    project: Project,
+    specs_by_part: Mapping[str, LinearChildSpec],
+    unconfirmed_message: str,
+) -> SplitDefect | None:
+    reconciled = _reconcile_children(proposal, client, project, specs_by_part)
+    if isinstance(reconciled, SplitDefect):
+        return reconciled
+    if (drift := _check_resolved_drift(resolved, reconciled)) is not None:
+        return drift
+    if child.part_id not in reconciled:
+        if unexpected := sorted(set(reconciled) - set(resolved) - {child.part_id}):
+            msg = f"unexpected child {', '.join(unexpected)} appeared during reconciliation"
+            return SplitDefect("reconcile-drift", msg, part_id=unexpected[0], field="children")
+        return SplitDefect("write-unconfirmed", unconfirmed_message, part_id=child.part_id, field="create")
+    for part_id, found in reconciled.items():
+        resolved.setdefault(part_id, found)
+    return None
 
 
 def _outcome_detail(outcome: object, prefix: str) -> str:
@@ -2736,6 +2764,15 @@ def create_linear_split_children(
             msg = f"rendered description for {child.part_id} does not carry one clean child marker"
             return stop(SplitDefect("invalid-child-marker", msg, part_id=child.part_id, field="description"))
 
+        if (
+            reconcile_defect := _reconcile_before_create(
+                proposal, resolved, client, target.project, specs_by_part
+            )
+        ) is not None:
+            return stop(reconcile_defect)
+        if child.part_id in resolved:
+            continue
+
         unconfirmed_message: str | None = None
         outcome: object = None
         try:
@@ -2766,11 +2803,11 @@ def create_linear_split_children(
             else:
                 unconfirmed_message = f"Linear issue creation returned unexpected {type(outcome).__name__}"
 
-        settled = _settle_unconfirmed_child(
-            proposal, child, resolved, client, target.project, specs_by_part, unconfirmed_message
-        )
-        if isinstance(settled, SplitDefect):
-            return stop(settled)
-        resolved[child.part_id] = settled
+        if (
+            settle_defect := _settle_unconfirmed_child(
+                proposal, child, resolved, client, target.project, specs_by_part, unconfirmed_message
+            )
+        ) is not None:
+            return stop(settle_defect)
 
     return LinearSplitCreateResult(children=_ordered_children(proposal, resolved))

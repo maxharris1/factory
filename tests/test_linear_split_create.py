@@ -1372,6 +1372,7 @@ def test_create_refuses_untrusted_mismatched_or_stale_decision_before_each_write
         {"issues": _page()},
         source_reply,
         scope_reply,
+        {"issues": _page()},
         {"issueCreate": {"success": True, "issue": part1_node}},
         edited_between,
     )
@@ -1401,9 +1402,11 @@ def test_create_writes_children_in_scope_and_uses_returned_branch_verbatim() -> 
         {"issues": _page()},
         source_reply,
         scope_reply,
+        {"issues": _page()},
         {"issueCreate": {"success": True, "issue": part1_node}},
         source_reply,
         scope_reply,
+        {"issues": _page(part1_node)},
         {"issueCreate": {"success": True, "issue": part2_node}},
     )
     result = create_linear_split_children(
@@ -1429,9 +1432,11 @@ def test_create_writes_children_in_scope_and_uses_returned_branch_verbatim() -> 
         LINEAR_SPLIT_CHILDREN_QUERY,
         LINEAR_SPLIT_SOURCE_QUERY,
         LINEAR_TEAM_SCOPE_QUERY,
+        LINEAR_SPLIT_CHILDREN_QUERY,
         LINEAR_ISSUE_CREATE_MUTATION,
         LINEAR_SPLIT_SOURCE_QUERY,
         LINEAR_TEAM_SCOPE_QUERY,
+        LINEAR_SPLIT_CHILDREN_QUERY,
         LINEAR_ISSUE_CREATE_MUTATION,
     ]
     creates = _mutations(fake)
@@ -1461,9 +1466,11 @@ def test_create_allows_unassigned_children_when_project_has_no_taker_filter() ->
         {"issues": _page()},
         source_reply,
         scope_reply,
+        {"issues": _page()},
         {"issueCreate": {"success": True, "issue": part1_node}},
         source_reply,
         scope_reply,
+        {"issues": _page(part1_node)},
         {"issueCreate": {"success": True, "issue": part2_node}},
     )
     result = create_linear_split_children(
@@ -1516,6 +1523,7 @@ def test_returned_issue_out_of_scope_stops_before_next_write(
         {"issues": _page()},
         source_reply,
         scope_reply,
+        {"issues": _page()},
         {"issueCreate": {"success": True, "issue": bad_part1}},
     )
     result = create_linear_split_children(
@@ -1595,6 +1603,7 @@ def test_create_stops_privately_on_unresolved_label_and_write_refused(db: Databa
         {"issues": _page()},
         source_reply,
         scope_reply,
+        {"issues": _page()},
     )
     res_refused = create_linear_split_children(
         proposal,
@@ -1620,6 +1629,7 @@ def test_create_unconfirmed_write_reconciles_once_without_retry() -> None:
         {"issues": _page()},
         source_reply,
         scope_reply,
+        {"issues": _page()},
         TimeoutError("secret-echo-timeout"),
         {"issues": _page()},
     )
@@ -1642,10 +1652,12 @@ def test_create_unconfirmed_write_reconciles_once_without_retry() -> None:
         {"issues": _page()},
         source_reply,
         scope_reply,
+        {"issues": _page()},
         TimeoutError("secret-echo-timeout"),
         {"issues": _page(part1_node)},
         source_reply,
         scope_reply,
+        {"issues": _page(part1_node)},
         {"issueCreate": {"success": True, "issue": part2_node}},
     )
     res_settled = create_linear_split_children(
@@ -1669,9 +1681,11 @@ def test_create_unconfirmed_write_reconciles_once_without_retry() -> None:
         {"issues": _page()},
         source_reply,
         scope_reply,
+        {"issues": _page()},
         {"issueCreate": {"success": True, "issue": part1_node}},
         source_reply,
         scope_reply,
+        {"issues": _page(part1_node)},
         TimeoutError("secret-echo-2"),
         {"issues": _page(drifted_part1, part2_node)},
     )
@@ -1741,6 +1755,7 @@ def test_reconcile_adopts_existing_children_before_retry() -> None:
         {"issues": _page(prose_mention, part1_node)},
         source_reply,
         scope_reply,
+        {"issues": _page(prose_mention, part1_node)},
         {"issueCreate": {"success": True, "issue": part2_node}},
     )
     first_result = create_linear_split_children(
@@ -1878,3 +1893,226 @@ def test_reconcile_adopts_existing_children_before_retry() -> None:
         assert bad_result.children == ()
         assert bad_result.stopped is not None and bad_result.stopped.code == expected_code
         assert _mutations(fake_bad) == []
+
+
+class _SharedLinearSplitStore:
+    def __init__(
+        self,
+        source_reply: dict[str, Any],
+        scope_reply: dict[str, Any],
+        *,
+        on_after_store: Callable[[str, dict[str, Any]], None] | None = None,
+        on_before_query: Callable[[str], None] | None = None,
+        unconfirm_parts: set[str] | None = None,
+    ) -> None:
+        self.source_reply = source_reply
+        self.scope_reply = scope_reply
+        self.on_after_store = on_after_store
+        self.on_before_query = on_before_query
+        self.unconfirm_parts = set() if unconfirm_parts is None else set(unconfirm_parts)
+        self.issues: list[dict[str, Any]] = []
+        self.created_parts: list[str] = []
+        self._next_number = 10
+
+    def _linear_request(self, document: dict[str, Any]) -> Any:
+        query = document["query"]
+        if self.on_before_query is not None:
+            self.on_before_query(query)
+        if query == LINEAR_SPLIT_CHILDREN_QUERY:
+            return {"data": {"issues": _page(*list(self.issues))}}
+        if query == LINEAR_SPLIT_SOURCE_QUERY:
+            return {"data": self.source_reply}
+        if query == LINEAR_TEAM_SCOPE_QUERY:
+            return {"data": self.scope_reply}
+        if query == LINEAR_ISSUE_CREATE_MUTATION:
+            sent = document["variables"]["input"]
+            markers, _ = find_child_markers(sent["description"])
+            part_id = markers[0].part_id
+            number = self._next_number
+            self._next_number += 1
+            node = {
+                "id": f"child-{number}",
+                "identifier": f"AUT-{number}",
+                "title": sent["title"],
+                "description": sent["description"],
+                "project": {"id": sent["projectId"]},
+                "team": {"id": sent["teamId"]},
+                "assignee": None if sent["assigneeId"] is None else {"id": sent["assigneeId"]},
+                "gitBranchName": f"Max/AUT-{number}-{part_id}",
+            }
+            self.issues.append(node)
+            self.created_parts.append(part_id)
+            if self.on_after_store is not None:
+                self.on_after_store(part_id, node)
+            if part_id in self.unconfirm_parts:
+                self.unconfirm_parts.remove(part_id)
+                raise TimeoutError(f"delayed-timeout-{part_id}")
+            return {"data": {"issueCreate": {"success": True, "issue": node}}}
+        raise AssertionError(f"unexpected query: {query}")
+
+
+def test_reconcile_adopts_children_created_by_overlapping_calls() -> None:
+    source_reply, scope_reply, target, proposal, decision, approvals = _create_fixture()
+    retry_results: list[LinearSplitCreateResult] = []
+    ran_retry = False
+
+    def run_retry_while_part1_response_delayed(part_id: str, _node: dict[str, Any]) -> None:
+        nonlocal ran_retry
+        if part_id == "part-1" and not ran_retry:
+            ran_retry = True
+            retry_results.append(
+                create_linear_split_children(
+                    proposal,
+                    decision,
+                    client=LinearIntakeClient(store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+
+    store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_after_store=run_retry_while_part1_response_delayed,
+    )
+    original = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(retry_results) == 1
+    retry = retry_results[0]
+
+    assert store.created_parts == ["part-1", "part-2"]
+    assert retry.ok is True
+    assert retry.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=False),
+    )
+    assert original.ok is True
+    assert original.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=False),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=True),
+    )
+
+    followup = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert store.created_parts == ["part-1", "part-2"]
+    assert followup.ok is True
+    assert followup.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=True),
+    )
+
+    scope_retry_results: list[LinearSplitCreateResult] = []
+    ran_scope_retry = False
+
+    def run_retry_during_scope_read(query: str) -> None:
+        nonlocal ran_scope_retry
+        if query == LINEAR_TEAM_SCOPE_QUERY and not ran_scope_retry:
+            ran_scope_retry = True
+            scope_retry_results.append(
+                create_linear_split_children(
+                    proposal,
+                    decision,
+                    client=LinearIntakeClient(scope_store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+
+    scope_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_before_query=run_retry_during_scope_read,
+    )
+    scope_original = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(scope_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(scope_retry_results) == 1
+    assert scope_store.created_parts == ["part-1", "part-2"]
+    assert scope_original.ok is True
+    assert scope_original.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=True),
+    )
+
+    timeout_retry_results: list[LinearSplitCreateResult] = []
+    ran_timeout_retry = False
+
+    def run_retry_before_timeout_settles(part_id: str, _node: dict[str, Any]) -> None:
+        nonlocal ran_timeout_retry
+        if part_id == "part-1" and not ran_timeout_retry:
+            ran_timeout_retry = True
+            timeout_retry_results.append(
+                create_linear_split_children(
+                    proposal,
+                    decision,
+                    client=LinearIntakeClient(timeout_store, REPOS),
+                    target=target,
+                    approvals=approvals,
+                    activate=True,
+                )
+            )
+
+    timeout_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_after_store=run_retry_before_timeout_settles,
+        unconfirm_parts={"part-1"},
+    )
+    timeout_original = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(timeout_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert len(timeout_retry_results) == 1
+    assert timeout_store.created_parts == ["part-1", "part-2"]
+    assert timeout_original.ok is True
+    assert timeout_original.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=True),
+        CreatedLinearChild("part-2", "child-11", "AUT-11", "Max/AUT-11-part-2", adopted=True),
+    )
+
+    def mutate_part1_after_store(part_id: str, _node: dict[str, Any]) -> None:
+        if part_id == "part-1":
+            drift_store.issues[0] = {**drift_store.issues[0], "id": "child-mutated"}
+
+    drift_store = _SharedLinearSplitStore(
+        source_reply,
+        scope_reply,
+        on_after_store=mutate_part1_after_store,
+    )
+    drift_result = create_linear_split_children(
+        proposal,
+        decision,
+        client=LinearIntakeClient(drift_store, REPOS),
+        target=target,
+        approvals=approvals,
+        activate=True,
+    )
+    assert drift_store.created_parts == ["part-1"]
+    assert drift_result.ok is False
+    assert drift_result.stopped is not None and drift_result.stopped.code == "reconcile-drift"
+    assert drift_result.children == (
+        CreatedLinearChild("part-1", "child-10", "AUT-10", "Max/AUT-10-part-1", adopted=False),
+    )
