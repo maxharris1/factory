@@ -370,6 +370,10 @@ An [operator action receipt](../lib/max_actions.py) binds the project, ticket,
 channel, head, wait and action with a SHA-256 key. Only a PR can supply a head.
 Changing a criterion requires the stop comment ID. The [receipt tests](../tests/test_operator_receipt.py)
 cover these checks and rejection of recognizable tokens in identifiers.
+The [private receipt store](../lib/max_actions.py) keeps one receipt per key in a
+`0700` directory of `0600` files and replaces each one atomically. It returns nothing
+for a missing receipt. The [store tests](../tests/test_operator_receipt.py) cover
+symlinks, foreign owners, loose modes and mismatched content, which it refuses.
 
 ## Two routing questions
 
