@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from math import inf
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from lib.dispatch.constants import (
     _NOT_FINISHED,
@@ -36,10 +36,11 @@ from lib.dispatch.types import (
     Comment,
     HoldCarry,
     MovedHeadProbe,
-    RetryableShipError,
+    PinCheck,
     ReviewActions,
     ShipError,
     TrackedTicket,
+    VerifiedPinStaleError,
 )
 from lib.dispatch.verdict.repeat import Stop
 from lib.factory_md import DEFAULT_HOLD_APPROVER, DEFAULT_HOLD_LABEL, HoldConfig
@@ -62,22 +63,10 @@ from lib.update_check import MovedHead
 from lib.verified_dependency import evaluate_verified_dependency
 
 if TYPE_CHECKING:
-    from lib.feeder.runner import VerifiedPins
+    from lib.feeder.runner import Feeder, VerifiedPins
 
 _HELD_BASE_UPDATE = "held-base-update"
 ALWAYS_HELD = ("supabase/migrations/**", ".github/**", "factory.md")
-
-
-class VerifiedPinStaleError(RetryableShipError, ShipError):
-    """A verified pin refused the ship before any write was sent."""
-
-    retryable = True
-
-
-class PinCheck(NamedTuple):
-    reason_code: str | None
-    at: float
-    fresh_until: float
 
 
 def pin_key(pin: sqlite3.Row) -> tuple[str, str, str]:
@@ -146,6 +135,7 @@ def _ok_head(comment: Comment) -> str | None:
 class HoldPort(Protocol):
     qa: QaCoordinator
     review: ReviewCoordinator
+    feeder: Feeder | None
     _merged_repos: set[str]
 
     def _approval_covers(self, ticket: TrackedTicket, approved_head: str, head: str) -> bool: ...
@@ -305,42 +295,64 @@ class HoldCoordinator:
 
     def refuse_stale_pins(self, ticket: TrackedTicket) -> bool:
         """Whether a verified pin refuses this ship, recording each refusal once. Proof
-        that passes here never extends the pin."""
+        that passes here never extends the pin. The proof is read outside any transaction,
+        so the pins are read again after it: one that went stale, expired or was stamped
+        meanwhile refuses too."""
         with self.connect() as connection:
-            pins = connection.execute(
-                "SELECT * FROM verified_pins WHERE repo = ? AND ticket_id = ?",
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchall()
-        refused = [(pin, reason) for pin in pins if (reason := self._pin_refusal(pin)) is not None]
-        if not refused:
+            pins = self._pins(connection, ticket)
+        if not pins:
             return False
+        checks = {
+            (pin["blocker"], pin["decided_at"]): self._check_pin(pin)
+            for pin in pins if pin["state"] == "fresh" and pin["fresh_until"] > self.queue.now()
+        }
+        refused = False
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            for pin, reason in refused:
-                if not pin_stands(connection, pin) or self._last_pin_event(connection, pin) == ("handoff", reason):
+            now = self.queue.now()
+            for pin in self._pins(connection, ticket):
+                last = self._last_pin_event(connection, pin)
+                check = checks.get((pin["blocker"], pin["decided_at"]))
+                if pin["state"] == "stale":
+                    reason = last[1] or "stale-evidence"
+                elif pin["fresh_until"] <= now:
+                    reason = "stale-read"
+                elif check is None:
+                    refused = True  # Stamped since the first read: the next poll checks it.
                     continue
-                mark_pin_stale(connection, *pin_key(pin), at=self.queue.now(), stage="handoff", reason_code=reason)
+                elif check.reason_code is None and check.fresh_until > now:
+                    continue
+                else:
+                    reason = check.reason_code or "stale-read"
+                refused = True
+                if last == ("handoff", reason):
+                    continue
+                mark_pin_stale(connection, *pin_key(pin), at=now, stage="handoff", reason_code=reason)
                 if self.log is not None:
                     self.log(
                         f"ship refused: {ticket.repo}#{ticket.ticket_id} verified pin on {pin['blocker']}: {reason}"
                     )
             connection.commit()
-        return True
+        return refused
 
-    def _pin_refusal(self, pin: sqlite3.Row) -> str | None:
-        if pin["state"] == "stale":
-            with self.connect() as connection:
-                _stage, reason = self._last_pin_event(connection, pin)
-            return reason or "stale-evidence"
-        if pin["fresh_until"] <= self.queue.now():
-            return "stale-read"
-        feeder = getattr(self.port, "feeder", None)
+    def require_fresh_pins(self, ticket: TrackedTicket) -> None:
+        """Raise, before a ship writes anything, when a verified pin refuses it."""
+        if self.refuse_stale_pins(ticket):
+            raise VerifiedPinStaleError("verified-pin-stale")
+
+    @staticmethod
+    def _pins(connection: sqlite3.Connection, ticket: TrackedTicket) -> list[sqlite3.Row]:
+        return connection.execute(
+            "SELECT * FROM verified_pins WHERE repo = ? AND ticket_id = ?",
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchall()
+
+    def _check_pin(self, pin: sqlite3.Row) -> PinCheck:
+        feeder = self.port.feeder
         if feeder is None:
-            return "unauthorized-mode"
-        check = check_pin(pin, feeder.verified_pins, clock=self.queue.now, log=self.log)
-        if check.reason_code is None and pin["fresh_until"] <= check.at:
-            return "stale-read"
-        return check.reason_code
+            now = self.queue.now()
+            return PinCheck("unauthorized-mode", now, now)
+        return check_pin(pin, feeder.verified_pins, clock=self.queue.now, log=self.log)
 
     @staticmethod
     def _last_pin_event(connection: sqlite3.Connection, pin: sqlite3.Row) -> tuple[str, str | None]:
@@ -929,8 +941,7 @@ class HoldCoordinator:
         """Ship exactly head in the repo's ship_mode, or raise. No fallback."""
         if not _is_full_sha(head):
             raise ShipError(f"ship head {head!r} is not a 40-character SHA")
-        if self.refuse_stale_pins(ticket):
-            raise VerifiedPinStaleError("verified-pin-stale")
+        self.require_fresh_pins(ticket)
         mode = ship_mode(ticket.factory.ship)
         if mode == "fast-forward":
             self.port._review_actions(ticket).fast_forward(

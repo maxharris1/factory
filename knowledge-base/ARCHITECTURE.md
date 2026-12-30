@@ -231,8 +231,10 @@ Each later poll rechecks the fresh pins of tickets with open work. The pin is ex
 if the proof still passes for the same PR, head, base and artifact. Any other result, a failed
 read included, marks it stale with a reason. The [ship gate](../lib/dispatch/holds.py) reads
 the proof again and refuses the APPROVE if a pin is stale, expired or no longer matches,
-whether or not the repo has a hold. The APPROVE stays unhandled. A pin that goes stale later
-also stops the merge, the handoff retry and the approver's ship, while PRs behind it in the
+whether or not the repo has a hold. After those reads it checks every pin's state and expiry
+once more, so a pin that changed or expired meanwhile refuses too. The APPROVE stays unhandled.
+A pin that goes stale later also stops the merge, the handoff and its retry, the
+reconciliation of an earlier handoff and the approver's ship, while PRs behind it in the
 merge queue can still merge. A stale pin never recovers, even if a new policy matches the new
 upstream head: only a newly recorded decision replaces it
 ([recheck and ship tests](../tests/test_verified_dependency_lifecycle.py)).

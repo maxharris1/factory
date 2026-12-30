@@ -109,8 +109,12 @@ class T4Mixin:
             return False, "blocked-evidence-check"
         if state == "fixing" and self._carry_waits(ticket, approved_head):
             return False, "approve-carry-waits"
-        if stale_state and self.ship.reconcile_handoff(ticket, reading_comment_id=comment.id):
-            return True, "handed-off-reconciled"
+        if stale_state:
+            reconciled = self.ship.reconcile_handoff(ticket, reading_comment_id=comment.id)
+            if reconciled is None:
+                return False, "verified-pin-stale"
+            if reconciled:
+                return True, "handed-off-reconciled"
         if stale_state or reported_round != review_round + 1:
             self._wake_comment_problem(
                 ticket, comment, "stale", "stale-approve"
@@ -461,6 +465,7 @@ class T4Mixin:
         if ship == "handoff":
             if owner_drafted:
                 return self._enter_merge_queue(ticket, comment, current_head)
+            self.holds.require_fresh_pins(ticket)
             try:
                 note = self._review_actions(ticket).handoff(ticket, current_head)
             except AlreadyMergedShip:

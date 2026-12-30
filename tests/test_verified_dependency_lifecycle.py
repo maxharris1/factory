@@ -6,8 +6,7 @@ from pathlib import Path
 import pytest
 
 from lib import queue
-from lib.dispatch.holds import VerifiedPinStaleError
-from lib.dispatch.types import CIResult, Comment, LabelEvent, ShipError
+from lib.dispatch.types import CIResult, Comment, LabelEvent, ShipError, VerifiedPinStaleError
 from lib.dispatcher import Dispatcher
 from lib.factory_md import HoldConfig
 from lib.feeder import Feeder, runner
@@ -1448,6 +1447,189 @@ def test_handoff_retry_waits_while_the_pin_is_stale(tmp_path, monkeypatch):
     run.intake.change = moved(head_sha=OTHER)
     for _ in range(2):
         run.process(run.approve)
+    assert run.actions.handoffs == []
+    with run.intake.queue.connect() as db:
+        rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()
+    assert [tuple(row) for row in rows] == [("failed", "eligible")]
+
+
+def ship_records(run):
+    with run.intake.queue.connect() as db:
+        return [
+            [tuple(row) for row in db.execute(query)] for query in (
+                "SELECT status FROM ship_intents WHERE ticket_id = 'TEAM-10'",
+                "SELECT comment_id FROM handoff_approvals WHERE ticket_id = 'TEAM-10'",
+                "SELECT workflow_state FROM ticket_state WHERE ticket_id = 'TEAM-10'",
+            )
+        ]
+
+
+def drifted_to_building(tmp_path):
+    run = PinnedConsumer(tmp_path, ship="handoff")
+    with run.intake.queue.connect() as db:
+        db.execute("UPDATE ticket_state SET workflow_state = 'building' WHERE ticket_id = 'TEAM-10'")
+    run.actions.states.clear()
+    return run, replace(run.ticket(run.approve), draft=False)
+
+
+@pytest.mark.parametrize("polled", [True, False], ids=["marked-by-the-poll", "read-by-the-gate"])
+def test_reconciling_a_handoff_leaves_the_approve_unhandled_while_the_pin_is_stale(tmp_path, polled):
+    run, snapshot = drifted_to_building(tmp_path)
+    run.intake.change = failed_ci
+    if polled:
+        run.poll()
+    for _ in range(2):
+        run.dispatcher.process(snapshot)
+    assert run.handled() is None
+    assert run.actions.states == [] and ship_records(run) == [[], [], [("building",)]]
+    assert run.pin()[1][-1] == ("handoff", "stale", "unsuccessful-required-check")
+
+
+def test_later_poll_does_not_reconcile_a_handled_approve_while_the_pin_is_stale(tmp_path):
+    run, snapshot = drifted_to_building(tmp_path)
+    run.dispatcher.process(replace(snapshot, draft=None))
+    assert run.handled() == "stale-approve"
+    run.intake.change = failed_ci
+    run.dispatcher.process(snapshot)
+    assert run.actions.states == [] and ship_records(run) == [[], [], [("building",)]]
+
+
+def test_reconciling_a_handoff_with_a_fresh_pin_records_the_approve(tmp_path):
+    run, snapshot = drifted_to_building(tmp_path)
+    run.dispatcher.process(snapshot)
+    assert run.handled() == "handed-off-reconciled"
+    assert ship_records(run) == [[("completed",)], [("approve-1",)], [("handed-off",)]]
+
+
+UPSTREAM_8 = replace(UPSTREAM, key="TEAM-8")
+
+
+def pinned_twice(tmp_path, ship, during):
+    """TEAM-10 pinned on TEAM-7 until 1301 and on TEAM-8 until 1361, at 1296. Every
+    read proves its pin, and during(run, blocker, n) runs inside the nth read of blocker."""
+    run = PinnedConsumer(tmp_path, ship=ship)
+    intake = run.intake
+    reads = []
+
+    def read(pair, policy):
+        blocker = pair[1].key
+        reads.append(blocker)
+        during(run, blocker, reads.count(blocker))
+        now = ReadEnvelope(read_at=intake.now[0])
+        evidence = evidence_for(intake.queue, "TEAM-7", replace(PR, read=now), [APPROVAL])
+        return moved(number=policy.expected_pr_number)(evidence)
+
+    second = replace(POLICY, dependency=UPSTREAM_8, expected_pr_number=43)
+    run.feeder.verified_pins = VerifiedPins({**PINNED, (ENROLLED, UPSTREAM_8): second}, read)
+    with intake.queue.connect() as db:
+        db.execute("UPDATE verified_pins SET fresh_until = 1301")
+        stamp_10(db, blocker="TEAM-8", number=43, at=1061)
+    intake.now[0] = 1296
+    return run
+
+
+def stamp_10(db, *, at, blocker="TEAM-7", number=42):
+    until = at + POLICY.max_read_age_seconds
+    queue.stamp_pin(
+        db, queue.VerifiedPin(*EDGE_10[:2], blocker, "TEAM-10", "org/repo", number, HEAD, BASE, DIGEST, at, at, until),
+        at=at,
+    )
+
+
+@pytest.mark.parametrize("ship", ["merge", "handoff"])
+@pytest.mark.parametrize("nth", [1, 2])
+def test_pin_that_expires_while_another_is_read_refuses_the_ship(tmp_path, ship, nth):
+    def expire(run, blocker, n):
+        if (blocker, n) == ("TEAM-8", nth):
+            run.intake.now[0] = 1301
+
+    run = pinned_twice(tmp_path, ship, expire)
+    process_refused(run)
+    with run.intake.queue.connect() as db:
+        assert queue.pinned_blocked(db, run.intake.now[0]) == {EDGE_10[:2]}
+        assert events(db)[-1][3:] == ("TEAM-7", 1301, "handoff", "stale", "stale-read")
+
+
+def test_two_pins_that_stay_fresh_through_every_read_ship(tmp_path):
+    def last_moment(run, blocker, n):
+        run.intake.now[0] = 1300
+
+    run = pinned_twice(tmp_path, "merge", last_moment)
+    run.process(run.approve)
+    assert (run.handled(), run.actions.merges) == ("merged", [(True, CONSUMER_HEAD)])
+
+
+def process_refused(run):
+    """A refusal after the gate ends the poll with an error; the next poll's gate waits."""
+    for _ in range(2):
+        try:
+            run.process(run.approve)
+        except VerifiedPinStaleError:
+            pass
+    assert run.handled() is None
+    assert run.actions.merges == run.actions.handoffs == []
+
+
+@pytest.mark.parametrize("ship", ["merge", "handoff"])
+@pytest.mark.parametrize("nth", [1, 2])
+def test_pin_marked_stale_while_its_proof_is_read_refuses_the_ship(tmp_path, ship, nth):
+    def recheck(run, blocker, n):
+        if (blocker, n) == ("TEAM-7", nth):
+            with run.intake.queue.connect() as db:
+                queue.mark_pin_stale(db, *EDGE_10, at=1296, stage="recheck", reason_code="moved-head")
+
+    run = pinned_twice(tmp_path, ship, recheck)
+    process_refused(run)
+    with run.intake.queue.connect() as db:
+        assert [event[3:] for event in events(db)[-2:]] == [
+            ("TEAM-7", 1296, "recheck", "stale", "moved-head"), ("TEAM-7", 1296, "handoff", "stale", "moved-head"),
+        ]
+
+
+@pytest.mark.parametrize("blocker, number", [("TEAM-7", 42), ("TEAM-9", 44)], ids=["replaced", "added"])
+def test_pin_stamped_during_the_read_waits_for_its_own_check(tmp_path, blocker, number):
+    def stamp(run, read, n):
+        if (read, n) == ("TEAM-8", 1):
+            with run.intake.queue.connect() as db:
+                stamp_10(db, blocker=blocker, number=number, at=1296)
+
+    run = pinned_twice(tmp_path, "merge", stamp)
+    assert run.gate() == REFUSED
+    with run.intake.queue.connect() as db:
+        assert events(db)[-1][3:] == (blocker, 1296, "intake", "fresh", None)
+        assert queue.pinned_blocked(db, 1296) == frozenset()
+
+
+def test_pin_that_expires_after_the_gate_refuses_the_handoff(tmp_path, monkeypatch):
+    run = PinnedConsumer(tmp_path, ship="handoff")
+    run.factory = replace(run.factory, finish_line="merge")
+    until = run.pin()[0]["fresh_until"]
+
+    def reread(ticket):
+        run.intake.now[0] = until
+        return False
+
+    monkeypatch.setattr(run.dispatcher, "_owner_drafted", reread)
+    process_refused(run)
+    assert ship_records(run)[0] == []
+
+
+def test_pin_that_expires_during_a_handoff_retry_keeps_the_retry(tmp_path, monkeypatch):
+    run = PinnedConsumer(tmp_path, ship="handoff")
+    error = ShipError("not sent")
+    error.write_confirmed = False
+    with monkeypatch.context() as patch:
+        patch.setattr(run.actions, "handoff", raises(error))
+        run.process(run.approve)
+    until = run.pin()[0]["fresh_until"]
+
+    def gate(*args, **kwargs):
+        run.intake.now[0] = until
+
+    monkeypatch.setattr(run.dispatcher, "_approve_local_gate", gate)
+    with pytest.raises(VerifiedPinStaleError):
+        run.process(run.approve)
+    run.process(run.approve)
     assert run.actions.handoffs == []
     with run.intake.queue.connect() as db:
         rows = db.execute("SELECT status, redrive FROM ship_intents WHERE ticket_id = 'TEAM-10'").fetchall()

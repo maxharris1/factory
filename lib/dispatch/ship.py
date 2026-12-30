@@ -577,6 +577,7 @@ class ShipCoordinator:
                 continue
             try:
                 if policy == "handoff":
+                    self.port.holds.require_fresh_pins(ticket)
                     try:
                         note = self.port._review_actions(ticket).handoff(ticket, head)
                     except AlreadyMergedShip:
@@ -873,7 +874,9 @@ class ShipCoordinator:
         ticket: TrackedTicket,
         *,
         reading_comment_id: str | None = None,
-    ) -> bool:
+    ) -> bool | None:
+        """Whether a building ticket was already handed off and is now recorded so. None
+        when it would be, but a stale verified pin refuses it."""
         if ticket.factory.ship != "handoff" or ticket.factory.finish_line == "merge":
             return False
         if ticket.draft is not False:
@@ -899,6 +902,8 @@ class ShipCoordinator:
             and bool(standing[1].get("head"))
             and self.port._approval_carries(ticket, standing[1]["head"], head)
         )
+        if self.port.holds.refuse_stale_pins(ticket):
+            return None
         self.port._write_state_label(ticket, "handed-off")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")

@@ -610,7 +610,8 @@ def _live_fresh_pins(connection: sqlite3.Connection) -> list[sqlite3.Row]:
     """Fresh pins of tickets with work out, not of interrupted feeds: their retry gates them."""
     ticket = "repo = pin.repo AND ticket_id = pin.ticket_id"
     open_work = f"EXISTS (SELECT 1 FROM {FEEDER_TABLE} WHERE {ticket} AND state IN {FED} AND released = 0)"
-    if _has_table(connection, "ticket_state"):
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(ticket_state)")}
+    if {"repo", "ticket_id", "workflow_state"} <= columns:
         tracked = f"SELECT 1 FROM ticket_state WHERE {ticket}"
         ended = ", ".join(repr(state) for state in sorted(TERMINAL_STATES))
         open_work = f"({open_work} OR EXISTS ({tracked})) AND NOT EXISTS ({tracked} AND workflow_state IN ({ended}))"
