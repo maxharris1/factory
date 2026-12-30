@@ -286,8 +286,12 @@ every verified result of that consumer, and an enabled gate holds the consumer e
 its native blockers complete. A valid pairing that only lacks proof waits on its native
 blockers. Ordinary consumers keep their results and waits. The gate never closes or
 completes the original.
-Passing it makes the consumer eligible for work and does not mean both PRs can merge: a
-human must reconcile them first ([gate tests](../tests/test_correction_gate.py)).
+The correction must pass at least the original's required checks on the same base branch.
+The original's approval never counts for it, nor does one for a ticket on another
+tracker: either attempt holds the consumer like an invalid relationship.
+Passing selects only the correction's head, artifact and files. It makes the consumer
+eligible for work and does not mean both PRs can merge: a human must reconcile them
+first ([gate tests](../tests/test_correction_gate.py)).
 
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or

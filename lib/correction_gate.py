@@ -2,7 +2,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import ClassVar, Literal, TypeGuard, get_args
+from typing import ClassVar, Literal, TypeGuard, TypeVar, get_args
 
 from lib.feeder.runner import validate_linear_branch
 from lib.feeder_gates import ATTENTION_CYCLE, GateLines, Ref, RefStatus, Wait, blocker_waits
@@ -60,6 +60,7 @@ class CorrectionPairing:
     operator: str = field(repr=False)
     private: bool = False
     authorized: bool = False
+    correction_files: Files = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,10 @@ class RelationshipReport:
     decisions: Mapping[Ref, CorrectionDecision]
     resolved: Mapping[Ref, CorrectionPairing]
     untouched: frozenset[Ref]
+
+
+def _ordered(found: Collection[CorrectionGateReason]) -> tuple[CorrectionGateReason, ...]:
+    return tuple(code for code in get_args(CorrectionGateReason) if code in found)
 
 
 def _canon_ref(ref: object) -> Ref | None:
@@ -126,7 +131,11 @@ def _canon_pairing(pairing: object) -> CorrectionPairing:
             files=tuple(sorted(files)) if _valid_files(files) else files,
             plan_files=tuple(sorted(plan_files)) if _valid_files(plan_files) else plan_files,
         )
-    return replace(pairing, consumer=consumer, prepared=prepared)
+    corrected = pairing.correction_files
+    return replace(
+        pairing, consumer=consumer, prepared=prepared,
+        correction_files=tuple(sorted(corrected)) if _valid_files(corrected) else corrected,
+    )
 
 
 def _has_refs(pairing: CorrectionPairing) -> bool:
@@ -151,9 +160,12 @@ def _pairing_reasons(pairing: CorrectionPairing) -> set[CorrectionGateReason]:
         prepared.source.repo != prepared.correction.repo
         or validate_linear_branch(prepared.branch, issue_key=prepared.correction.key) is not None
         or type(pairing.correction_pr) is not int or pairing.correction_pr < 1
-        or not _valid_files(prepared.files)
+        or not _valid_files(prepared.files) or not _valid_files(pairing.correction_files)
+        or pairing.correction_files == prepared.files
     ):
         found.add("correction-unpaired")
+    if pairing.correction_head_sha == prepared.source_head_sha:
+        found.add("correction-inherited-approval")
     plan_drift = any(planned is not None and planned != bound for planned, bound in (
         (prepared.plan_branch, prepared.branch), (prepared.plan_source_sha, prepared.source_head_sha),
         (prepared.plan_base_sha, prepared.base_sha), (prepared.plan_files, prepared.files),
@@ -189,8 +201,8 @@ def _conflicts(left: CorrectionPairing, right: CorrectionPairing) -> bool:
     ):
         return False
     return _with_plan(left).prepared != _with_plan(right).prepared or (
-        (left.correction_pr, left.correction_head_sha, left.correction_artifact_digest)
-        != (right.correction_pr, right.correction_head_sha, right.correction_artifact_digest)
+        (left.correction_pr, left.correction_head_sha, left.correction_artifact_digest, left.correction_files)
+        != (right.correction_pr, right.correction_head_sha, right.correction_artifact_digest, right.correction_files)
     )
 
 
@@ -286,7 +298,7 @@ def check_relationships(
                     found.add("correction-conflict")
                 if any(_stale_result(result, expected) for result in seen):
                     found.add("correction-stale")
-        reasons = tuple(code for code in get_args(CorrectionGateReason) if code in found)
+        reasons = _ordered(found)
         for ref in names.get(consumer, [consumer]):
             decisions[ref] = CorrectionDecision(ref, reasons)
             if not reasons:
@@ -294,44 +306,156 @@ def check_relationships(
     return RelationshipReport(MappingProxyType(decisions), MappingProxyType(resolved), untouched)
 
 
-def _pinned_result_proves(result: VerifiedDependencyResult | None, blocker: Ref, pairing: CorrectionPairing) -> bool:
-    if result is None or result.satisfied is not True or result.mode != "verified-review-head":
-        return False
+Edge = tuple[Ref, Ref]
+_T = TypeVar("_T")
+
+
+def _by_edge(items: Mapping[Edge, _T]) -> dict[Edge, _T]:
+    return {
+        (_canon_ref(consumer) or consumer, _canon_ref(blocker) or blocker): item
+        for (consumer, blocker), item in items.items()
+    }
+
+
+def _exact_policy(
+    result: VerifiedDependencyResult | None, blocker: Ref, pairing: CorrectionPairing,
+) -> VerifiedDependencyPolicy | None:
+    if (
+        result is None or result.satisfied is not True or result.reason_code is not None
+        or result.mode != "verified-review-head" or type(result.pr_number) is not int or result.pr_number < 1
+        or (result.pr_number == pairing.correction_pr) is not (blocker == pairing.prepared.correction)
+    ):
+        return None
     policy = result.verified_policy
-    return (
-        policy is not None and _canon_ref(policy.dependency) == blocker
+    exact = (
+        policy is not None and policy.mode == "verified-review-head" and policy.authorized is True
+        and policy.state_mapping is not None and policy.state_mapping.trusted is True
+        and _canon_ref(policy.dependency) == blocker
         and (policy.expected_pr_repo or "").lower() == blocker.repo
-        and type(result.pr_number) is int
-        and (result.pr_number == pairing.correction_pr) is (blocker == pairing.prepared.correction)
+        and (policy.expected_pr_number, policy.expected_source_sha, policy.expected_base_sha)
+        == (result.pr_number, result.source_sha, result.base_sha)
+        and (policy.expected_base_ref or "").strip() and (policy.expected_artifact_id or "").strip()
+        and type(policy.required_checks) is tuple and policy.required_checks
+        and all(isinstance(name, str) and name.strip() for name in policy.required_checks)
     )
+    return policy if exact else None
+
+
+def _pair_proves(pairing: CorrectionPairing, results: Mapping[Edge, VerifiedDependencyResult]) -> bool:
+    source, correction = (
+        _exact_policy(results.get((pairing.consumer, blocker)), blocker, pairing)
+        for blocker in (pairing.prepared.source, pairing.prepared.correction)
+    )
+    return (
+        source is not None and correction is not None
+        and source.expected_base_ref == correction.expected_base_ref
+        and set(source.required_checks) <= set(correction.required_checks)
+    )
+
+
+def _names_other_side_or_tracker(pairing: CorrectionPairing, policies: Mapping[Edge, VerifiedDependencyPolicy]) -> bool:
+    sides = pairing.prepared.source, pairing.prepared.correction
+    source, correction = (
+        policies.get((pairing.consumer, side), VerifiedDependencyPolicy(side)) for side in sides
+    )
+    for policy, own in zip((source, correction), sides, strict=True):
+        named = _canon_ref(policy.dependency) or policy.dependency
+        if named != own and (named in sides or named.tracker != own.tracker):
+            return True
+    pr, head = source.expected_pr_number, source.expected_source_sha
+    return (
+        pr is not None and pr in (correction.expected_pr_number, pairing.correction_pr)
+        or head is not None and head in (correction.expected_source_sha, pairing.correction_head_sha)
+        or correction.expected_source_sha == pairing.prepared.source_head_sha
+    )
+
+
+def _same_repo_and_key(left: Ref, right: Ref) -> bool:
+    return (left.repo.casefold(), left.key.casefold()) == (right.repo.casefold(), right.key.casefold())
+
+
+def _inherited_approval(
+    pairing: CorrectionPairing,
+    results: Mapping[Edge, VerifiedDependencyResult],
+    policies: Mapping[Edge, VerifiedDependencyPolicy],
+    evidence: Mapping[Edge, VerifiedDependencyEvidence],
+) -> bool:
+    prepared, consumer = pairing.prepared, pairing.consumer
+    if prepared.source == prepared.correction:
+        return False
+    approved = {
+        edge: replace(
+            result.verified_policy or VerifiedDependencyPolicy(edge[1]),
+            expected_pr_number=result.pr_number, expected_source_sha=result.source_sha,
+        )
+        for edge, result in results.items()
+        if isinstance(result, VerifiedDependencyResult) and result.satisfied is True
+    }
+    source, correction = (consumer, prepared.source), (consumer, prepared.correction)
+    other_tracker = any(
+        edge not in (source, correction) and _same_repo_and_key(edge[0], consumer)
+        and (_same_repo_and_key(edge[1], prepared.source) or _same_repo_and_key(edge[1], prepared.correction))
+        for edge in approved
+    )
+    proof = evidence.get(correction)
+    reviews = proof.reviews.reviews if proof is not None and proof.reviews is not None else ()
+    return (
+        other_tracker or any(_names_other_side_or_tracker(pairing, items) for items in (approved, policies))
+        or correction not in approved and any(
+            review.trusted is True and review.state == "APPROVED" and review.head_sha == prepared.source_head_sha
+            for review in reviews
+        )
+    )
+
+
+def _gate_results(
+    gated: Mapping[Ref, GateLines],
+    results: Mapping[Edge, VerifiedDependencyResult],
+    pairings: Sequence[CorrectionPairing],
+    policies: Mapping[Edge, VerifiedDependencyPolicy],
+    evidence: Mapping[Edge, VerifiedDependencyEvidence],
+    *,
+    known_corrections: Collection[Ref],
+    enabled: bool,
+) -> tuple[Mapping[Edge, VerifiedDependencyResult], Mapping[Ref, CorrectionDecision]]:
+    report = check_relationships(
+        pairings, gated, results=results, known_corrections=known_corrections, enabled=enabled,
+    )
+    decisions = dict(report.decisions)
+    if enabled is True:
+        edges = _by_edge(results), _by_edge(policies), _by_edge(evidence)
+        inheriting = {
+            pairing.consumer for pairing in map(_canon_pairing, pairings)
+            if _has_refs(pairing) and _inherited_approval(pairing, *edges)
+        }
+        for ref, decision in report.decisions.items():
+            if (_canon_ref(ref) or ref) in inheriting:
+                decisions[ref] = CorrectionDecision(ref, _ordered({*decision.reasons, "correction-inherited-approval"}))
+            elif ref in report.resolved:
+                pairing = report.resolved[ref]
+                correction = pairing.prepared.correction
+                decisions[ref] = CorrectionDecision(ref, (), SelectedCorrection(
+                    correction, correction.repo, pairing.correction_head_sha, pairing.prepared.base_sha,
+                    pairing.correction_artifact_digest, pairing.correction_files,
+                )) if _pair_proves(pairing, edges[0]) else CorrectionDecision(ref, ("correction-unverified",))
+    refused = {_canon_ref(ref) or ref for ref, decision in decisions.items() if decision.reasons}
+    kept = {edge: result for edge, result in results.items() if (_canon_ref(edge[0]) or edge[0]) not in refused}
+    return MappingProxyType(kept), MappingProxyType(decisions)
 
 
 def gate_verified_results(
     gated: Mapping[Ref, GateLines],
-    results: Mapping[tuple[Ref, Ref], VerifiedDependencyResult],
+    results: Mapping[Edge, VerifiedDependencyResult],
     pairings: Sequence[CorrectionPairing],
     *,
     known_corrections: Collection[Ref] = (),
     enabled: bool = False,
-) -> tuple[Mapping[tuple[Ref, Ref], VerifiedDependencyResult], Mapping[Ref, CorrectionDecision]]:
-    """Drop every result of a paired consumer unless the source and the correction each have an exact one."""
-    report = check_relationships(
-        pairings, gated, results=results, known_corrections=known_corrections, enabled=enabled,
-    )
-    by_edge = {
-        (_canon_ref(consumer) or consumer, _canon_ref(blocker) or blocker): result
-        for (consumer, blocker), result in results.items()
-    }
-    decisions = dict(report.decisions)
-    for ref, pairing in report.resolved.items():
-        edges = (pairing.prepared.source, pairing.prepared.correction)
-        if not all(
-            _pinned_result_proves(by_edge.get((pairing.consumer, blocker)), blocker, pairing) for blocker in edges
-        ):
-            decisions[ref] = CorrectionDecision(ref, ("correction-unverified",))
-    refused = {_canon_ref(ref) or ref for ref, decision in decisions.items() if decision.reasons}
-    kept = {edge: result for edge, result in results.items() if (_canon_ref(edge[0]) or edge[0]) not in refused}
-    return MappingProxyType(kept), MappingProxyType(decisions)
+) -> tuple[Mapping[Edge, VerifiedDependencyResult], Mapping[Ref, CorrectionDecision]]:
+    """Drop every result of a paired consumer unless the source and the correction each have their own exact one.
+
+    A consumer that passes selects only the correction's bytes.
+    """
+    return _gate_results(gated, results, pairings, {}, {}, known_corrections=known_corrections, enabled=enabled)
 
 
 def correction_blocker_waits(
@@ -347,11 +471,11 @@ def correction_blocker_waits(
 ) -> tuple[dict[Ref, Wait], Mapping[tuple[Ref, Ref], VerifiedDependencyResult], Mapping[Ref, CorrectionDecision]]:
     """`evaluate_blocker_waits`, with each paired consumer's results gated first.
 
-    An invalid relationship holds its consumer even when the native blockers have all completed.
+    An invalid relationship or inherited approval holds its consumer even when the native blockers have all completed.
     """
     _, results = evaluate_blocker_waits(gated, statuses, policies, evidence, now=now)
-    kept, decisions = gate_verified_results(
-        gated, results, pairings, known_corrections=known_corrections, enabled=enabled,
+    kept, decisions = _gate_results(
+        gated, results, pairings, policies, evidence, known_corrections=known_corrections, enabled=enabled,
     )
     waits = blocker_waits(gated, statuses, verified_review_heads=kept)
     for ref, decision in decisions.items():
