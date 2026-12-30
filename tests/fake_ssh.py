@@ -9,7 +9,8 @@ appends one JSON line per call to $FAKE_SSH_LOG, and then plays the device:
   255, as a refused login would;
 * `<alias>.offline` in $FAKE_SSH_HOSTS makes the device unreachable (255);
 * otherwise SCRIPT runs under `sh -c` in a new session with a fresh
-  environment (PATH and HOME only: ssh forwards no variables; the test
+  environment (PATH, HOME and a missing FACTORY_SHARED_CACHE, so no start
+  touches the host's caches: ssh forwards no variables; the test
   harness's FACTORY_TEST_PROC_TAG rides along so tests/child_reaper.py can
   find a hung test's "remote" workers), as sshd
   runs a command, so killing this process leaves the "remote" worker
@@ -294,6 +295,7 @@ def main(argv: list[str]) -> int:
     env = {
         "PATH": os.environ.get("FAKE_SSH_PATH") or os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": home,
+        "FACTORY_SHARED_CACHE": "/nonexistent/factory-cache",
         **_test_tag(),
     }
     if tty and drop is None:

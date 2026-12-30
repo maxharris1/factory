@@ -36,6 +36,8 @@ from tests import procs
 
 LIVE_STATE_ENV_PREFIXES = ("ORCH_", "FACTORY_", "LINEAR_WEBHOOK_", "XDG_")
 _live_state_env: dict[str, str] = {}
+# A Mac job start repairs its shared caches, so no test may find the host's.
+NO_SHARED_CACHE = "/nonexistent/factory-cache"
 _unguarded_env: dict[str, str] = {}
 
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -185,6 +187,8 @@ def pytest_configure(config: pytest.Config) -> None:
     _unguarded_env.update(getattr(config, "workerinput", {}).get("unguarded_env", os.environ))
     _live_state_env.update({name: os.environ.pop(name) for name in list(os.environ)
                             if name.startswith(LIVE_STATE_ENV_PREFIXES)})
+    _live_state_env.setdefault("FACTORY_SHARED_CACHE", "")
+    os.environ["FACTORY_SHARED_CACHE"] = NO_SHARED_CACHE
     _install_git_maintenance_shim()
     subprocess.Popen = _MaintenanceOffPopen
     config.addinivalue_line("markers", "fast: a cross-cutting test review.pre_ready runs before a ready counts (#1026)")
