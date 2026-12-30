@@ -9,7 +9,18 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from lib.feeder.template import BODY_LIMIT, parse_intake
-from lib.feeder_gates import parse_gate_lines
+from lib.feeder_gates import github_refs, parse_gate_lines, unfenced_lines
+from lib.followups import (
+    HEADING,
+    split_bounds,
+    split_criteria,
+    split_design_ref_field,
+    split_goal,
+    split_risk,
+    split_scope,
+    split_touches,
+)
+from lib.handoff import plan_estimate
 from lib.split_coverage import Claim, CoverageReport, Deferral
 
 if TYPE_CHECKING:
@@ -27,6 +38,15 @@ Risk = Literal["low", "high"]
 _RISKS = frozenset(("low", "high"))
 _LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 _PART_ID = re.compile(r"part-[1-9][0-9]*")
+_PART_REF = re.compile(r"(?:parts?\s*)?(0|[1-9][0-9]*)", re.IGNORECASE)
+_DEPENDS_SEPARATOR = re.compile(r"\s*,\s*(?:(?:and|&)\s+)?|\s+and\s+|\s*&\s*", re.IGNORECASE)
+_SPLIT_DEPENDS = re.compile(
+    r"(?:(?:[-*+]|\d+[.)])\s+)?(?:estimate:(?:.*?(?:[.,;|)\u2013\u2014]|\s-)\s*|\s*\d\S*\s+))?"
+    r"(?:\*\*|__)?depends\s+on(?:\*\*|__)?\s*:(?:\*\*|__)?(.*)",
+    re.IGNORECASE,
+)
+_SPLIT_CRITERION = re.compile(r"ac-[1-9][0-9]*:.*\w", re.IGNORECASE)
+_SPLIT_REQUIRES = re.compile(r"(?:[-*+]\s+)?(?:\*\*|__)?requires(?:\*\*|__)?\s*:", re.IGNORECASE)
 _T = TypeVar("_T")
 
 
@@ -274,6 +294,52 @@ class LinearChildSpec:
 
 
 @dataclass(frozen=True)
+class RawSplitPart:
+    """One child of a plan's proposed split as written, before ordering or inheriting from the parent.
+
+    `None` for `risk`, `goal`, `touches` or `design_refs` means the part has no such value; `()` means it names none.
+    """
+
+    source_part_index: int
+    title: str
+    criteria: tuple[str, ...]
+    estimate: int
+    depends_on_parts: tuple[int, ...] = ()
+    external_blockers: tuple[str, ...] = ()
+    risk: Risk | None = None
+    goal: str | None = None
+    scope: str = ""
+    touches: tuple[str, ...] | None = None
+    requires: tuple[str, ...] = ()
+    design_refs: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        _require_int(self.source_part_index, "source_part_index", minimum=1)
+        _require_nonempty(self.title, "title")
+        object.__setattr__(self, "criteria", _freeze_items(self.criteria, "criteria", str))
+        if not self.criteria:
+            raise ValueError("criteria must not be empty")
+        for criterion in self.criteria:
+            _require_nonempty(criterion, "criteria")
+        _require_int(self.estimate, "estimate")
+        object.__setattr__(self, "depends_on_parts", _freeze_tuple(self.depends_on_parts, "depends_on_parts"))
+        for index in self.depends_on_parts:
+            if _require_int(index, "depends_on_parts", minimum=1) == self.source_part_index:
+                raise ValueError(f"part {index} must not depend on itself")
+        object.__setattr__(self, "external_blockers", _freeze_tuple(self.external_blockers, "external_blockers"))
+        for key in self.external_blockers:
+            _require_match(key, "external_blockers", _LINEAR_KEY)
+        if self.risk is not None and _require_str(self.risk, "risk") not in _RISKS:
+            raise ValueError(f"risk must be one of {sorted(_RISKS)} or None, got {self.risk!r}")
+        _optional_nonempty(self.goal, "goal")
+        _require_str(self.scope, "scope")
+        object.__setattr__(self, "requires", _freeze_items(self.requires, "requires", str))
+        for name in ("touches", "design_refs"):
+            if getattr(self, name) is not None:
+                object.__setattr__(self, name, _freeze_items(getattr(self, name), name, str))
+
+
+@dataclass(frozen=True)
 class SourceRevisionBinding:
     repo: str
     issue_id: str
@@ -420,6 +486,109 @@ class LinearSplitPreviewResult:
         if self.coverage is not None:
             raw["coverage"]["ok"] = self.coverage.ok
         return _to_jsonable(raw)
+
+
+def _extract_requires(lines: Iterable[str]) -> tuple[tuple[str, ...], list[str]]:
+    found: list[str] = []
+    rest: list[str] = []
+    for line in lines:
+        match = _SPLIT_REQUIRES.match(line)
+        if match:
+            found.append(f"Requires: {line[match.end():]}")
+        rest.append("" if match else line)
+    return tuple(sorted(parse_gate_lines("\n".join(found), "").requires)), rest
+
+
+def _parse_depends(
+    lines: Iterable[str], number: int, count: int
+) -> tuple[tuple[int, ...], tuple[str, ...], list[tuple[str, str]]]:
+    declared = [match.group(1).strip() for line in lines if (match := _SPLIT_DEPENDS.match(line))]
+    values = [value.removesuffix(".").rstrip() for value in declared]
+    if not values:
+        return (), (), [("missing-depends-on", "has no `Depends on:` line")]
+    if len(values) > 1:
+        return (), (), [("malformed-depends-on", f"has {len(values)} `Depends on:` lines")]
+    if values[0].lower() == "none":
+        return (), (), []
+    known = {str(index): index for index in range(1, count + 1)}
+    parts: set[int] = set()
+    keys: set[str] = set()
+    problems: list[tuple[str, str]] = []
+    for token in _DEPENDS_SEPARATOR.split(values[0]):
+        if ref := _PART_REF.fullmatch(token):
+            index = known.get(ref.group(1))
+            if index is None:
+                problems.append(("unknown-part-ref", f"depends on {token!r}, but the split has parts 1 to {count}"))
+            elif index == number:
+                problems.append(("self-dependency", "depends on itself"))
+            else:
+                parts.add(index)
+        elif _LINEAR_KEY.fullmatch(token):
+            keys.add(token)
+        elif github_refs(token, ""):
+            problems.append(("github-blocker-ref", f"depends on GitHub ref {token!r}; name a part or a Linear key"))
+        else:
+            problems.append(("malformed-depends-on", f"has an unreadable `Depends on:` entry {token!r}"))
+    return tuple(sorted(parts)), tuple(sorted(keys)), problems
+
+
+def parse_linear_split_parts(plan_text: str) -> tuple[tuple[RawSplitPart, ...], tuple[SplitDefect, ...]]:
+    """Return the parts of the plan's proposed split in source order, or no parts and every defect found."""
+    lines = list(unfenced_lines(_require_str(plan_text, "plan_text")))
+    bounds = split_bounds(lines)
+    if bounds is None:
+        return (), (SplitDefect("no-proposed-split", "the plan has no unfenced `## Proposed split` section"),)
+    section = lines[bounds[0] : bounds[1]]
+    child_level = len(section[0].split()[0]) + 1
+    blocks: list[tuple[str, list[str]]] = []
+    for line in section[1:]:
+        heading = HEADING.match(f"{line.strip()} ")
+        if heading and len(heading.group(1)) == child_level:
+            blocks.append((heading.group(2), []))
+        elif blocks:
+            blocks[-1][1].append(line)
+
+    parts: list[RawSplitPart] = []
+    defects: list[SplitDefect] = []
+    if len(blocks) < 2:
+        defects.append(SplitDefect("too-few-parts", f"the proposed split has {len(blocks)} parts; it needs at least 2"))
+    for number, (title, block) in enumerate(blocks, 1):
+        requires, block = _extract_requires(block)
+        scope, block = split_scope(block)
+        criteria, block = split_criteria(block)
+        estimate = plan_estimate("\n".join(block))
+        depends_on_parts, external_blockers, depends_problems = _parse_depends(block, number, len(blocks))
+        problems: list[tuple[str, str, str]] = []
+        if not title:
+            problems.append(("missing-title", "title", "has no title"))
+        if not criteria:
+            problems.append(("missing-criteria", "criteria", "has no `ac-<n>:` criteria"))
+        elif bad := [criterion for criterion in criteria if not _SPLIT_CRITERION.match(criterion)]:
+            problems.append(("missing-criteria", "criteria", f"has criteria without a number or text: {bad}"))
+        if estimate is None:
+            problems.append(("missing-estimate", "estimate", "has no whole-number `Estimate:` line"))
+        problems += [(code, "depends_on", problem) for code, problem in depends_problems]
+        if problems or estimate is None:
+            label = f"part {number} ({title!r})" if title else f"part {number}"
+            defects += [SplitDefect(code, f"{label} {problem}", field=field) for code, field, problem in problems]
+            continue
+        parts.append(
+            RawSplitPart(
+                source_part_index=number,
+                title=title,
+                criteria=criteria,
+                estimate=estimate,
+                depends_on_parts=depends_on_parts,
+                external_blockers=external_blockers,
+                risk=split_risk(block),
+                goal=split_goal(block),
+                scope=scope,
+                touches=split_touches(block),
+                requires=requires,
+                design_refs=split_design_ref_field(block),
+            )
+        )
+    return ((), tuple(defects)) if defects else (tuple(parts), ())
 
 
 def _journey_fields(journey: Journey) -> tuple[str, bool]:

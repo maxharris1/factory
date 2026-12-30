@@ -1248,6 +1248,14 @@ def test_a_risk_line_ends_a_wrapped_criterion_unless_indented() -> None:
     assert (second.criteria, second.risk) == (("ac-2: b Risk: low stays in the criterion.",), None)
 
 
+def test_bold_fields_end_a_wrapped_criterion_and_the_scope() -> None:
+    fields = "**Risk:** high\n**Touches:** lib/api.py\nEstimate: 5\n"
+    plan = f"## Proposed split\n### A\n- ac-1: a\n  continued.\n{fields}### B\nScope: Only B.\n{fields}- ac-1: b\n"
+    first, second = split_parts(plan)
+    assert (first.criteria, first.risk, first.touches) == (("ac-1: a continued.",), "high", ("lib/api.py",))
+    assert (second.scope, second.risk, second.touches) == ("Only B.", "high", ("lib/api.py",))
+
+
 @pytest.mark.parametrize(
     ("line", "expected"),
     [
