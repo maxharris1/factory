@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from lib.evidence.criteria import criteria_evidence
 from lib.factory_md import RECOMMENDED_MAX_DEPTH, effective_estimate, padded_estimate, padding_text
 from lib.feeder.template import BODY_LIMIT, parse_intake
-from lib.feeder_gates import github_refs, parse_gate_lines, unfenced_lines
+from lib.feeder_gates import github_refs, matches_at_or_under, parse_gate_lines, path_matches, unfenced_lines
 from lib.followups import (
     HEADING,
     approved_design_refs,
@@ -26,7 +27,8 @@ from lib.followups import (
 )
 from lib.handoff import plan_deletions, plan_estimate
 from lib.intent_snapshot import freeze
-from lib.split_coverage import Claim, CoverageReport, Deferral
+from lib.journeys import qa_tag
+from lib.split_coverage import Claim, CoverageReport, Deferral, claims_from_criteria
 
 if TYPE_CHECKING:
     from lib.factory_md import FactoryConfig
@@ -1361,3 +1363,177 @@ def parent_constraints(source: LinearIssueSnapshot, target: LinearSplitTarget) -
         journeys=intake.journeys,
         goal=intake.goal,
     )
+
+
+_LOW_RISK_ROOTS = ("tests", "docs")
+
+
+def _low_risk_path(path: str, hold_paths: Collection[str]) -> bool:
+    if ".." in path:
+        return False
+    path = posixpath.normpath(path.rstrip("."))
+    if path.split("/", 1)[0] not in _LOW_RISK_ROOTS:
+        return False
+    wildcard = re.search(r"[*?]", path)
+    if wildcard:
+        path = path[: path.rindex("/", 0, wildcard.start())]
+    return not matches_at_or_under(hold_paths, f"{path}/")
+
+
+def _narrow_touches(
+    part_touches: tuple[str, ...] | None, parent_touches: tuple[str, ...]
+) -> tuple[tuple[str, ...], bool]:
+    if part_touches is None:
+        return parent_touches, True
+    if not parent_touches:
+        return tuple(sorted(set(part_touches))), True
+    narrowed = tuple(sorted({path for path in part_touches if path_matches(parent_touches, path)}))
+    return (narrowed, True) if narrowed else ((), False)
+
+
+def _child_risk(
+    parent_risk: Risk, part_risk: Risk | None, touches: tuple[str, ...], hold_paths: Collection[str]
+) -> Risk:
+    if part_risk == "high":
+        return "high"
+    if parent_risk == "low":
+        return "low"
+    if touches and all(_low_risk_path(path, hold_paths) for path in touches):
+        return "low"
+    return "high"
+
+
+def _narrow_design_refs(part_refs: tuple[str, ...] | None, approved: tuple[str, ...]) -> tuple[str, ...]:
+    if part_refs is None:
+        return approved
+    allowed = set(approved)
+    return tuple(dict.fromkeys(ref for ref in part_refs if ref in allowed))
+
+
+def _driven_journeys(criteria: tuple[str, ...], parent: tuple[Journey, ...]) -> tuple[str, ...]:
+    tags = [tag for criterion in criteria if (tag := qa_tag(criterion)) is not None]
+    named = dict.fromkeys(journey_id for tag in tags for journey_id in tag.journeys)
+    if any(not tag.journeys for tag in tags):
+        named.update(dict.fromkeys(journey.id for journey in parent))
+    return tuple(named)
+
+
+def build_linear_child_specs(
+    source: LinearIssueSnapshot,
+    plan: LinearPlanSnapshot,
+    target: LinearSplitTarget,
+    ordered: Sequence[OrderedSplitPart],
+    constraints: ParentConstraints,
+) -> tuple[tuple[LinearChildSpec, ...], tuple[SplitDefect, ...]]:
+    """Build each rendered `LinearChildSpec` in `ordered` order, or no children and every defect found."""
+    if not isinstance(source, LinearIssueSnapshot):
+        raise TypeError(f"source must be a LinearIssueSnapshot, got {type(source).__name__}")
+    if not isinstance(plan, LinearPlanSnapshot):
+        raise TypeError(f"plan must be a LinearPlanSnapshot, got {type(plan).__name__}")
+    if not isinstance(target, LinearSplitTarget):
+        raise TypeError(f"target must be a LinearSplitTarget, got {type(target).__name__}")
+    ordered_parts = _freeze_items(ordered, "ordered", OrderedSplitPart)
+    if not isinstance(constraints, ParentConstraints):
+        raise TypeError(f"constraints must be a ParentConstraints, got {type(constraints).__name__}")
+
+    hold = _checked_attr(target.factory, "hold", lambda value, _: value)
+    hold_paths = (
+        () if hold is None else _checked_attr(hold, "paths", lambda value, name: _freeze_items(value, name, str))
+    )
+    approved_refs = approved_design_refs(constraints.design_refs)
+
+    parent_journeys: dict[str, Journey] = {}
+    for journey in constraints.journeys:
+        journey_id, _ = _journey_fields(journey)
+        parent_journeys.setdefault(journey_id, journey)
+
+    landed_after: dict[str, frozenset[str]] = {}
+    specs: list[LinearChildSpec] = []
+    defects: list[SplitDefect] = []
+
+    for ordered_part in ordered_parts:
+        part_id = ordered_part.part_id
+        if part_id in landed_after:
+            raise ValueError(f"duplicate part_id: {part_id}")
+        for blocker in ordered_part.blocked_by_parts:
+            if blocker not in landed_after:
+                raise ValueError(f"{part_id} depends on {blocker!r}, which is not an earlier ordered part")
+
+        part = ordered_part.part
+        touches, touches_ok = _narrow_touches(part.touches, constraints.touches)
+        if not touches_ok:
+            defects.append(
+                SplitDefect(
+                    "touches-outside-parent",
+                    f"{part_id} names no paths inside the parent's `Touches:`",
+                    part_id=part_id,
+                    field="touches",
+                )
+            )
+
+        ancestors_landed = frozenset().union(*(landed_after[blocker] for blocker in ordered_part.blocked_by_parts))
+        driven = _driven_journeys(part.criteria, constraints.journeys)
+        landed_after[part_id] = ancestors_landed | {jid for jid in driven if jid in parent_journeys}
+        journeys = tuple(
+            replace(
+                parent_journeys[journey_id],
+                new=parent_journeys[journey_id].new and journey_id not in ancestors_landed,
+            )
+            for journey_id in driven
+            if journey_id in parent_journeys
+        )
+
+        claims = claims_from_criteria(part_id, part.criteria)
+        spec = LinearChildSpec(
+            order=ordered_part.order,
+            part_id=part_id,
+            source_part_index=part.source_part_index,
+            title=part.title,
+            body="",
+            risk=_child_risk(constraints.risk, part.risk, touches, hold_paths),
+            estimate=part.estimate,
+            project_id=constraints.project_id,
+            team_id=constraints.team_id,
+            assignee_id=constraints.assignee_id,
+            target_branch=constraints.target_branch,
+            labels=constraints.labels,
+            touches=touches,
+            out_of_scope=constraints.out_of_scope,
+            requires=tuple(sorted(set(constraints.requires) | set(part.requires))),
+            design_refs=_narrow_design_refs(part.design_refs, approved_refs),
+            journeys=journeys,
+            claims=claims,
+            requirement_ids=tuple(sorted({claim.outcome_id for claim in claims})),
+            proofs=tuple(sorted({proof_id for claim in claims for proof_id in claim.proof_ids})),
+            blocked_by_parts=ordered_part.blocked_by_parts,
+            external_blockers=ordered_part.external_blockers,
+        )
+
+        goal = part.goal or "\n".join(constraints.goal)
+        if not goal.strip():
+            defects.append(
+                SplitDefect(
+                    "missing-goal",
+                    f"{part_id} has no goal and the parent has none",
+                    part_id=part_id,
+                    field="goal",
+                )
+            )
+            continue
+
+        try:
+            rendered = render_linear_child_body(
+                spec,
+                source_key=source.identifier,
+                goal=goal,
+                criteria=part.criteria,
+                scope=part.scope,
+                plan_url=plan.plan_url,
+            )
+        except ValueError as error:
+            defects.append(SplitDefect("child-body-invalid", str(error), part_id=part_id, field="body"))
+            continue
+
+        specs.append(replace(spec, body=rendered))
+
+    return ((), tuple(defects)) if defects else (tuple(specs), ())

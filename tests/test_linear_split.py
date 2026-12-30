@@ -40,6 +40,7 @@ from lib.linear_split import (
     _require_int,
     _require_nonempty,
     _to_jsonable,
+    build_linear_child_specs,
     canonical_target_policy,
     order_linear_split_parts,
     over_size_summary,
@@ -3037,6 +3038,417 @@ def test_parent_constraints_rejects_invalid_input(source, target, match):
         parent_constraints(source, target)
 
 
+def _build_part(
+    order: int,
+    *,
+    source_part_index: int | None = None,
+    title: str | None = None,
+    criteria: tuple[str, ...] = ("ac-1: Verify the behavior",),
+    estimate: int = 80,
+    blocked_by_parts: tuple[str, ...] = (),
+    external_blockers: tuple[str, ...] = (),
+    risk=None,
+    goal: str | None = "Deliver the slice",
+    scope: str = "",
+    touches: tuple[str, ...] | None = None,
+    requires: tuple[str, ...] = (),
+    design_refs: tuple[str, ...] | None = None,
+) -> OrderedSplitPart:
+    part = RawSplitPart(
+        source_part_index=order if source_part_index is None else source_part_index,
+        title=title or f"Part {order}",
+        criteria=criteria,
+        estimate=estimate,
+        external_blockers=external_blockers,
+        risk=risk,
+        goal=goal,
+        scope=scope,
+        touches=touches,
+        requires=requires,
+        design_refs=design_refs,
+    )
+    return OrderedSplitPart(
+        order=order,
+        part_id=f"part-{order}",
+        part=part,
+        blocked_by_parts=blocked_by_parts,
+        external_blockers=external_blockers,
+    )
+
+
+def _assert_clean_bodies(children):
+    for child in children:
+        assert parse_intake(child.body, ()).defects == ()
+
+
+def test_build_linear_child_specs_returns_one_rendered_child_per_part_in_order():
+    source = _make_issue_snapshot(
+        identifier="LIN-42",
+        project_id="proj-a",
+        team_id="team-1",
+        assignee_id="user-1",
+        labels=("Backend", "api"),
+        target_branch="stack/parent",
+    )
+    plan = _make_plan_snapshot(plan_url="https://linear.app/team/issue/LIN-42#comment-1")
+    target = _policy_target()
+    constraints = ParentConstraints(
+        project_id="proj-a",
+        team_id="team-1",
+        assignee_id="user-1",
+        target_branch="stack/parent",
+        risk="low",
+        labels=("api", "Backend"),
+        out_of_scope=("Rollout", "Docs"),
+        touches=("lib/a.py", "lib/b.py"),
+        requires=("docker",),
+        design_refs=("https://figma.com/a",),
+        journeys=(Journey("replay"),),
+        goal=("Parent goal line 1", "Parent goal line 2"),
+    )
+    first = _build_part(
+        1,
+        source_part_index=2,
+        title="Build core",
+        criteria=("ac-1: Add core logic",),
+        estimate=75,
+        external_blockers=("LIN-9",),
+        goal="Ship core logic",
+        scope="Only touch lib/a.py",
+        touches=("lib/a.py",),
+    )
+    second = _build_part(
+        2,
+        source_part_index=1,
+        title="Wire callers",
+        criteria=("ac-1: qa(replay): Replay works",),
+        estimate=90,
+        blocked_by_parts=("part-1",),
+        external_blockers=("LIN-9", "LIN-12"),
+        goal=None,
+        touches=("lib/b.py",),
+    )
+
+    children, defects = build_linear_child_specs(source, plan, target, (first, second), constraints)
+
+    assert defects == ()
+    assert len(children) == 2
+    assert [(child.order, child.part_id, child.source_part_index, child.title, child.estimate) for child in children] == [
+        (1, "part-1", 2, "Build core", 75),
+        (2, "part-2", 1, "Wire callers", 90),
+    ]
+    for child in children:
+        assert child.project_id == "proj-a"
+        assert child.team_id == "team-1"
+        assert child.assignee_id == "user-1"
+        assert child.target_branch == "stack/parent"
+        assert child.labels == ("api", "Backend")
+        assert child.out_of_scope == ("Rollout", "Docs")
+    assert children[0].blocked_by_parts == ()
+    assert children[0].external_blockers == ("LIN-9",)
+    assert children[1].blocked_by_parts == ("part-1",)
+    assert children[1].external_blockers == ("LIN-9", "LIN-12")
+    assert children[0].body == render_linear_child_body(
+        replace(children[0], body=""),
+        source_key="LIN-42",
+        goal="Ship core logic",
+        criteria=first.part.criteria,
+        scope=first.part.scope,
+        plan_url=plan.plan_url,
+    )
+    assert children[1].body == render_linear_child_body(
+        replace(children[1], body=""),
+        source_key="LIN-42",
+        goal="Parent goal line 1\nParent goal line 2",
+        criteria=second.part.criteria,
+        scope=second.part.scope,
+        plan_url=plan.plan_url,
+    )
+    _assert_clean_bodies(children)
+
+
+def test_build_linear_child_specs_narrows_touches():
+    source = _make_issue_snapshot(identifier="LIN-42")
+    plan = _make_plan_snapshot()
+    target = _policy_target()
+    base_constraints = ParentConstraints(None, None, None, None, "low", touches=("lib/a.py", "tests/test_a.py"))
+
+    inherited = _build_part(1, touches=None)
+    narrowed = _build_part(2, touches=("tests/test_a.py", "lib/outside.py"))
+    children, defects = build_linear_child_specs(source, plan, target, (inherited, narrowed), base_constraints)
+    assert defects == ()
+    assert children[0].touches == ("lib/a.py", "tests/test_a.py")
+    assert children[1].touches == ("tests/test_a.py",)
+    assert "lib/outside.py" not in children[1].touches
+    assert "lib/outside.py" not in children[1].body
+    _assert_clean_bodies(children)
+
+    glob_constraints = replace(base_constraints, touches=("lib/**",))
+    glob_part = _build_part(1, touches=("lib/sub/mod.py", "docs/readme.md"))
+    children, defects = build_linear_child_specs(source, plan, target, (glob_part,), glob_constraints)
+    assert defects == ()
+    assert children[0].touches == ("lib/sub/mod.py",)
+    _assert_clean_bodies(children)
+
+    open_constraints = replace(base_constraints, touches=())
+    open_part = _build_part(1, touches=("lib/x.py", "docs/y.md"))
+    children, defects = build_linear_child_specs(source, plan, target, (open_part,), open_constraints)
+    assert defects == ()
+    assert children[0].touches == ("docs/y.md", "lib/x.py")
+    _assert_clean_bodies(children)
+
+    outside_part = _build_part(1, touches=("docs/other.md",))
+    children, defects = build_linear_child_specs(source, plan, target, (outside_part,), base_constraints)
+    assert children == ()
+    assert [(defect.code, defect.part_id, defect.field) for defect in defects] == [
+        ("touches-outside-parent", "part-1", "touches")
+    ]
+
+
+@pytest.mark.parametrize(
+    "parent_risk, part_risk, parent_touches, part_touches, hold, expected",
+    [
+        ("high", None, ("tests/test_a.py", "lib/a.py"), ("tests/test_a.py",), HoldConfig(paths=("lib/hold.py",)), "low"),
+        ("high", None, ("docs/guide.md", "lib/a.py"), ("docs/guide.md",), HoldConfig(paths=("lib/hold.py",)), "low"),
+        ("high", None, ("lib/a.py",), ("lib/a.py",), HoldConfig(paths=("lib/hold.py",)), "high"),
+        ("high", None, ("tests/test_a.py", "lib/a.py"), ("tests/test_a.py", "lib/a.py"), HoldConfig(paths=()), "high"),
+        ("high", None, (), None, HoldConfig(paths=()), "high"),
+        ("high", "high", ("tests/test_a.py",), ("tests/test_a.py",), HoldConfig(paths=()), "high"),
+        ("high", None, ("tests/held/test_a.py",), ("tests/held/test_a.py",), HoldConfig(paths=("tests/held/",)), "high"),
+        ("high", None, ("tests/*.py",), ("tests/*.py",), HoldConfig(paths=("tests/secret.py",)), "high"),
+        ("high", None, ("tests/**",), ("tests/test_a.py", "lib/outside.py"), HoldConfig(paths=()), "low"),
+        ("high", None, ("tests/test_a.py",), ("tests/test_a.py",), None, "low"),
+        ("high", None, (), ("tests/../lib/a.py",), HoldConfig(paths=()), "high"),
+        ("low", None, ("lib/a.py",), ("lib/a.py",), HoldConfig(paths=("lib/a.py",)), "low"),
+        ("low", "high", ("tests/test_a.py",), ("tests/test_a.py",), HoldConfig(paths=()), "high"),
+    ],
+    ids=[
+        "tests-only-low",
+        "docs-only-low",
+        "lib-stays-high",
+        "mixed-stays-high",
+        "empty-touches-stays-high",
+        "explicit-high-stays-high",
+        "held-tests-stays-high",
+        "held-wildcard-stays-high",
+        "narrowed-to-tests-low",
+        "no-hold-config-low",
+        "parent-traversal-stays-high",
+        "low-parent-stays-low",
+        "low-parent-explicit-high",
+    ],
+)
+def test_build_linear_child_specs_risk_rule(parent_risk, part_risk, parent_touches, part_touches, hold, expected):
+    source = _make_issue_snapshot(identifier="LIN-42")
+    plan = _make_plan_snapshot()
+    target = _policy_target(factory=_policy_factory(hold=hold))
+    constraints = ParentConstraints(None, None, None, None, parent_risk, touches=parent_touches)
+    part = _build_part(1, risk=part_risk, touches=part_touches)
+
+    children, defects = build_linear_child_specs(source, plan, target, (part,), constraints)
+
+    assert defects == ()
+    assert len(children) == 1
+    assert children[0].risk == expected
+    _assert_clean_bodies(children)
+
+
+def test_build_linear_child_specs_merges_requires_and_narrows_design_refs():
+    source = _make_issue_snapshot(identifier="LIN-42")
+    plan = _make_plan_snapshot()
+    target = _policy_target()
+    constraints = ParentConstraints(
+        None,
+        None,
+        None,
+        None,
+        "low",
+        requires=("docker", "gpu"),
+        design_refs=("https://figma.com/a", "docs/d.png"),
+    )
+    parts = (
+        _build_part(1, requires=("chrome", "docker"), design_refs=None),
+        _build_part(2, requires=(), design_refs=("docs/d.png", "https://evil.example/unapproved", "https://figma.com/a")),
+        _build_part(3, requires=("arm64",), design_refs=()),
+    )
+
+    children, defects = build_linear_child_specs(source, plan, target, parts, constraints)
+
+    assert defects == ()
+    assert [child.requires for child in children] == [
+        ("chrome", "docker", "gpu"),
+        ("docker", "gpu"),
+        ("arm64", "docker", "gpu"),
+    ]
+    assert [child.design_refs for child in children] == [
+        ("https://figma.com/a", "docs/d.png"),
+        ("docs/d.png", "https://figma.com/a"),
+        (),
+    ]
+    assert "https://evil.example/unapproved" not in children[1].body
+    assert "Design ref:" not in children[2].body
+    _assert_clean_bodies(children)
+
+
+def test_build_linear_child_specs_journey_new_flags():
+    source = _make_issue_snapshot(identifier="LIN-42")
+    plan = _make_plan_snapshot()
+    target = _policy_target()
+    constraints = ParentConstraints(
+        None,
+        None,
+        None,
+        None,
+        "low",
+        journeys=(Journey("alpha", new=True), Journey("beta", new=True), Journey("gamma", new=False)),
+    )
+    chain = (
+        _build_part(1, criteria=("ac-1: qa(alpha): Land alpha",), external_blockers=("LIN-99",)),
+        _build_part(2, criteria=("ac-1: Internal plumbing",), blocked_by_parts=("part-1",)),
+        _build_part(3, criteria=("ac-1: qa(alpha, beta): Verify alpha and beta",), blocked_by_parts=("part-2",)),
+    )
+    children, defects = build_linear_child_specs(source, plan, target, chain, constraints)
+    assert defects == ()
+    assert [child.journeys for child in children] == [
+        (Journey("alpha", new=True),),
+        (),
+        (Journey("alpha", new=False), Journey("beta", new=True)),
+    ]
+    _assert_clean_bodies(children)
+
+    diamond = (
+        _build_part(1, criteria=("ac-1: qa(alpha): Land alpha",)),
+        _build_part(2, criteria=("ac-1: qa(beta): Land beta",), blocked_by_parts=("part-1",)),
+        _build_part(3, criteria=("ac-1: qa(alpha, beta): Sibling checks both",), blocked_by_parts=("part-1",)),
+        _build_part(4, criteria=("ac-1: qa: Full pass",), blocked_by_parts=("part-2", "part-3")),
+        _build_part(5, criteria=("ac-1: qa(alpha): Independent branch",), external_blockers=("LIN-88",)),
+    )
+    children, defects = build_linear_child_specs(source, plan, target, diamond, constraints)
+    assert defects == ()
+    assert [child.journeys for child in children] == [
+        (Journey("alpha", new=True),),
+        (Journey("beta", new=True),),
+        (Journey("alpha", new=False), Journey("beta", new=True)),
+        (Journey("alpha", new=False), Journey("beta", new=False), Journey("gamma", new=False)),
+        (Journey("alpha", new=True),),
+    ]
+    _assert_clean_bodies(children)
+
+    bare_root = (
+        _build_part(1, criteria=("ac-1: qa: Cover all journeys",)),
+        _build_part(2, criteria=("ac-1: qa(beta): Follow-up beta check",), blocked_by_parts=("part-1",)),
+    )
+    children, defects = build_linear_child_specs(source, plan, target, bare_root, constraints)
+    assert defects == ()
+    assert [child.journeys for child in children] == [
+        (Journey("alpha", new=True), Journey("beta", new=True), Journey("gamma", new=False)),
+        (Journey("beta", new=False),),
+    ]
+    _assert_clean_bodies(children)
+
+
+def test_build_linear_child_specs_maps_claims_and_proofs():
+    source = _make_issue_snapshot(identifier="LIN-42")
+    plan = _make_plan_snapshot()
+    target = _policy_target()
+    constraints = ParentConstraints(None, None, None, None, "low")
+    parts = (
+        _build_part(
+            1,
+            criteria=(
+                "ac-1: Cover both (req: b, a; proof: local-p) proof: shared-z, shared-a",
+                "ac-2: Repeat one (req: a) proof: shared-a",
+            ),
+        ),
+        _build_part(2, criteria=("ac-1: Plain criterion with no req tags",)),
+    )
+
+    children, defects = build_linear_child_specs(source, plan, target, parts, constraints)
+
+    assert defects == ()
+    assert children[0].claims == (
+        Claim("part-1", "b", ("local-p", "shared-z", "shared-a"), label="ac-1"),
+        Claim("part-1", "a", ("local-p", "shared-z", "shared-a"), label="ac-1"),
+        Claim("part-1", "a", ("shared-a",), label="ac-2"),
+    )
+    assert children[0].requirement_ids == ("a", "b")
+    assert children[0].proofs == ("local-p", "shared-a", "shared-z")
+    assert children[1].claims == ()
+    assert children[1].requirement_ids == ()
+    assert children[1].proofs == ()
+    _assert_clean_bodies(children)
+
+
+def test_build_linear_child_specs_defects():
+    source = _make_issue_snapshot(identifier="LIN-42")
+    plan = _make_plan_snapshot()
+    target = _policy_target()
+
+    no_goal = ParentConstraints(None, None, None, None, "low", touches=("lib/a.py",), goal=())
+    parts = (
+        _build_part(1, goal=None, touches=("lib/a.py",)),
+        _build_part(2, goal="Valid goal", touches=("docs/outside.md",)),
+    )
+    children, defects = build_linear_child_specs(source, plan, target, parts, no_goal)
+    assert children == ()
+    assert [(defect.code, defect.part_id, defect.field) for defect in defects] == [
+        ("missing-goal", "part-1", "goal"),
+        ("touches-outside-parent", "part-2", "touches"),
+    ]
+
+    bad_body_constraints = ParentConstraints(
+        None,
+        None,
+        None,
+        None,
+        "low",
+        out_of_scope=("line1\nline2",),
+        touches=("lib/a.py",),
+        goal=(),
+    )
+    multi = (
+        _build_part(1, goal=None, touches=("lib/a.py",)),
+        _build_part(2, goal="Has goal so renderer runs", touches=("lib/a.py",)),
+        _build_part(3, goal=None, touches=("docs/other.md",)),
+    )
+    children, defects = build_linear_child_specs(source, plan, target, multi, bad_body_constraints)
+    assert children == ()
+    assert [(defect.code, defect.part_id, defect.field) for defect in defects] == [
+        ("missing-goal", "part-1", "goal"),
+        ("child-body-invalid", "part-2", "body"),
+        ("touches-outside-parent", "part-3", "touches"),
+        ("missing-goal", "part-3", "goal"),
+    ]
+    assert "single line" in defects[1].message
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"source": object()}, "source"),
+        ({"plan": object()}, "plan"),
+        ({"target": object()}, "target"),
+        ({"ordered": "part-1"}, "ordered"),
+        ({"constraints": object()}, "constraints"),
+        ({"target": _policy_target(factory=object())}, "hold"),
+        ({"target": _policy_target(factory=SimpleNamespace(hold=object()))}, "paths"),
+        ({"source": _make_issue_snapshot(identifier=123)}, "source_key"),
+    ],
+    ids=["source", "plan", "target", "ordered", "constraints", "stub-factory", "stub-hold", "renderer-typeerror"],
+)
+def test_build_linear_child_specs_rejects_invalid_input(kwargs, match):
+    defaults = {
+        "source": _make_issue_snapshot(identifier="LIN-42"),
+        "plan": _make_plan_snapshot(),
+        "target": _policy_target(),
+        "ordered": (_build_part(1),),
+        "constraints": ParentConstraints(None, None, None, None, "low"),
+    }
+    defaults.update(kwargs)
+    with pytest.raises(TypeError, match=match):
+        build_linear_child_specs(**defaults)
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -3048,6 +3460,7 @@ def test_module_is_pure():
         "graphlib",
         "hashlib",
         "json",
+        "posixpath",
         "re",
         "types",
         "typing",
@@ -3058,15 +3471,16 @@ def test_module_is_pure():
         "lib.followups",
         "lib.handoff",
         "lib.intent_snapshot",
+        "lib.journeys",
         "lib.split_coverage",
     }
     allowed_symbols = {
-        "dataclasses": {"asdict", "dataclass"},
+        "dataclasses": {"asdict", "dataclass", "replace"},
         "graphlib": {"CycleError", "TopologicalSorter"},
         "lib.evidence.criteria": {"criteria_evidence"},
         "lib.factory_md": {"RECOMMENDED_MAX_DEPTH", "effective_estimate", "padded_estimate", "padding_text"},
         "lib.feeder.template": {"BODY_LIMIT", "parse_intake"},
-        "lib.feeder_gates": {"github_refs", "parse_gate_lines", "unfenced_lines"},
+        "lib.feeder_gates": {"github_refs", "matches_at_or_under", "parse_gate_lines", "path_matches", "unfenced_lines"},
         "lib.followups": {
             "HEADING",
             "approved_design_refs",
@@ -3080,7 +3494,8 @@ def test_module_is_pure():
         },
         "lib.handoff": {"plan_deletions", "plan_estimate"},
         "lib.intent_snapshot": {"freeze"},
-        "lib.split_coverage": {"Claim", "CoverageReport", "Deferral"},
+        "lib.journeys": {"qa_tag"},
+        "lib.split_coverage": {"Claim", "CoverageReport", "Deferral", "claims_from_criteria"},
         "types": {"MappingProxyType"},
     }
     allowed_type_checking = {
