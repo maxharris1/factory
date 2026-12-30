@@ -3,6 +3,8 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -11,6 +13,7 @@ from functools import partial
 import pytest
 
 from lib import linear_act, max_actions, ownership
+from lib.commands import ops
 from lib.linear_upload import FakeLinear, LinearError
 from lib.orch_yml import Approvals, load_approvals
 from lib.settings_apply import AuditEntry, append_audit
@@ -1476,3 +1479,245 @@ def test_linear_act_unconfirmed_comment_id_is_ambiguous(plan_request, apply_plan
     monkeypatch.setattr(client, "comment", lambda issue, body: "invalid")
     entry = apply_plan(plan_request)
     assert (entry.result, entry.error, entry.new) == ("failed", "receipt-ambiguous", None)
+
+
+NESTED_KEYS = {
+    "binding": {"key", "project", "ticket_id", "channel", "head", "wait_state", "wait_why", "wait_comment_id",
+                "action"},
+    "submitted": {"state", "comment_id", "evidence"},
+    "handled": {"state", "outcome", "handled_at"},
+    "job_pickup": {"state", "job_id", "job_state", "device", "job_event"},
+}
+LINE_PREFIXES = ["receipt", "submitted", "handled", "job pickup", "wait", "retry"]
+
+
+def orch_config(approver="alice", *, settings=True, extra=""):
+    text = f"poll_seconds: 30\nprojects:\n  - repo: {REPO}\n{extra}"
+    if settings:
+        text += f"dashboard:\n  settings:\n    spool: /srv/spool\n    spool_owner: dash\n    approver: {approver}\n"
+    return text
+
+
+def wait_flags(binding):
+    flags = ["--channel", binding.channel, "--wait-state", binding.wait_state, "--wait-why", binding.wait_why]
+    if binding.wait_comment_id is not None:
+        flags += ["--wait-comment", binding.wait_comment_id]
+    if binding.head is not None:
+        flags += ["--head", binding.head]
+    return flags
+
+
+@pytest.fixture
+def cli_args(tmp_path, root):
+    orch = tmp_path / "orch.yml"
+    orch.write_text(orch_config(), encoding="utf-8")
+
+    def build(*flags, actor="alice", action="ok", db=tmp_path / "orch.db"):
+        return ["--actor", actor, "--repo", REPO, "--ticket", "42", "--action", action, "--receipt-dir", str(root),
+                "--db", str(db), "--orch", str(orch), *flags]
+
+    return build
+
+
+@pytest.fixture
+def cli(cli_args, capsys):
+    def run(*flags, **options):
+        code = ops.operator_receipt_command(cli_args("--json", *flags, **options))
+        out = capsys.readouterr().out
+        return code, json.loads(out) if out else None
+
+    return run
+
+
+def test_operator_receipt_cli_binds_the_wait_acted_on(db, store, receipt, cli):
+    hold(db)
+    store.write(receipt)
+    flags = wait_flags(receipt.binding)
+    code, current = cli()
+    assert (code, current["binding"]["key"]) == (0, receipt.binding.binding_key)
+    assert (current["submitted"]["state"], current["submitted"]["comment_id"]) == ("submitted", "456")
+    assert (current["handled"]["state"], current["job_pickup"]["state"]) == ("not_handled", "unknown")
+    assert cli(*flags) == (0, current)
+
+    for changed in (replace(receipt.binding, head="b" * 40), replace(receipt.binding, wait_comment_id="124")):
+        code, other = cli(*wait_flags(changed))
+        assert (code, other["binding"]["key"]) == (0, changed.binding_key)
+        assert (other["submitted"]["state"], other["submitted"]["evidence"]) == ("not_submitted", "no-receipt")
+        assert (other["wait"], other["retry"]) == ("stale", "refuse_stale_wait")
+
+    db.execute("DELETE FROM ship_holds")
+    db.execute("UPDATE ticket_state SET workflow_state = 'building'")
+    db.commit()
+    assert cli() == (3, None)
+    code, after = cli(*flags)
+    assert (code, after["submitted"], after["wait"]) == (0, current["submitted"], "stale")
+
+
+@pytest.mark.parametrize("flags", [
+    ["--head", HEAD],
+    ["--wait-comment", "123"],
+    ["--channel", "pr-backed", "--wait-state", "awaiting-ok"],
+    ["--channel", "pr-backed", "--wait-state", "awaiting-ok", "--wait-why", "awaiting-ok", "--head", "abc"],
+    ["--channel", "pr-backed", "--wait-state", "nowhere", "--wait-why", "awaiting-ok", "--head", HEAD],
+    ["--channel", "pr-backed", "--wait-state", "awaiting-ok", "--wait-why", "capped", "--head", HEAD],
+    ["--channel", "email"],
+    ["--unknown"],
+])
+def test_operator_receipt_cli_refuses_a_partial_or_invalid_wait(db, cli, flags):
+    hold(db)
+    assert cli(*flags) == (2, None)
+
+
+def test_operator_receipt_cli_missing_database(tmp_path, store, receipt, cli):
+    store.write(receipt)
+    missing = tmp_path / "missing.db"
+    assert cli(db=missing) == (3, None)
+    code, found = cli(*wait_flags(receipt.binding), db=missing)
+    assert (code, found["submitted"]["state"]) == (0, "submitted")
+    assert (found["handled"]["state"], found["job_pickup"]["state"], found["wait"]) == ("unknown",) * 3
+    assert not missing.exists()
+
+
+def test_operator_receipt_cli_usage_exit_codes(capsys):
+    assert ops.operator_receipt_command([]) == 2
+    assert ops.operator_receipt_command(["--help"]) == 0
+    assert "--wait-why" in capsys.readouterr().out
+
+
+def test_operator_receipt_cli_reports_states_through_dispatcher(tmp_path, store, cli):
+    flow, _ = parked_receipt(tmp_path, store, "approve-plan")
+    (tmp_path / "orch.yml").write_text(orch_config(MAX), encoding="utf-8")
+    run = partial(cli, actor=MAX, action="approve-plan", db=flow.queue.path)
+    code, before = run()
+    assert (code, before["wait"], before["retry"]) == (0, "current", "suppress_duplicate")
+    assert [before[key]["state"] for key in ("submitted", "handled", "job_pickup")] == [
+        "submitted", "not_handled", "unknown"]
+    bound = {key: value for key, value in before["binding"].items() if key != "key"}
+    flags = wait_flags(max_actions.ActionBinding(**bound))
+
+    assert flow.say("501", SLASH_GO, MAX) == "resumed-build"
+    assert run() == (3, None)
+    _, queued = run(*flags)
+    assert (queued["handled"]["state"], queued["handled"]["outcome"]) == ("handled", "resumed-build")
+    assert (queued["job_pickup"]["state"], queued["job_pickup"]["device"]) == ("queued", None)
+
+    job = flow.claim("build")
+    with flow.queue.connect() as connection:
+        connection.execute(SLOTS)
+        connection.execute(
+            "INSERT INTO device_slots (job_id, device, harness, os_user, placed_at) VALUES (?, 'pc', 'claude', 'u', 0)",
+            (job.id,),
+        )
+    _, picked = run(*flags)
+    assert (picked["job_pickup"]["state"], picked["job_pickup"]["job_id"], picked["job_pickup"]["device"]) == (
+        "picked_up", job.id, "pc")
+    assert picked["submitted"] == before["submitted"]
+
+
+def test_operator_receipt_cli_reports_split_without_a_job(tmp_path, store, cli):
+    flow, _ = parked_receipt(tmp_path, store, "split")
+    (tmp_path / "orch.yml").write_text(orch_config(MAX), encoding="utf-8")
+    with closing(sqlite3.connect(flow.queue.path)) as connection:
+        bound = max_actions.binding_for(max_actions.ticket_action_context(connection, REPO, "42"), "split")
+    assert flow.say("501", body("split", plan_comment_id="500"), MAX) == "abandoned"
+    code, found = cli(*wait_flags(bound), actor=MAX, action="split", db=flow.queue.path)
+    assert (code, found["handled"]["outcome"], found["job_pickup"]["state"]) == (0, "abandoned", "not_applicable")
+
+
+@pytest.mark.parametrize("status", [200, 201])
+def test_operator_receipt_cli_http_status_alone_is_not_success(db, store, receipt, cli, status):
+    hold(db)
+    store.write(unposted(receipt, "submitted", status))
+    code, found = cli()
+    assert code == 0
+    assert found["submitted"] == {"state": "unknown", "comment_id": None, "evidence": "http-status-insufficient"}
+    assert (found["handled"]["state"], found["job_pickup"]["state"]) == ("unknown", "unknown")
+    assert found["retry"] == "suppress_ambiguous"
+
+
+def test_operator_receipt_cli_output_is_bounded(db, store, receipt, cli, cli_args, capsys):
+    hold(db)
+    store.write(receipt)
+    token = "ghp_" + "a1B2" * 9
+    handle(db, f"queued-\x1b[31m\n\u202e{token} " + "word\n" * 800)
+    linked_job(db, "work", "retry:x")
+    code, found = cli()
+    assert code == 0
+    assert found.keys() == {"schema", "wait", "retry", *NESTED_KEYS}
+    assert found["schema"] == "factory-operator-receipt-report/v1"
+    assert {key: found[key].keys() for key in NESTED_KEYS} == NESTED_KEYS
+    outcome = found["handled"]["outcome"]
+    assert outcome.startswith("queued-") and len(outcome) == 80 and outcome.isprintable()
+    assert (found["job_pickup"]["state"], found["job_pickup"]["job_id"]) == ("queued", "work")
+
+    assert ops.operator_receipt_command(cli_args()) == 0
+    text = capsys.readouterr().out
+    lines = text.splitlines()
+    assert [line.partition(":")[0] for line in lines] == LINE_PREFIXES
+    assert outcome in lines[2] and all(line.isprintable() and len(line) < 500 for line in lines)
+    for private in (token, receipt.request_id):
+        assert private not in text + json.dumps(found)
+
+
+@pytest.mark.parametrize("actor,config", [
+    ("mallory", orch_config()),
+    ("alice", orch_config(extra="approver_logins: [bob]\n")),
+    ("claude-bot", orch_config("claude-bot", extra="approver_logins: [claude-bot]\n")),
+    ("app[bot]", orch_config()),
+    ("bob", orch_config(extra="approver_logins: [bob]\n")),
+    ("alice", None),
+    ("alice", orch_config(settings=False)),
+    ("alice", orch_config(extra="approver_logins: alice\n")),
+    ("alice", orch_config(extra="approver_logins: ['alice', 'app[bot]']\n")),
+    ("alice", orch_config(extra="approver_logins: [REPLACE_WITH_LOGIN]\n")),
+    ("alice", "projects: [\n"),
+    ("alice", b"\xff\xfe"),
+], ids=[
+    "unlisted", "approver-not-listed", "bot", "app-bot", "approver-mismatch", "missing-orch", "no-settings",
+    "logins-not-a-list", "logins-with-app-bot", "logins-placeholder", "invalid-yaml", "not-utf8",
+])
+@pytest.mark.parametrize("explicit", [False, True], ids=["current-wait", "explicit-wait"])
+def test_operator_receipt_cli_unauthorized_reads_nothing(
+    tmp_path, root, binding, cli, cli_args, capsys, monkeypatch, actor, config, explicit,
+):
+    path = tmp_path / "orch.yml"
+    if config is None:
+        path.unlink()
+    else:
+        path.write_bytes(config if isinstance(config, bytes) else config.encode())
+    for name in ("read", "write", "locked", "_open_root"):
+        monkeypatch.setattr(max_actions.PrivateReceiptStore, name, lambda *a, **kw: pytest.fail("opened receipts"))
+    monkeypatch.setattr(max_actions, "_audit_result", lambda *a: pytest.fail("opened audit log"))
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened orch.db"))
+    flags = ["--audit-log", str(tmp_path / "audit"), *(wait_flags(binding) if explicit else [])]
+
+    code, found = cli(*flags, actor=actor)
+    assert (code, found["retry"], found["submitted"]["evidence"]) == (1, "refuse_unauthorized", "unauthorized")
+    assert (found["binding"] and found["binding"]["key"]) == (binding.binding_key if explicit else None)
+    assert ops.operator_receipt_command(cli_args(*flags, actor=actor)) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.partition(":")[0] for line in lines] == LINE_PREFIXES
+    assert not root.exists()
+
+
+def test_operator_receipt_cli_never_creates_the_receipt_directory(db, root, cli):
+    hold(db)
+    code, found = cli()
+    assert (code, found["submitted"]["state"], found["retry"]) == (0, "not_submitted", "allow_submit")
+    assert not root.exists()
+
+
+def test_operator_receipt_module_entrypoint(db, store, receipt, cli, cli_args):
+    hold(db)
+    store.write(receipt)
+
+    def module(*argv):
+        return subprocess.run(
+            [sys.executable, "-W", "error", "-m", "lib.commands.ops", *argv],
+            cwd=ops.ROOT, capture_output=True, text=True, timeout=60,
+        )
+
+    done = module("operator-receipt", *cli_args("--json"))
+    assert (done.returncode, done.stderr) == (0, "")
+    assert (0, json.loads(done.stdout)) == cli()
+    assert module("usage").returncode == 2
