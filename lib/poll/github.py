@@ -122,12 +122,16 @@ def _open_then_newest(pull: Mapping[str, Any]) -> tuple[bool, int]:
     return pull.get("state") == "open", _positive_int(pull.get("number"), "pull request number")
 
 
-def _on_branch(pull: Mapping[str, Any], repo: str, branch: str) -> bool:
+def _own_branch(pull: Mapping[str, Any], repo: str) -> str | None:
+    """The pull request's branch when GitHub says its head is in repo. GitHub names no
+    head repository once that is deleted, so an unnamed one is not taken for repo."""
     head = pull.get("head")
     head = head if isinstance(head, dict) else {}
     head_repo = head.get("repo")
     full_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
-    return head.get("ref", branch) == branch and str(full_name or repo).lower() == repo.lower()
+    if not isinstance(full_name, str) or full_name.lower() != repo.lower():
+        return None
+    return _optional_string(head.get("ref"))
 
 
 def _included_response(text: str) -> tuple[int, dict[str, str], str]:

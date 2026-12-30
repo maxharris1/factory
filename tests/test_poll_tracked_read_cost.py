@@ -165,6 +165,7 @@ class Pull:
             "url": f"https://github.com/{REPO}/pull/{self.number}",
             "headRefName": f"widget-{self.number}",
             "headRefOid": self.head,
+            "headRepository": {"nameWithOwner": REPO},
             "baseRefName": "main",
             "baseRefOid": self.base_sha,
             "mergeable": "MERGEABLE",

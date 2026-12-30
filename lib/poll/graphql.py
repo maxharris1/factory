@@ -22,7 +22,7 @@ PULL_KEYS = frozenset({
 })
 SNAPSHOT_FIELDS = f"""
     number state isDraft updatedAt title body url
-    headRefName headRefOid baseRefName baseRefOid mergeable mergeStateStatus
+    headRefName headRefOid headRepository {{ nameWithOwner }} baseRefName baseRefOid mergeable mergeStateStatus
     additions deletions changedFiles closedAt commitCount: commits {{ totalCount }}
     labels(first: 100) {{ totalCount pageInfo {{ hasNextPage }} nodes {{ name }} }}
     comments(last: 100) {{ totalCount nodes {{ databaseId updatedAt }} }}
@@ -45,7 +45,7 @@ class PullSnapshot:
 
 
 def parse_pull(number: str, payload: Mapping[str, Any]) -> PullSnapshot | None:
-    """`pull` holds PULL_KEYS, with `head` and `base` cut to ref and sha."""
+    """`pull` holds PULL_KEYS, with `head` cut to ref, sha and repo name, and `base` to ref and sha."""
     state = _STATES.get(payload["state"])
     mergeable_state = payload["mergeStateStatus"]
     if state is None or payload["mergeable"] not in _MERGEABLE or mergeable_state not in _MERGE_STATES:
@@ -58,6 +58,7 @@ def parse_pull(number: str, payload: Mapping[str, Any]) -> PullSnapshot | None:
     if checks is None:
         return None
 
+    head_repo = payload["headRepository"]
     pull = {
         "number": payload["number"],
         "state": state[0],
@@ -66,7 +67,11 @@ def parse_pull(number: str, payload: Mapping[str, Any]) -> PullSnapshot | None:
         "title": payload["title"],
         "body": payload["body"] or None,
         "html_url": payload["url"],
-        "head": {"ref": payload["headRefName"], "sha": payload["headRefOid"]},
+        "head": {
+            "ref": payload["headRefName"],
+            "sha": payload["headRefOid"],
+            "repo": None if head_repo is None else {"full_name": head_repo["nameWithOwner"]},
+        },
         "base": {"ref": payload["baseRefName"], "sha": payload["baseRefOid"]},
         "mergeable": _MERGEABLE[payload["mergeable"]],
         "mergeable_state": mergeable_state.lower(),

@@ -79,8 +79,8 @@ still assigned. An assignee that cannot be read changes nothing.
 | `orch ownership takeover <repo> <ticket>` | Continues a ticket that somebody else began, on their pull request and branch. |
 | `orch ownership adopt-database` | Uses a database that was made on another machine. |
 
-Name a ticket by its Linear key or GitHub issue number, or as `pr:<n>` when its pull
-request names no issue. For `seed`, write `repo#ticket` when two repos have the same
+Name a ticket by its Linear key or GitHub issue number, or, in a repo with GitHub
+tickets, as `pr:<n>` when its pull request names no issue. For `seed`, write `repo#ticket` when two repos have the same
 number. Its list names each pull request's author. A person's pull request that this
 Factory already worked on is kept when its ticket is assigned to your people.
 
@@ -90,6 +90,14 @@ Factory stops at its next poll. `--pr <n>` chooses when several pull requests ar
 for the ticket, and `--pr none` begins a new one. Comments made before the takeover do
 not count as instructions, so the ticket gets a new brief and go. For a pull request
 that names no issue, a person has to post those.
+
+For a Linear ticket, `seed` and `takeover` first read the issue from Linear and refuse one
+that is missing, is in another project, or has a `gitBranchName` that is missing, malformed
+or names another ticket. They refuse a ticket whose record names another Linear issue too.
+With no pull request, they also refuse a name that differs from the recorded branch;
+`takeover --pr none` begins on the current one. `seed` lists a refused ticket as
+`undecided`, and `--keep` does not change that
+([tests](../../tests/test_linear_branch_identity.py)).
 
 ## What is checked
 

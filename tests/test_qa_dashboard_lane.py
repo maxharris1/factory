@@ -209,6 +209,31 @@ def test_the_default_boot_holds_a_docker_build_visibly_until_a_host_qualifies(tm
         process.wait(timeout=10)
 
 
+def test_the_default_boot_holds_a_linear_ticket_visibly_until_its_branch_is_corrected(tmp_path: Path) -> None:
+    process = boot(tmp_path, QA_LANE_POLL_SECONDS="1")
+    try:
+        before: list[str] = []
+        page = f"{ready_url(process, before=before)}inbox-linear-branch/inbox.html"
+        assert f"inbox linear branch: {page}" in before
+
+        def seen() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+            with urllib.request.urlopen(page.replace("inbox.html", "status.json"), timeout=5) as response:
+                snapshot = json.load(response)
+            flags = [(flag["ticket_id"], flag["detail"]) for flag in snapshot["driver_inbox"]
+                     if flag["reason"] == "linear-branch-held"]
+            return flags, [(job["ticket_id"], job["action"]) for job in snapshot["queued"]]
+
+        urllib.request.urlopen(page, timeout=5).close()
+        assert seen() == ([("FAC-311", "FAC-311 gitBranchName 'Max/Team/FAC-311..Fix' contains '..'")], [])
+        deadline = time.monotonic() + 10
+        while (now := seen())[0] and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert now == ([], [("FAC-311", "build")])
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
 def _chips(html: str) -> list[tuple[str, str]]:
     return [
         (repo, label)
@@ -271,7 +296,8 @@ def test_every_mounted_site_refreshes_snapshot_timestamp_on_inbox_load(tmp_path:
     process = boot(tmp_path, QA_LANE_POLL_SECONDS="60")
     try:
         url = ready_url(process)
-        for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty", "/inbox-briefs", "/inbox-capability"):
+        for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty", "/inbox-briefs", "/inbox-capability",
+                       "/inbox-linear-branch"):
             base = f"{url}{prefix.lstrip('/')}"
             with urllib.request.urlopen(f"{base}/status.json", timeout=5) as response:
                 boot_epoch = json.load(response)["generated_at_epoch"]

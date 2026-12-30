@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 
-from lib.attention import DEDUPE_DROPPED
+from lib.attention import DEDUPE_DROPPED, LINEAR_BRANCH_HELD
 from lib.dispatch.ci_recovery import (
     INACTIVE_CI_STATES,
     active_ci_incidents,
@@ -351,8 +351,11 @@ def write_workflow_state(
             (*key, CI_BASE_RED),
         )
         connection.execute(
-            "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?, ?, ?)",
-            (*key, CHECK_UNAVAILABLE_REASON, CI_SILENT_REASON, CI_INFRA_BLOCKED_REASON, CI_STALE_REASON),
+            "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?, ?, ?, ?)",
+            (
+                *key, CHECK_UNAVAILABLE_REASON, CI_SILENT_REASON, CI_INFRA_BLOCKED_REASON, CI_STALE_REASON,
+                LINEAR_BRANCH_HELD,
+            ),
         )
         retire_main_fix_proof_unavailable(connection, key, at, reason=f"ticket-{state}")
     if state in TERMINAL_STATES or state in OK_COVERED_STATES:
