@@ -17,7 +17,8 @@ from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.cycle_clock import CallKind
 from lib.dispatch.types import CIChange, PullReview
 from lib.dispatcher import CIResult, Comment
-from lib.feeder import FEEDER_TABLE
+from lib.feeder import FEEDER_TABLE, POLL_TABLE
+from lib.feeder.store import NEVER_BEGUN
 from lib.intake_risk import INTAKE_RISK_SCHEMA, INTAKE_RISK_TABLE, stored_risk
 from lib.main_fix import MAIN_FIX_TABLE
 
@@ -237,7 +238,12 @@ class FedPulls:
 
     @_locked
     def base(self, repo: str, identifier: str) -> str | None:
-        return self._read("base_branch", repo, identifier)
+        # A row kept through a failed listing before its feed began is not a current signal.
+        # Tables without the poll record or these columns cannot show that a row was kept.
+        retained = "0"
+        if {"state", "branch", "seen_at"} <= self._columns() and "at" in self._columns(POLL_TABLE):
+            retained = f"{NEVER_BEGUN} AND EXISTS (SELECT 1 FROM {POLL_TABLE} WHERE at > seen_at)"
+        return self._read("base_branch", repo, identifier, unless=retained)
 
     @_locked
     def ticket_base(self, repo: str, ticket_id: str) -> str | None:
@@ -288,11 +294,11 @@ class FedPulls:
     def _columns(self, table: str = FEEDER_TABLE) -> set[str]:
         return {row[1] for row in self._connection.execute(f"PRAGMA table_info({table})")}
 
-    def _read(self, column: str, repo: str, identifier: str) -> str | None:
+    def _read(self, column: str, repo: str, identifier: str, *, unless: str = "0") -> str | None:
         if column not in self._columns():
             return None
         row = self._connection.execute(
-            f"SELECT {column} FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ?",
+            f"SELECT {column} FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ? AND NOT ({unless})",
             (repo.lower(), identifier),
         ).fetchone()
         return None if row is None or row[0] is None else str(row[0])
