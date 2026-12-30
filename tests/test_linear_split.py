@@ -1,19 +1,22 @@
 import ast
 import json
+import re
 from dataclasses import FrozenInstanceError, asdict, replace
 from enum import StrEnum
 from http import HTTPStatus
 from itertools import permutations
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import NamedTuple
 
 import pytest
 
+from lib.factory_md import FactoryConfig, HoldConfig, QaConfig, QaLane
 from lib.feeder.template import BODY_LIMIT, parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.followups import SplitPart, split_issue
 from lib.handoff import plan_estimate
+from lib.initiative_requirements import Initiative
 from lib.journeys import Journey
 from lib.linear_split import (
     DECISION_STATE,
@@ -32,8 +35,11 @@ from lib.linear_split import (
     _require_int,
     _require_nonempty,
     _to_jsonable,
+    canonical_target_policy,
+    proposal_fingerprint,
     render_linear_child_body,
 )
+from lib.orch_yml import Intake, Project
 from lib.split_coverage import (
     Claim,
     CoverageReport,
@@ -1350,6 +1356,385 @@ def test_render_linear_child_body_is_deterministic():
     assert "Features: new:upload-file, replay\n" in reordered
 
 
+def _policy_factory(**overrides):
+    defaults = {
+        "base_branch": "stack/parent",
+        "tickets": "linear",
+        "builder_harness": "claude",
+        "reviewer_harness": "codex",
+        "rounds_low": 1,
+        "rounds_high": 3,
+        "verify": "pytest",
+        "ship": "handoff",
+        "skills": (),
+        "project_base": "main",
+        "plan_max_lines": 300,
+        "plan_max_criteria": 6,
+        "plan_padding_factor": 1.6,
+        "split_max_depth": 2,
+        "hold": HoldConfig(paths=("lib/hold.py", "bin/")),
+        "qa": QaConfig((), QaLane("qa", "claude"), "default", paths=("web/", "app/")),
+    }
+    return FactoryConfig(**(defaults | overrides))
+
+
+def _policy_project(**overrides):
+    defaults = {
+        "repo": "maxharris1/factory",
+        "linear_project_ids": frozenset(("proj-b", "proj-a")),
+        "shared_repo": True,
+        "intake": Intake(
+            linear_assignees=MappingProxyType({"proj-b": frozenset(("u2", "u1")), "proj-a": frozenset(("u3",))}),
+            base_branches=MappingProxyType({"proj-b": "dev", "proj-a": "main"}),
+        ),
+    }
+    return Project(**(defaults | overrides))
+
+
+def _policy_target(**overrides):
+    defaults = {
+        "factory": _policy_factory(),
+        "project": _policy_project(),
+        "target_child_state": "Todo",
+        "ancestry": {
+            "LIN-10": (LinearAncestryEdge("LIN-10", "LIN-2", "followup"), LinearAncestryEdge("LIN-10", "LIN-1")),
+            "LIN-1": (),
+        },
+        "initiative": Initiative("init-1", 2, (), (), ()),
+        "deferrals": (Deferral("later", DECISION_URL, FOLLOW_UP), Deferral("alpha", DECISION_URL, FOLLOW_UP)),
+        "expected_source_updated_at": "2026-12-29T12:00:00Z",
+        "expected_source_revision": "3f9a10ca27495083",
+    }
+    return LinearSplitTarget(**(defaults | overrides))
+
+
+def _fingerprint_child(**overrides):
+    defaults = {
+        "labels": ("backend", "api"),
+        "touches": ("lib/b.py", "lib/a.py"),
+        "out_of_scope": ("Rollout", "Docs"),
+        "requires": ("node", "docker"),
+        "design_refs": ("docs/z.md", "docs/a.md"),
+        "journeys": (Journey("replay"), Journey("upload-file", new=True)),
+        "claims": (SEEK, Claim("child-1", "progress", ("segments", "header"))),
+        "requirement_ids": ("req-2", "req-1"),
+        "proofs": ("scrub", "header"),
+        "blocked_by_parts": ("part-3", "part-2"),
+        "external_blockers": ("LIN-9", "LIN-8"),
+    }
+    return _make_child_spec(**(defaults | overrides))
+
+
+FINGERPRINT_COVERAGE = CoverageReport(
+    missing=("m2", "m1"),
+    downgraded=(("d2", ("p2", "p1")), ("d1", ("p3",))),
+    unassigned=("a2", "a1"),
+    unknown=("u2", "u1"),
+    invalid_deferrals=("i2", "i1"),
+    deferred=("f2", "f1"),
+)
+
+
+def _fingerprint_inputs(**overrides):
+    defaults = {
+        "binding": _make_revision_binding(estimate=640, deletions=12),
+        "children": (_fingerprint_child(), _make_child_spec(order=2, part_id="part-2", source_part_index=2)),
+        "blocker_edges": (NativeBlockerEdge("part-1", None, "part-2"), NativeBlockerEdge(None, "LIN-9", "part-2")),
+        "coverage": FINGERPRINT_COVERAGE,
+        "source_split_depth": 0,
+        "child_split_depth": 1,
+        "split_max_depth": 2,
+        "target": _policy_target(),
+    }
+    return defaults | overrides
+
+
+def _edit_child(**changes):
+    first, second = _fingerprint_inputs()["children"]
+    return {"children": (replace(first, **changes), second)}
+
+
+def _edit_factory(**changes):
+    return {"target": _policy_target(factory=_policy_factory(**changes))}
+
+
+def _edit_project(**changes):
+    return {"target": _policy_target(project=_policy_project(**changes))}
+
+
+def _edit_intake(**changes):
+    return _edit_project(intake=replace(_policy_project().intake, **changes))
+
+
+def test_canonical_target_policy():
+    policy = canonical_target_policy(_policy_target())
+    _assert_strict_json_types(policy)
+    assert policy == {
+        "factory": {
+            "tickets": "linear",
+            "base_branch": "stack/parent",
+            "project_base": "main",
+            "plan_max_lines": 300,
+            "plan_max_criteria": 6,
+            "plan_padding_factor": "1.6",
+            "split_max_depth": 2,
+            "hold_paths": ["bin/", "lib/hold.py"],
+            "qa_paths": ["app/", "web/"],
+        },
+        "project": {
+            "repo": "maxharris1/factory",
+            "linear_project_ids": ["proj-a", "proj-b"],
+            "shared_repo": True,
+            "intake": {
+                "linear_assignees": {"proj-a": ["u3"], "proj-b": ["u1", "u2"]},
+                "base_branches": {"proj-a": "main", "proj-b": "dev"},
+            },
+        },
+        "target_child_state": "Todo",
+        "ancestry": {"LIN-1": [], "LIN-10": [["LIN-10", "LIN-1", "split"], ["LIN-10", "LIN-2", "followup"]]},
+        "deferrals": [["alpha", DECISION_URL, FOLLOW_UP], ["later", DECISION_URL, FOLLOW_UP]],
+        "initiative": {"id": "init-1", "version": 2},
+    }
+
+
+def test_canonical_target_policy_defaults():
+    factory = _policy_factory(hold=None, qa=None, split_max_depth=None, plan_padding_factor=2)
+    bare = LinearSplitTarget(factory=factory, project=Project("maxharris1/factory"))
+    policy = canonical_target_policy(bare)
+    _assert_strict_json_types(policy)
+    assert policy["factory"] | {"hold_paths": [], "qa_paths": [], "split_max_depth": None} == policy["factory"]
+    assert policy["project"]["intake"] == {"linear_assignees": {}, "base_branches": {}}
+    assert (policy["target_child_state"], policy["initiative"]) == (None, None)
+    assert (policy["ancestry"], policy["deferrals"]) == ({}, [])
+
+    same = replace(
+        bare,
+        factory=replace(factory, plan_padding_factor=2.0),
+        project=replace(bare.project, intake=Intake()),
+    )
+    assert canonical_target_policy(same) == policy
+
+    no_project_base = SimpleNamespace(**(vars(factory) | {"project_base": None}))
+    assert canonical_target_policy(replace(bare, factory=no_project_base))["factory"]["project_base"] is None
+
+
+@pytest.mark.parametrize(
+    "target, exc_type",
+    [
+        (object(), TypeError),
+        (_make_split_target(), TypeError),
+        (_policy_target(factory=_policy_factory(tickets=None)), TypeError),
+        (_policy_target(factory=_policy_factory(plan_max_lines=True)), TypeError),
+        (_policy_target(factory=_policy_factory(split_max_depth=-1)), ValueError),
+        (_policy_target(factory=_policy_factory(hold=HoldConfig(paths="lib/"))), TypeError),
+        *(
+            (_policy_target(factory=_policy_factory(plan_padding_factor=value)), exc_type)
+            for value, exc_type in (
+                (float("nan"), ValueError),
+                (float("inf"), ValueError),
+                (float("-inf"), ValueError),
+                (10**400, ValueError),
+                (True, TypeError),
+                ("1.6", TypeError),
+            )
+        ),
+        (_policy_target(project=_policy_project(shared_repo=1)), TypeError),
+        (_policy_target(project=_policy_project(linear_project_ids="proj-a")), TypeError),
+        (_policy_target(project=_policy_project(intake=object())), TypeError),
+        (_policy_target(project=_policy_project(intake=Intake(linear_assignees={"proj-a": "u1"}))), TypeError),
+        (_policy_target(project=_policy_project(intake=Intake(base_branches=()))), TypeError),
+        (_policy_target(project=_policy_project(intake=Intake(base_branches={1: "main"}))), TypeError),
+        (_policy_target(target_child_state=1), TypeError),
+        (_policy_target(deferrals=(Deferral("later", None, FOLLOW_UP),)), TypeError),
+        (_policy_target(initiative=object()), TypeError),
+    ],
+)
+def test_canonical_target_policy_rejects_invalid(target, exc_type):
+    with pytest.raises(exc_type):
+        canonical_target_policy(target)
+
+
+def test_proposal_fingerprint_is_order_invariant():
+    inputs = _fingerprint_inputs()
+    digest = proposal_fingerprint(**inputs)
+    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+    assert proposal_fingerprint(**_fingerprint_inputs()) == digest
+
+    def shuffle(values):
+        return tuple(values)[::-1] * 2
+
+    def reverse_keys(mapping):
+        return dict(reversed(mapping.items()))
+
+    target, first = inputs["target"], inputs["children"][0]
+    factory, project = target.factory, target.project
+    set_like = ("labels", "touches", "requires", "requirement_ids", "proofs", "blocked_by_parts", "external_blockers")
+    coverage = replace(
+        FINGERPRINT_COVERAGE,
+        downgraded=shuffle((outcome, shuffle(proofs)) for outcome, proofs in FINGERPRINT_COVERAGE.downgraded),
+        **{
+            name: shuffle(getattr(FINGERPRINT_COVERAGE, name))
+            for name in ("missing", "unassigned", "unknown", "invalid_deferrals", "deferred")
+        },
+    )
+    shuffled = {
+        "children": (
+            replace(
+                first,
+                claims=shuffle(replace(claim, proof_ids=shuffle(claim.proof_ids)) for claim in first.claims),
+                **{name: shuffle(getattr(first, name)) for name in set_like},
+            ),
+            inputs["children"][1],
+        ),
+        "blocker_edges": shuffle(inputs["blocker_edges"]),
+        "coverage": coverage,
+        "target": replace(
+            target,
+            factory=replace(
+                factory,
+                hold=replace(factory.hold, paths=shuffle(factory.hold.paths)),
+                qa=replace(factory.qa, paths=shuffle(factory.qa.paths)),
+            ),
+            project=replace(
+                project,
+                linear_project_ids=shuffle(project.linear_project_ids),
+                intake=replace(
+                    project.intake,
+                    linear_assignees={
+                        key: shuffle(users) for key, users in reverse_keys(project.intake.linear_assignees).items()
+                    },
+                    base_branches=reverse_keys(project.intake.base_branches),
+                ),
+            ),
+            ancestry={key: shuffle(edges) for key, edges in reverse_keys(target.ancestry).items()},
+            deferrals=shuffle(target.deferrals),
+            expected_source_updated_at=None,
+            expected_source_revision=None,
+        ),
+    }
+    for name, value in shuffled.items():
+        assert proposal_fingerprint(**(inputs | {name: value})) == digest, name
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        *(
+            {"binding": _make_revision_binding(**({"estimate": 640, "deletions": 12} | change))}
+            for change in (
+                *({name: "changed"} for name in ("repo", "issue_id", "identifier", "updated_at")),
+                *({name: "changed"} for name in ("description_sha256", "intent_revision")),
+                *({name: "changed"} for name in ("plan_comment_id", "plan_sha256")),
+                {"estimate": 641},
+                {"estimate": None},
+                {"deletions": 0},
+                {"deletions": None},
+            )
+        ),
+        {"children": _fingerprint_inputs()["children"][::-1]},
+        {"children": _fingerprint_inputs()["children"][:1]},
+        *(
+            _edit_child(**change)
+            for change in (
+                {"order": 3},
+                {"part_id": "part-9"},
+                {"source_part_index": 9},
+                {"title": "Changed"},
+                {"body": "Changed"},
+                {"risk": "high"},
+                {"estimate": 121},
+                {"project_id": None},
+                {"team_id": None},
+                {"assignee_id": None},
+                {"target_branch": None},
+                {"out_of_scope": ("Docs", "Rollout")},
+                {"design_refs": ("docs/a.md", "docs/z.md")},
+                {"journeys": (Journey("upload-file", new=True), Journey("replay"))},
+                {"journeys": (Journey("replay"), Journey("upload-file"))},
+                {"journeys": (Journey("replay"), Journey("new:upload-file"))},
+                {"labels": ("backend",)},
+                {"touches": ("lib/a.py",)},
+                {"requires": ("node",)},
+                {"requirement_ids": ("req-1",)},
+                {"proofs": ("scrub",)},
+                {"blocked_by_parts": ("part-2",)},
+                {"external_blockers": ("LIN-9",)},
+                {"claims": (SEEK,)},
+                {"claims": (SEEK, Claim("child-1", "progress", ("header",)))},
+                {"claims": (replace(SEEK, label="ac-2"), Claim("child-1", "progress", ("segments", "header")))},
+            )
+        ),
+        {"blocker_edges": ()},
+        {"blocker_edges": (NativeBlockerEdge("part-1", None, "part-2"), NativeBlockerEdge("LIN-9", None, "part-2"))},
+        {"blocker_edges": (NativeBlockerEdge("part-1", None, "part-3"), NativeBlockerEdge(None, "LIN-9", "part-2"))},
+        *(
+            {"coverage": replace(FINGERPRINT_COVERAGE, **{name: ()})}
+            for name in ("missing", "downgraded", "unassigned", "unknown", "invalid_deferrals", "deferred")
+        ),
+        {"coverage": replace(FINGERPRINT_COVERAGE, downgraded=(("d2", ("p2",)), ("d1", ("p3",))))},
+        {"source_split_depth": 1},
+        {"child_split_depth": 2},
+        {"split_max_depth": 3},
+        _edit_factory(tickets="github"),
+        _edit_factory(base_branch="other"),
+        _edit_factory(project_base="other"),
+        _edit_factory(plan_max_lines=301),
+        _edit_factory(plan_max_criteria=7),
+        _edit_factory(plan_padding_factor=1.7),
+        _edit_factory(split_max_depth=None),
+        _edit_factory(hold=HoldConfig(paths=("bin/",))),
+        _edit_factory(qa=None),
+        _edit_project(repo="maxharris1/other"),
+        _edit_project(linear_project_ids=frozenset(("proj-a",))),
+        _edit_project(shared_repo=False),
+        _edit_intake(linear_assignees={"proj-a": frozenset(("u3",)), "proj-b": frozenset(("u1",))}),
+        _edit_intake(base_branches={"proj-a": "main", "proj-b": "main"}),
+        {"target": _policy_target(target_child_state=None)},
+        {"target": _policy_target(ancestry={"LIN-10": (LinearAncestryEdge("LIN-10", "LIN-1"),), "LIN-1": ()})},
+        {"target": _policy_target(deferrals=(Deferral("later", DECISION_URL, FOLLOW_UP),))},
+        {"target": _policy_target(initiative=None)},
+        {"target": _policy_target(initiative=Initiative("init-2", 2, (), (), ()))},
+        {"target": _policy_target(initiative=Initiative("init-1", 3, (), (), ()))},
+    ],
+)
+def test_proposal_fingerprint_changes_on_material_edit(edit):
+    assert proposal_fingerprint(**_fingerprint_inputs(**edit)) != proposal_fingerprint(**_fingerprint_inputs())
+
+
+@pytest.mark.parametrize("name, value", [("SCHEMA_VERSION", 2), ("DECISION_STATE", "other")])
+def test_proposal_fingerprint_covers_the_schema_constants(monkeypatch, name, value):
+    digest = proposal_fingerprint(**_fingerprint_inputs())
+    monkeypatch.setattr(f"lib.linear_split.{name}", value)
+    assert proposal_fingerprint(**_fingerprint_inputs()) != digest
+
+
+@pytest.mark.parametrize(
+    "edit, exc_type",
+    [
+        ({"children": ()}, ValueError),
+        ({"children": (object(),)}, TypeError),
+        ({"binding": object()}, TypeError),
+        ({"blocker_edges": (object(),)}, TypeError),
+        ({"blocker_edges": "part-1"}, TypeError),
+        ({"coverage": object()}, TypeError),
+        ({"coverage": CoverageReport(missing="seek")}, TypeError),
+        ({"coverage": CoverageReport(downgraded=(("seek", "scrub"),))}, TypeError),
+        ({"target": object()}, TypeError),
+        *(
+            ({name: value}, exc_type)
+            for name in ("source_split_depth", "child_split_depth", "split_max_depth")
+            for value, exc_type in ((-1, ValueError), (True, TypeError), (None, TypeError))
+        ),
+        (_edit_child(journeys=("replay",)), TypeError),
+        (_edit_child(claims=(Claim("child-1", None),)), TypeError),
+        (_edit_child(claims=(Claim("child-1", "seek", (1,)),)), TypeError),
+    ],
+)
+def test_proposal_fingerprint_rejects_invalid_inputs(edit, exc_type):
+    with pytest.raises(exc_type):
+        proposal_fingerprint(**_fingerprint_inputs(**edit))
+
+
 def test_module_is_pure():
     source = (Path(__file__).resolve().parents[1] / "lib" / "linear_split.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -1358,6 +1743,8 @@ def test_module_is_pure():
         "__future__",
         "collections.abc",
         "dataclasses",
+        "hashlib",
+        "json",
         "re",
         "types",
         "typing",

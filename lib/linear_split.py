@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -59,6 +61,16 @@ def _require_match(value: object, name: str, pattern: re.Pattern[str]) -> str:
     return text
 
 
+def _optional_str(value: object, name: str) -> str | None:
+    return None if value is None else _require_str(value, name)
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
 def _optional_nonempty(value: object, name: str) -> str | None:
     return None if value is None else _require_nonempty(value, name)
 
@@ -69,6 +81,10 @@ def _require_int(value: object, name: str, *, minimum: int = 0) -> int:
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
     return value
+
+
+def _optional_int(value: object, name: str) -> int | None:
+    return None if value is None else _require_int(value, name)
 
 
 def _freeze_tuple(values: Iterable[_T], name: str) -> tuple[_T, ...]:
@@ -85,6 +101,10 @@ def _freeze_items(values: Iterable[_T], name: str, item_type: type[_T]) -> tuple
         if not isinstance(item, item_type):
             raise TypeError(f"{name} items must be {item_type.__name__}, got {type(item).__name__}")
     return items
+
+
+def _sorted_set(values: Iterable[str], name: str) -> list[str]:
+    return sorted(set(_freeze_items(values, name, str)))
 
 
 def _freeze_ancestry(
@@ -402,10 +422,15 @@ class LinearSplitPreviewResult:
         return _to_jsonable(raw)
 
 
-def _journey_token(journey: Journey) -> str:
+def _journey_fields(journey: Journey) -> tuple[str, bool]:
     journey_id, new = getattr(journey, "id", None), getattr(journey, "new", None)
     if not isinstance(journey_id, str) or type(new) is not bool:
         raise TypeError(f"journeys items must be Journey, got {type(journey).__name__}")
+    return journey_id, new
+
+
+def _journey_token(journey: Journey) -> str:
+    journey_id, new = _journey_fields(journey)
     return f"new:{journey_id}" if new else journey_id
 
 
@@ -493,3 +518,161 @@ def render_linear_child_body(
         if parsed != expected:
             raise ValueError(f"body {name} parses as {parsed!r}, expected {expected!r}")
     return body
+
+
+def _checked_attr(owner: object, name: str, check: Callable[[Any, str], _T]) -> _T:
+    try:
+        value = getattr(owner, name)
+    except AttributeError:
+        raise TypeError(f"{type(owner).__name__} has no {name}") from None
+    return check(value, name)
+
+
+def _canonical_number(value: object, name: str) -> str:
+    if type(value) not in (int, float):
+        raise TypeError(f"{name} must be an int or float, got {type(value).__name__}")
+    try:
+        number = float(value)
+    except OverflowError:
+        number = float("inf")
+    if not abs(number) < float("inf"):
+        raise ValueError(f"{name} must be finite")
+    return repr(number or 0.0)
+
+
+def _sorted_mapping(value: object, name: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{name} must be a Mapping, got {type(value).__name__}")
+    return {key: value[key] for key in _sorted_set(value, name)}
+
+
+def canonical_target_policy(target: LinearSplitTarget) -> dict[str, Any]:
+    """Return the target settings a proposal depends on, as strict JSON with set-like fields sorted.
+
+    `expected_source_*` is left out: it is what the caller expects of the source, not target policy.
+    """
+    if not isinstance(target, LinearSplitTarget):
+        raise TypeError(f"target must be a LinearSplitTarget, got {type(target).__name__}")
+    factory, project, initiative = target.factory, target.project, target.initiative
+    hold, qa, intake = (
+        _checked_attr(owner, name, lambda value, _: value)
+        for owner, name in ((factory, "hold"), (factory, "qa"), (project, "intake"))
+    )
+    assignees = {} if intake is None else _checked_attr(intake, "linear_assignees", _sorted_mapping)
+    branches = {} if intake is None else _checked_attr(intake, "base_branches", _sorted_mapping)
+    deferrals = {
+        tuple(_checked_attr(item, name, _require_str) for name in ("outcome_id", "decision", "destination"))
+        for item in target.deferrals
+    }
+    policy = {
+        "factory": {
+            "tickets": _checked_attr(factory, "tickets", _require_str),
+            "base_branch": _checked_attr(factory, "base_branch", _require_str),
+            "project_base": _checked_attr(factory, "project_base", _optional_str),
+            "plan_max_lines": _checked_attr(factory, "plan_max_lines", _require_int),
+            "plan_max_criteria": _checked_attr(factory, "plan_max_criteria", _require_int),
+            "plan_padding_factor": _checked_attr(factory, "plan_padding_factor", _canonical_number),
+            "split_max_depth": _checked_attr(factory, "split_max_depth", _optional_int),
+            "hold_paths": [] if hold is None else _checked_attr(hold, "paths", _sorted_set),
+            "qa_paths": [] if qa is None else _checked_attr(qa, "paths", _sorted_set),
+        },
+        "project": {
+            "repo": _checked_attr(project, "repo", _require_str),
+            "linear_project_ids": _checked_attr(project, "linear_project_ids", _sorted_set),
+            "shared_repo": _checked_attr(project, "shared_repo", _require_bool),
+            "intake": {
+                "linear_assignees": {key: _sorted_set(users, "linear_assignees") for key, users in assignees.items()},
+                "base_branches": {key: _require_str(branch, "base_branches") for key, branch in branches.items()},
+            },
+        },
+        "target_child_state": _optional_str(target.target_child_state, "target_child_state"),
+        "ancestry": {
+            key: sorted({(edge.child_key, edge.parent_key, edge.kind) for edge in edges})
+            for key, edges in _sorted_mapping(target.ancestry, "ancestry").items()
+        },
+        "deferrals": sorted(deferrals),
+        "initiative": None,
+    }
+    if initiative is not None:
+        policy["initiative"] = {
+            "id": _checked_attr(initiative, "id", _require_nonempty),
+            "version": _checked_attr(initiative, "version", lambda value, name: _require_int(value, name, minimum=1)),
+        }
+    return _to_jsonable(policy)
+
+
+def _canonical_child(child: LinearChildSpec) -> dict[str, Any]:
+    claims = {
+        (
+            _require_str(claim.slice_id, "slice_id"),
+            _require_str(claim.outcome_id, "outcome_id"),
+            tuple(_sorted_set(claim.proof_ids, "proof_ids")),
+            _require_str(claim.label, "label"),
+        )
+        for claim in child.claims
+    }
+    sets = ("labels", "touches", "requires", "requirement_ids", "proofs", "blocked_by_parts", "external_blockers")
+    return {
+        **asdict(child),
+        **{name: _sorted_set(getattr(child, name), name) for name in sets},
+        "journeys": [_journey_fields(journey) for journey in child.journeys],
+        "claims": sorted(claims),
+    }
+
+
+def _canonical_coverage(coverage: CoverageReport) -> dict[str, Any]:
+    downgraded = {
+        (_require_str(outcome_id, "coverage.downgraded"), tuple(_sorted_set(proof_ids, "coverage.downgraded")))
+        for outcome_id, proof_ids in _freeze_tuple(coverage.downgraded, "coverage.downgraded")
+    }
+    ids = ("missing", "unassigned", "unknown", "invalid_deferrals", "deferred")
+    return {
+        **{name: _sorted_set(getattr(coverage, name), f"coverage.{name}") for name in ids},
+        "downgraded": sorted(downgraded),
+        "ok": coverage.ok,
+    }
+
+
+def proposal_fingerprint(
+    *,
+    binding: SourceRevisionBinding,
+    children: Sequence[LinearChildSpec],
+    blocker_edges: Iterable[NativeBlockerEdge],
+    coverage: CoverageReport,
+    source_split_depth: int,
+    child_split_depth: int,
+    split_max_depth: int,
+    target: LinearSplitTarget,
+) -> str:
+    """Return the SHA-256 hex digest of a proposal's content.
+
+    Reordering or repeating a set-like value keeps the digest. Child order counts.
+    Of `target`, only what `canonical_target_policy` returns counts.
+    """
+    if not isinstance(binding, SourceRevisionBinding):
+        raise TypeError(f"binding must be a SourceRevisionBinding, got {type(binding).__name__}")
+    children = _freeze_items(children, "children", LinearChildSpec)
+    if not children:
+        raise ValueError("children must not be empty")
+    if not isinstance(coverage, CoverageReport):
+        raise TypeError(f"coverage must be a CoverageReport, got {type(coverage).__name__}")
+    edges = {
+        (edge.blocker_part_id, edge.blocker_issue_key, edge.blocked_part_id, edge.relation_type)
+        for edge in _freeze_items(blocker_edges, "blocker_edges", NativeBlockerEdge)
+    }
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "decision_state": DECISION_STATE,
+        "binding": asdict(binding),
+        "depths": {
+            "source_split_depth": _require_int(source_split_depth, "source_split_depth"),
+            "child_split_depth": _require_int(child_split_depth, "child_split_depth"),
+            "split_max_depth": _require_int(split_max_depth, "split_max_depth"),
+        },
+        "target_policy": canonical_target_policy(target),
+        "children": [_canonical_child(child) for child in children],
+        "blocker_edges": sorted(edges, key=lambda edge: [(value is None, value or "") for value in edge]),
+        "coverage": _canonical_coverage(coverage),
+    }
+    serialized = json.dumps(_to_jsonable(payload), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("ascii")).hexdigest()
