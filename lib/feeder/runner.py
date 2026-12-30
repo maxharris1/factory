@@ -3762,8 +3762,8 @@ class Feeder:
             tip = self.github.branch_sha(repo, branch) or branch
             feed_base = self._pull_base(repo, issue.key, base, number, tip)
         parent = self._stack_parent(row, repo, feed_base, tips)
-        if pins:
-            self._check_verified_base(candidate, feed_base, parent, number)
+        if row["verified_feed"]:
+            self._check_verified_base(candidate, row, feed_base, parent, number)
         if feed_base != base:
             base = feed_base
             self._record(candidate, base_branch=base)
@@ -3891,13 +3891,19 @@ class Feeder:
         return TicketRef(repo, ticket_id, issue.tracker)
 
     def _check_verified_base(
-        self, candidate: _Candidate, base: str, parent: StackParent | None, number: int | None
+        self, candidate: _Candidate, row: sqlite3.Row, base: str, parent: StackParent | None, number: int | None
     ) -> None:
-        """Hold a verified feed whose base is not the configured one, or is stacked."""
+        """Hold a verified feed whose base is not the configured one, or is stacked.
+
+        A begun row keeps the parent it started with, so a retry looks for a
+        PR opened on its target branch since."""
         if base != candidate.base:
             raise _Held(Wait(f"verified feed needs its configured base {candidate.base}, not {base}"), number)
-        if parent is not None:
-            raise _Held(Wait(f"verified feed cannot stack on PR #{parent.pr}"), number)
+        stacked = parent and parent.pr
+        if stacked is None and row["branch"] is not None and candidate.target_source == "ticket":
+            stacked = self.github.find_pull(candidate.project.repo, base)
+        if stacked is not None:
+            raise _Held(Wait(f"verified feed cannot stack on PR #{stacked}"), number)
 
     def _check_pins(self, pins: Sequence[_PinDecision], repo: str, ticket_id: str, number: int) -> None:
         """Hold a feed whose proof ran out, or whose recorded pins would block its claim."""

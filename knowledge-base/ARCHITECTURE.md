@@ -224,7 +224,7 @@ recorded for the ticket is expired or stale, even if its blocker has since finis
 because that pin would block the claim. The feeder marks a verified feed in its row, so
 one that failed midway rechecks every blocker, even after its enrollment is gone. The
 consumer keeps its configured base and own branch: a PR on another base or a stacked
-target holds it. The upstream is only read
+target holds it, on every retry too, even once its blockers finish. The upstream is only read
 ([intake tests](../tests/test_verified_dependency_lifecycle.py)).
 
 The offline [correction helper](../lib/correction_input.py) is disabled by default.

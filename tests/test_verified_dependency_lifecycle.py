@@ -1016,6 +1016,16 @@ def test_verified_feed_uses_the_stack_parent_it_checked(tmp_path, monkeypatch):
     assert (row["base_branch"], row["stack_parent_pr"]) == ("epic", None)
 
 
+def stack_own_pull_on(intake, base):
+    """Move TEAM-10's recorded PR #501 to `base`, its branch carrying open #42's commit."""
+    branch = consumer("TEAM-10").branch
+    intake.github.pulls[("org/repo", 42)] = {"head": "max/team-7-work", "base": "dev", "title": "", "body": ""}
+    intake.github.pulls[("org/repo", 501)]["base"] = base
+    for head, commits in (("max/team-7-work", (BASE, HEAD)), (branch, (BASE, HEAD, OTHER))):
+        intake.github.branches[("org/repo", head)] = commits[-1]
+        intake.github.branch_commits[("org/repo", head)] = commits
+
+
 def advance_during(intake, monkeypatch, step, seconds):
     target, name = {
         "pull": (intake.github, "open_draft_pull"),
@@ -1126,3 +1136,72 @@ def test_resume_after_an_accepted_go_ignores_the_expired_pin(tmp_path, brief_los
     intake.now[0] += 3
     assert retry_with(intake, ("TEAM-7", "completed")) == ["TEAM-10"]
     assert len(intake.linear.posted["uuid-TEAM-10"]) == 2
+
+
+@pytest.mark.parametrize("pins", [PINNED, {}], ids=["enrolled", "enrollment-gone"])
+@pytest.mark.parametrize("base, reason", [
+    ("max/team-7-work", "verified feed needs its configured base dev, not max/team-7-work"),
+    ("main", "verified feed needs its configured base dev, not main"),
+    ("dev", f"waiting on #42 (branch {consumer('TEAM-10').branch} carries its commits)"),
+])
+def test_verified_retry_keeps_its_base_after_the_blocker_completes(tmp_path, monkeypatch, base, reason, pins):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    interrupt(intake, monkeypatch, "brief")
+    stack_own_pull_on(intake, base)
+    for _ in range(2):
+        assert retry_with(intake, ("TEAM-7", "completed"), pins=pins) == []
+        assert intake.state("TEAM-10") == ("waiting-blocked", reason)
+    assert rows(intake.db)["TEAM-10"]["base_branch"] == "dev" and intake.linear.posted == {}
+
+    del intake.github.pulls[("org/repo", 42)]
+    intake.github.pulls[("org/repo", 501)]["base"] = "dev"
+    assert retry_with(intake, ("TEAM-7", "completed"), pins=pins) == ["TEAM-10"]
+    assert rows(intake.db)["TEAM-10"]["base_branch"] == "dev"
+
+
+def test_verified_retry_with_an_accepted_go_never_adopts_another_base(tmp_path):
+    intake = Intake(tmp_path, consumer("TEAM-10", "TEAM-7"))
+    assert intake.enroll() == ["TEAM-10"]
+    with intake.queue.connect() as db:
+        db.execute(
+            "UPDATE feeder_items SET state = 'error', go_comment_id = NULL, brief_comment_id = NULL "
+            "WHERE issue = 'TEAM-10'"
+        )
+    del intake.linear.posted["uuid-TEAM-10"][0]
+    stack_own_pull_on(intake, "max/team-7-work")
+    assert retry_with(intake, ("TEAM-7", "completed")) == []
+    assert rows(intake.db)["TEAM-10"]["base_branch"] == "dev"
+    assert len(intake.linear.posted["uuid-TEAM-10"]) == 1
+
+    del intake.github.pulls[("org/repo", 42)]
+    intake.github.pulls[("org/repo", 501)]["base"] = "dev"
+    assert retry_with(intake, ("TEAM-7", "completed")) == ["TEAM-10"]
+
+
+@pytest.mark.parametrize("upstream_state", [Progress.OPEN, Progress.DONE])
+def test_verified_retry_never_stacks_on_a_pull_opened_on_its_target_branch(tmp_path, upstream_state):
+    body = "Work." + TEMPLATE.replace("Depends on: none", "Depends on: #7\nTarget branch: epic")
+    upstream = Ref("github", "org/repo", "7")
+    intake = Intake(tmp_path, issue(10, repo="org/repo", body=body, template=False), tracker="github")
+    intake.github.statuses = {upstream: RefStatus(Progress.OPEN)}
+    intake.github.branches[("org/repo", "epic")] = OTHER
+    policies = {(Ref("github", "org/repo", "10"), upstream): replace(POLICY, dependency=upstream)}
+    intake.github.fail["comment"] = 1
+    assert intake.enroll(policies) == [] and intake.state("10")[0] == "error"
+
+    intake.github.statuses[upstream] = RefStatus(upstream_state)
+    intake.github.pulls[("org/repo", 42)] = {"head": "epic", "base": "main", "title": "", "body": ""}
+    assert intake.enroll(policies) == []
+    assert intake.state("10") == ("waiting-blocked", "verified feed cannot stack on PR #42")
+    assert "kind=brief" not in intake.published() and "kind=go" not in intake.published()
+
+    del intake.github.pulls[("org/repo", 42)]
+    assert intake.enroll(policies) == ["501"]
+
+
+def test_retry_that_was_never_verified_still_adopts_its_pull_base(tmp_path, monkeypatch):
+    intake = Intake(tmp_path, consumer("TEAM-10"))
+    interrupt(intake, monkeypatch, "brief")
+    intake.github.pulls[("org/repo", 501)]["base"] = "main"
+    assert intake.poll(VerifiedPins()) == ["TEAM-10"]
+    assert rows(intake.db)["TEAM-10"]["base_branch"] == "main"
