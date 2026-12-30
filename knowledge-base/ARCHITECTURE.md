@@ -203,6 +203,16 @@ evidence check never blocks. Review jobs do not record `base_sha` yet and nothin
 production calls the adapter
 ([adapter tests](../tests/test_verified_dependency_lifecycle.py)).
 
+The [queue](../lib/queue.py) stores each verified dependency pin by repository,
+ticket and blocker. If any pin is stale or has reached its stored expiry,
+`claim_order` skips queued work for that ticket, even after a restart without
+a recheck. The timeout sweep leaves that work queued while the pin blocks it.
+Pins never block driver notifications to `grok`. Those notifications and
+already running jobs keep their usual timeouts. Claims leave the history alone.
+A recheck can extend a fresh pin. Replacing a stale pin requires a new decision
+and preserves the earlier events
+([lifecycle tests](../tests/test_verified_dependency_lifecycle.py)).
+
 The offline [correction helper](../lib/correction_input.py) is disabled by default.
 It requires private operator authorization and a successful decision for the same
 source policy. It binds the source head, trusted base, artifact digest and allowed

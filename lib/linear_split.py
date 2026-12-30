@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from lib.evidence.criteria import criteria_evidence
 from lib.factory_md import RECOMMENDED_MAX_DEPTH, effective_estimate, padded_estimate, padding_text
 from lib.feeder.template import BODY_LIMIT, parse_intake
-from lib.feeder_gates import github_refs, parse_gate_lines, unfenced_lines
+from lib.feeder_gates import github_refs, matches_at_or_under, parse_gate_lines, path_matches, unfenced_lines
 from lib.followups import (
     HEADING,
     approved_design_refs,
@@ -26,7 +27,8 @@ from lib.followups import (
 )
 from lib.handoff import plan_deletions, plan_estimate
 from lib.intent_snapshot import freeze
-from lib.split_coverage import Claim, CoverageReport, Deferral
+from lib.journeys import qa_tag
+from lib.split_coverage import Claim, CoverageReport, Deferral, claims_from_criteria
 
 if TYPE_CHECKING:
     from lib.factory_md import FactoryConfig
@@ -1361,3 +1363,338 @@ def parent_constraints(source: LinearIssueSnapshot, target: LinearSplitTarget) -
         journeys=intake.journeys,
         goal=intake.goal,
     )
+
+
+_LOW_RISK_ROOTS = ("tests", "docs")
+
+
+def _low_risk_path(path: str, hold_paths: Collection[str]) -> bool:
+    if ".." in path:
+        return False
+    path = posixpath.normpath(path.rstrip("."))
+    if path.split("/", 1)[0] not in _LOW_RISK_ROOTS:
+        return False
+    wildcard = re.search(r"[*?]", path)
+    if wildcard:
+        path = path[: path.rindex("/", 0, wildcard.start())]
+    return not matches_at_or_under(hold_paths, f"{path}/")
+
+
+_GLOB_WILDCARDS = ("**/", "**", "*", "?")
+_GLOB_REPEATS = frozenset({"**/", "**", "*"})
+_TOUCH_WILDCARDS = frozenset({"*", "?"})
+_OTHER_CHAR = ""
+_MAX_CONTAINMENT_STATES = 10_000
+
+
+def _glob_tokens(pattern: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    index = 0
+    while index < len(pattern):
+        token = next((wild for wild in _GLOB_WILDCARDS if pattern.startswith(wild, index)), pattern[index])
+        tokens.append(token)
+        index += len(token)
+    return tuple(tokens)
+
+
+def _pattern_globs(pattern: str) -> tuple[tuple[str, ...], ...]:
+    if pattern.endswith("/"):
+        directory = pattern[:-1]
+        return (_glob_tokens(directory), _glob_tokens(f"{directory}/**"))
+    return (_glob_tokens(pattern),)
+
+
+def _skip_glob_repeats(tokens: tuple[str, ...], states: set[tuple[int, bool]]) -> set[tuple[int, bool]]:
+    pending = list(states)
+    while pending:
+        index, in_segment = pending.pop()
+        if not in_segment and index < len(tokens) and tokens[index] in _GLOB_REPEATS:
+            skipped = (index + 1, False)
+            if skipped not in states:
+                states.add(skipped)
+                pending.append(skipped)
+    return states
+
+
+def _step_glob_state(tokens: tuple[str, ...], state: tuple[int, bool], char: str) -> tuple[tuple[int, bool], ...]:
+    index, in_segment = state
+    if in_segment:
+        return ((index, char != "/"),)
+    if index == len(tokens):
+        return ()
+    token = tokens[index]
+    if token == "**" or (token == "*" and char != "/"):
+        return ((index, False),)
+    if token == "**/" and char != "/":
+        return ((index, True),)
+    if (token == "?" and char != "/") or token == char:
+        return ((index + 1, False),)
+    return ()
+
+
+def _step_glob_nfa(
+    globs: tuple[tuple[str, ...], ...],
+    states: frozenset[tuple[int, int, bool]],
+    char: str,
+) -> frozenset[tuple[int, int, bool]]:
+    by_glob: dict[int, set[tuple[int, bool]]] = {}
+    for glob_index, token_index, in_segment in states:
+        stepped = _step_glob_state(globs[glob_index], (token_index, in_segment), char)
+        if stepped:
+            by_glob.setdefault(glob_index, set()).update(stepped)
+    return frozenset(
+        (glob_index, token_index, in_segment)
+        for glob_index, glob_states in by_glob.items()
+        for token_index, in_segment in _skip_glob_repeats(globs[glob_index], glob_states)
+    )
+
+
+def _is_valid_literal_path(path: str) -> bool:
+    return (
+        bool(path)
+        and not path.startswith("/")
+        and not path.endswith("/")
+        and "//" not in path
+        and not (_TOUCH_WILDCARDS & set(path))
+    )
+
+
+def _globs_contained(
+    child_globs: tuple[tuple[str, ...], ...],
+    parent_globs: tuple[tuple[str, ...], ...],
+) -> bool:
+    literals = {
+        token
+        for tokens in (*child_globs, *parent_globs)
+        for token in tokens
+        if token not in _GLOB_WILDCARDS
+    }
+    alphabet = ("/", _OTHER_CHAR, *sorted(literals - {"/"}))
+
+    parent_start = frozenset(
+        (glob_index, token_index, in_segment)
+        for glob_index, tokens in enumerate(parent_globs)
+        for token_index, in_segment in _skip_glob_repeats(tokens, {(0, False)})
+    )
+    child_starts = [
+        (glob_index, token_index, in_segment)
+        for glob_index, tokens in enumerate(child_globs)
+        for token_index, in_segment in _skip_glob_repeats(tokens, {(0, False)})
+    ]
+
+    # path_state restricts witnesses to repo-relative paths ([^/]+(?:/[^/]+)*):
+    # 0 = start, 1 = inside segment (accepting), 2 = after '/'.
+    visited: set[tuple[tuple[int, int, bool], frozenset[tuple[int, int, bool]], int]] = {
+        (child_state, parent_start, 0) for child_state in child_starts
+    }
+    if len(visited) > _MAX_CONTAINMENT_STATES:
+        return False
+    queue = list(visited)
+    matched_valid_path = False
+
+    while queue:
+        child_state, parent_states, path_state = queue.pop()
+        glob_index, token_index, in_segment = child_state
+        if path_state == 1 and not in_segment and token_index == len(child_globs[glob_index]):
+            matched_valid_path = True
+            if not any(
+                not p_in_seg and p_idx == len(parent_globs[p_glob])
+                for p_glob, p_idx, p_in_seg in parent_states
+            ):
+                return False
+
+        for char in alphabet:
+            if char == "/":
+                if path_state != 1:
+                    continue
+                next_path_state = 2
+            else:
+                next_path_state = 1
+
+            stepped = _step_glob_state(child_globs[glob_index], (token_index, in_segment), char)
+            if not stepped:
+                continue
+            next_child_states = _skip_glob_repeats(child_globs[glob_index], set(stepped))
+            next_parent_states = _step_glob_nfa(parent_globs, parent_states, char)
+            for next_idx, next_in_seg in next_child_states:
+                item = ((glob_index, next_idx, next_in_seg), next_parent_states, next_path_state)
+                if item not in visited:
+                    if len(visited) >= _MAX_CONTAINMENT_STATES:
+                        return False
+                    visited.add(item)
+                    queue.append(item)
+
+    return matched_valid_path
+
+
+def _touch_within_parent(child: str, parent_touches: tuple[str, ...]) -> bool:
+    if child in parent_touches:
+        return True
+    if _is_valid_literal_path(child):
+        return path_matches(parent_touches, child)
+    child_globs = _pattern_globs(child)
+    if len(parent_touches) > 1 and any(
+        _globs_contained(child_globs, _pattern_globs(parent)) for parent in parent_touches
+    ):
+        return True
+    parent_globs = tuple(glob for pattern in parent_touches for glob in _pattern_globs(pattern))
+    return _globs_contained(child_globs, parent_globs)
+
+
+def _narrow_touches(
+    part_touches: tuple[str, ...] | None, parent_touches: tuple[str, ...]
+) -> tuple[tuple[str, ...], bool]:
+    if part_touches is None:
+        return parent_touches, True
+    if not parent_touches:
+        return tuple(sorted(set(part_touches))), True
+    narrowed = tuple(sorted({path for path in part_touches if _touch_within_parent(path, parent_touches)}))
+    return (narrowed, True) if narrowed else ((), False)
+
+
+def _child_risk(
+    parent_risk: Risk, part_risk: Risk | None, touches: tuple[str, ...], hold_paths: Collection[str]
+) -> Risk:
+    if part_risk == "high":
+        return "high"
+    if parent_risk == "low":
+        return "low"
+    if touches and all(_low_risk_path(path, hold_paths) for path in touches):
+        return "low"
+    return "high"
+
+
+def _narrow_design_refs(part_refs: tuple[str, ...] | None, approved: tuple[str, ...]) -> tuple[str, ...]:
+    if part_refs is None:
+        return approved
+    allowed = set(approved)
+    return tuple(dict.fromkeys(ref for ref in part_refs if ref in allowed))
+
+
+def _driven_journeys(criteria: tuple[str, ...], parent: tuple[Journey, ...]) -> tuple[str, ...]:
+    tags = [tag for criterion in criteria if (tag := qa_tag(criterion)) is not None]
+    named = dict.fromkeys(journey_id for tag in tags for journey_id in tag.journeys)
+    if any(not tag.journeys for tag in tags):
+        named.update(dict.fromkeys(journey.id for journey in parent))
+    return tuple(named)
+
+
+def build_linear_child_specs(
+    source: LinearIssueSnapshot,
+    plan: LinearPlanSnapshot,
+    target: LinearSplitTarget,
+    ordered: Sequence[OrderedSplitPart],
+    constraints: ParentConstraints,
+) -> tuple[tuple[LinearChildSpec, ...], tuple[SplitDefect, ...]]:
+    """Build each rendered `LinearChildSpec` in `ordered` order, or no children and every defect found."""
+    if not isinstance(source, LinearIssueSnapshot):
+        raise TypeError(f"source must be a LinearIssueSnapshot, got {type(source).__name__}")
+    if not isinstance(plan, LinearPlanSnapshot):
+        raise TypeError(f"plan must be a LinearPlanSnapshot, got {type(plan).__name__}")
+    if not isinstance(target, LinearSplitTarget):
+        raise TypeError(f"target must be a LinearSplitTarget, got {type(target).__name__}")
+    ordered_parts = _freeze_items(ordered, "ordered", OrderedSplitPart)
+    if not isinstance(constraints, ParentConstraints):
+        raise TypeError(f"constraints must be a ParentConstraints, got {type(constraints).__name__}")
+
+    hold = _checked_attr(target.factory, "hold", lambda value, _: value)
+    hold_paths = (
+        () if hold is None else _checked_attr(hold, "paths", lambda value, name: _freeze_items(value, name, str))
+    )
+    approved_refs = approved_design_refs(constraints.design_refs)
+
+    parent_journeys: dict[str, Journey] = {}
+    for journey in constraints.journeys:
+        journey_id, _ = _journey_fields(journey)
+        parent_journeys.setdefault(journey_id, journey)
+
+    landed_after: dict[str, frozenset[str]] = {}
+    specs: list[LinearChildSpec] = []
+    defects: list[SplitDefect] = []
+
+    for ordered_part in ordered_parts:
+        part_id = ordered_part.part_id
+        if part_id in landed_after:
+            raise ValueError(f"duplicate part_id: {part_id}")
+        for blocker in ordered_part.blocked_by_parts:
+            if blocker not in landed_after:
+                raise ValueError(f"{part_id} depends on {blocker!r}, which is not an earlier ordered part")
+
+        part = ordered_part.part
+        touches, touches_ok = _narrow_touches(part.touches, constraints.touches)
+        if not touches_ok:
+            defects.append(
+                SplitDefect(
+                    "touches-outside-parent",
+                    f"{part_id} names no paths inside the parent's `Touches:`",
+                    part_id=part_id,
+                    field="touches",
+                )
+            )
+
+        ancestors_landed = frozenset().union(*(landed_after[blocker] for blocker in ordered_part.blocked_by_parts))
+        driven = _driven_journeys(part.criteria, constraints.journeys)
+        landed_after[part_id] = ancestors_landed | {jid for jid in driven if jid in parent_journeys}
+        journeys = tuple(
+            replace(
+                parent_journeys[journey_id],
+                new=parent_journeys[journey_id].new and journey_id not in ancestors_landed,
+            )
+            for journey_id in driven
+            if journey_id in parent_journeys
+        )
+
+        claims = claims_from_criteria(part_id, part.criteria)
+        spec = LinearChildSpec(
+            order=ordered_part.order,
+            part_id=part_id,
+            source_part_index=part.source_part_index,
+            title=part.title,
+            body="",
+            risk=_child_risk(constraints.risk, part.risk, touches, hold_paths),
+            estimate=part.estimate,
+            project_id=constraints.project_id,
+            team_id=constraints.team_id,
+            assignee_id=constraints.assignee_id,
+            target_branch=constraints.target_branch,
+            labels=constraints.labels,
+            touches=touches,
+            out_of_scope=constraints.out_of_scope,
+            requires=tuple(sorted(set(constraints.requires) | set(part.requires))),
+            design_refs=_narrow_design_refs(part.design_refs, approved_refs),
+            journeys=journeys,
+            claims=claims,
+            requirement_ids=tuple(sorted({claim.outcome_id for claim in claims})),
+            proofs=tuple(sorted({proof_id for claim in claims for proof_id in claim.proof_ids})),
+            blocked_by_parts=ordered_part.blocked_by_parts,
+            external_blockers=ordered_part.external_blockers,
+        )
+
+        goal = part.goal or "\n".join(constraints.goal)
+        if not goal.strip():
+            defects.append(
+                SplitDefect(
+                    "missing-goal",
+                    f"{part_id} has no goal and the parent has none",
+                    part_id=part_id,
+                    field="goal",
+                )
+            )
+            continue
+
+        try:
+            rendered = render_linear_child_body(
+                spec,
+                source_key=source.identifier,
+                goal=goal,
+                criteria=part.criteria,
+                scope=part.scope,
+                plan_url=plan.plan_url,
+            )
+        except ValueError as error:
+            defects.append(SplitDefect("child-body-invalid", str(error), part_id=part_id, field="body"))
+            continue
+
+        specs.append(replace(spec, body=rendered))
+
+    return ((), tuple(defects)) if defects else (tuple(specs), ())
