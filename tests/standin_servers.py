@@ -778,6 +778,7 @@ class StandIn:
             "__typename": "PullRequest", "id": shown["node_id"], "url": shown["html_url"],
             "state": "MERGED" if pull.merged else issue.state.upper(), "merged": pull.merged, "isDraft": pull.draft,
             "headRefName": pull.head, "headRefOid": pull.head_sha, "baseRefName": pull.base,
+            "headRepository": {"__typename": "Repository", "nameWithOwner": repo.name},
             "baseRefOid": pull.base_sha, "isCrossRepository": False, "mergeable": "MERGEABLE",
             "mergeStateStatus": "DRAFT" if pull.draft else "CLEAN", "additions": shown["additions"],
             "deletions": shown["deletions"], "changedFiles": shown["changed_files"], "closedAt": shown["closed_at"],

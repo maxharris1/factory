@@ -21,6 +21,7 @@ from lib.dispatch.constants import (
     FINISHED_STATES,
     OK_UNREAD,
     ORCHESTRATOR,
+    SHIP_ERROR_LIMIT,
     UNREGISTERED_REVIEW,
     WATCHED_STATES,
     WORKER_KINDS,
@@ -793,7 +794,7 @@ class CommentsMixin:
         if not routing_paired():
             self.record_poll_exception(ticket.repo, ticket.ticket_id, deferred_error())
             return
-        if self.ownership.not_ours(ticket):
+        if self.ownership.not_ours(ticket) or self._held_without_branch(ticket):
             return
         try:
             self._process(ticket)
@@ -808,6 +809,47 @@ class CommentsMixin:
                 self._drain_skipped_wakes(ticket)
             except Exception as exc:
                 self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+
+    def _held_without_branch(self, ticket: TrackedTicket) -> bool:
+        """True while a Linear ticket has no branch to work on. Its comments stay
+        unhandled, so a go is acted on once Linear gives a usable name. Only a trusted
+        abandonment is acted on now."""
+        fault = None if ticket.merged or ticket.closed else ticket.branch_fault
+        key = (ticket.repo, ticket.ticket_id, attention.LINEAR_BRANCH_HELD)
+        with self._connect() as connection:
+            raised = connection.execute(
+                "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (ticket.repo.lower(), *key[1:]),
+            ).fetchone()
+        if fault is None:
+            if raised is not None:
+                self.clear_attention(*key)
+            return False
+        if self._abandoned_while_held(ticket):
+            return True
+        if raised is None or raised["detail"] != fault[:SHIP_ERROR_LIMIT]:
+            self.flag_attention(*key, fault)
+        return True
+
+    def _abandoned_while_held(self, ticket: TrackedTicket) -> bool:
+        """A trusted abandonment starts nothing, so it is the one comment a hold lets
+        through. One that is refused stays unhandled, like the others."""
+        if self._finished_identity(ticket.repo, ticket.ticket_id):
+            return self._is_abandoned(ticket.repo, ticket.ticket_id)
+        for comment in sorted(ticket.comments, key=_comment_order):
+            if comment.edited_at is not None or self._is_handled(ticket, comment.id):
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if fields["kind"] != "answers" or fields.get("state") != "abandoned":
+                continue
+            outcome = self._t5_abandoned(ticket, comment, fields)
+            if outcome == "abandoned":
+                self._mark_handled(ticket, comment.id, outcome)
+                return True
+        return False
 
     def _process(self, ticket: TrackedTicket) -> None:
         self._silent_ci_waits.pop((ticket.repo.lower(), ticket.ticket_id), None)

@@ -512,8 +512,8 @@ def test_a_marked_pull_request_beside_the_one_on_the_branch_is_asked_about(desk:
 
 
 def test_a_new_pull_request_is_not_begun_beside_the_one_on_the_branch(desk: Desk) -> None:
-    desk.team.ticket("APP-1", assignee="alice").branch = "sam-2-app-1-hello"
-    desk.pull("sam-2-app-1-hello", THEIRS, by="bob")
+    desk.team.ticket("APP-1", assignee="alice").branch = "sam-2/app-1-hello"
+    desk.pull("sam-2/app-1-hello", THEIRS, by="bob")
     assert desk.run("takeover", REPO, "APP-1", "--pr", "none") == 1
     assert "is on the ticket's own branch" in desk.err and desk.rows() == {}
 

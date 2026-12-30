@@ -151,6 +151,14 @@ whose go was already posted, or whose go cannot be read, keeps its `feeding` or 
 state, so its path holds last. Fed, done and closed rows are not checked
 ([identity tests](../tests/test_linear_branch_identity.py)).
 
+The [poll source](../lib/poll/source.py) gives a tracked Linear ticket the branch of its
+pull request when GitHub says the head is in this repo, else the valid `gitBranchName`.
+When there is neither, the [dispatcher](../lib/dispatch/comments.py) leaves the ticket's
+comments unhandled, except a trusted abandonment, which ends it. It starts and retries no
+job for the ticket and raises `linear-branch-held` with the reason until a later poll finds
+a branch ([identity tests](../tests/test_linear_branch_identity.py),
+[live journey](../skills/factory/verify-factory/features/dashboard-inbox-linear-branch.md)).
+
 The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
 A `Conflicts with` edge that names a split parent's issue or PR then holds against
 every recorded descendant, in either admission order
@@ -339,6 +347,11 @@ and how a failed observation is reproduced. Rehearsals earn no production credit
   offset on replacement.
 - **Tracker history** records human decisions and receipts. A comment alone cannot
   prove dispatch registration, execution, current configuration or an unreported attempt.
+
+An [operator action receipt](../lib/max_actions.py) binds the project, ticket,
+channel, head, wait and action with a SHA-256 key. Only a PR can supply a head.
+Changing a criterion requires the stop comment ID. The [receipt tests](../tests/test_operator_receipt.py)
+cover these checks and rejection of recognizable tokens in identifiers.
 
 ## Two routing questions
 

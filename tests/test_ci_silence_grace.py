@@ -446,7 +446,7 @@ def replaced_pull_source(
 ) -> LivePollSource:
     gh = FakeGh(FACTORY.format(tickets="linear", ship="handoff"))
     gh.head = head
-    branch = f"max/{identifier.lower()}-fixture"
+    branch = "factory/issue-42" if identifier == "42" else f"max/{identifier.lower()}-fixture"
     gh.branch_pulls = [
         {"number": 42, "state": "closed"},
         {"number": 43, "state": "open"},
@@ -472,7 +472,7 @@ def replaced_pull_source(
             return GhResult(0, json.dumps(body), "")
         return gh(argv, timeout)
 
-    issue = linear_issue(identifier=identifier)
+    issue = {**linear_issue(identifier=identifier), "gitBranchName": branch}
     base_transport = linear_transport_for(issue)
 
     def transport(url, headers, body, timeout):

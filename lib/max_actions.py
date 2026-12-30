@@ -14,18 +14,21 @@ checks that its table matches this one.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sqlite3
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
-from lib.dashboard_config import is_approver
+from lib.dashboard_config import GITHUB_LOGIN, is_approver
 from lib.dispatch.constants import HANDED_OFF_EXTERNALLY, NOT_STARTED, TERMINAL_STATES
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib.pr_title import read_sources
 from lib.queue import SLOTS_TABLE
+from lib.secret_scan import PATTERNS as SECRET_PATTERNS
 
 if TYPE_CHECKING:
     from lib.orch_yml import Approvals
@@ -236,8 +239,11 @@ def ticket_wait_of(
 
 
 ActionChannel = Literal["pre-pr-linear", "pr-backed", "github-issue"]
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
 _ISSUE_NUMBER = re.compile(r"[1-9][0-9]{0,9}")
+_HEAD = re.compile(r"[0-9a-f]{40}")
+_REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 _ASKED_HEAD = {"awaiting-ok": "hold_head", "visual-qa-review": "hold_head", "qa-parked": "paused_head"}
 
 
@@ -250,6 +256,138 @@ class TicketActionContext:
     channel: ActionChannel
     head: str | None
     ticket_wait: TicketWait
+
+
+def _identifier_secret_pattern(secret: re.Pattern[bytes]) -> re.Pattern[bytes]:
+    # Underscores can separate identifiers and also occur inside a token.
+    pattern = secret.pattern
+    if pattern.startswith(rb"\b"):
+        pattern = rb"(?<![A-Za-z0-9])" + pattern.removeprefix(rb"\b")
+    if pattern.endswith(rb"\b"):
+        pattern = pattern.removesuffix(rb"\b") + rb"(?![A-Za-z0-9])"
+    return re.compile(pattern, secret.flags)
+
+
+_IDENTIFIER_SECRETS = tuple(_identifier_secret_pattern(secret) for _, secret in SECRET_PATTERNS)
+
+
+def _valid_identifier(pattern: re.Pattern[str], value: object) -> bool:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        return False
+    encoded = value.encode("ascii")
+    return not any(secret.search(encoded) for secret in _IDENTIFIER_SECRETS)
+
+
+@dataclass(frozen=True)
+class ActionBinding:
+    project: str
+    ticket_id: str
+    channel: ActionChannel
+    head: str | None
+    wait_state: str
+    wait_why: Why
+    wait_comment_id: str | None
+    action: ActionName
+
+    def __post_init__(self) -> None:
+        if not _valid_identifier(_REPO, self.project):
+            raise ValueError("invalid project")
+        if not isinstance(self.channel, str) or self.channel not in get_args(ActionChannel):
+            raise ValueError("invalid channel")
+        linear = self.channel == "pre-pr-linear"
+        if not isinstance(self.ticket_id, str) or not (
+            (self.channel != "github-issue" and _LINEAR_KEY.fullmatch(self.ticket_id))
+            or (not linear and _ISSUE_NUMBER.fullmatch(self.ticket_id))
+        ):
+            raise ValueError("invalid ticket for channel")
+        if self.head is not None and (
+            self.channel != "pr-backed" or not isinstance(self.head, str) or not _HEAD.fullmatch(self.head)
+        ):
+            raise ValueError("invalid head")
+        if not isinstance(self.wait_state, str) or self.wait_state not in (*WORKFLOW_STATES, "other"):
+            raise ValueError("invalid wait state")
+        if not isinstance(self.wait_why, str) or self.wait_why not in WHYS:
+            raise ValueError("invalid wait reason")
+        if self.wait_comment_id is not None and public_comment_id(self.wait_comment_id) is None:
+            raise ValueError("invalid wait comment")
+        spec = ACTIONS.get(self.action) if isinstance(self.action, str) else None
+        if spec is None or self.wait_why not in spec.applies:
+            raise ValueError("invalid action for wait")
+        if spec.head_bound and self.head is None:
+            raise ValueError("action requires a head")
+        if linear and spec.stop_bound:
+            raise ValueError("stop-bound action unavailable before a Linear PR")
+        if spec.stop_bound and self.wait_comment_id is None:
+            raise ValueError("action requires a stop comment")
+
+    @property
+    def binding_key(self) -> str:
+        canonical = json.dumps([
+            "factory-operator-binding/v1", self.project.casefold(), self.ticket_id, self.channel,
+            self.head, self.wait_state, self.wait_why, self.wait_comment_id, self.action,
+        ], separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def binding_for(context: TicketActionContext, action: ActionName) -> ActionBinding:
+    ticket = context.ticket_wait
+    if ticket.wait is None or action not in ticket.actions:
+        raise ValueError("action not offered")
+    return ActionBinding(
+        context.repo, context.ticket_id, context.channel, context.head,
+        ticket.state, ticket.wait.why, ticket.wait.comment_id, action,
+    )
+
+
+SubmissionState = Literal["pending", "spooled", "submitted", "timeout_uncertain", "refused", "failed", "unknown"]
+_RECEIPT_SCHEMA = "factory-operator-receipt/v1"
+_BINDING_FIELDS = ("project", "ticket_id", "channel", "head", "wait_state", "wait_why", "wait_comment_id", "action")
+_SUBMISSION_FIELDS = ("actor", "request_id", "created_at", "submission_state", "comment_id", "http_status")
+RECEIPT_KEYS = frozenset(("schema", "binding_key", *_BINDING_FIELDS, *_SUBMISSION_FIELDS))
+
+
+@dataclass(frozen=True)
+class OperatorActionReceipt:
+    binding: ActionBinding
+    actor: str
+    request_id: str
+    created_at: int
+    submission_state: SubmissionState
+    comment_id: str | None
+    http_status: int | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.binding, ActionBinding):
+            raise ValueError("invalid binding")
+        if not _valid_identifier(GITHUB_LOGIN, self.actor):
+            raise ValueError("invalid actor")
+        if not _valid_identifier(_REQUEST_ID, self.request_id):
+            raise ValueError("invalid request id")
+        if type(self.created_at) is not int or self.created_at < 0:
+            raise ValueError("invalid creation time")
+        if not isinstance(self.submission_state, str) or self.submission_state not in get_args(SubmissionState):
+            raise ValueError("invalid submission state")
+        if self.comment_id is not None and public_comment_id(self.comment_id) is None:
+            raise ValueError("invalid comment")
+        if self.http_status is not None and (type(self.http_status) is not int or not 100 <= self.http_status <= 599):
+            raise ValueError("invalid HTTP status")
+
+    def as_dict(self) -> dict:
+        return {
+            "schema": _RECEIPT_SCHEMA,
+            "binding_key": self.binding.binding_key,
+            **{key: getattr(self.binding, key) for key in _BINDING_FIELDS},
+            **{key: getattr(self, key) for key in _SUBMISSION_FIELDS},
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> OperatorActionReceipt:
+        if not isinstance(data, dict) or data.keys() != RECEIPT_KEYS or data["schema"] != _RECEIPT_SCHEMA:
+            raise ValueError("invalid receipt schema or keys")
+        binding = ActionBinding(**{key: data[key] for key in _BINDING_FIELDS})
+        if data["binding_key"] != binding.binding_key:
+            raise ValueError("binding key mismatch")
+        return cls(binding, **{key: data[key] for key in _SUBMISSION_FIELDS})
 
 
 def is_authorized_actor(actor: str, *, approver: str | None, approvals: Approvals | None) -> bool:
@@ -312,7 +450,7 @@ def ticket_action_context(
         return None
     head_field = _ASKED_HEAD.get(found.wait.why) if found.wait else None
     head = facts.get(key, {}).get(head_field) if head_field else None
-    if channel == "pre-pr-linear" or not re.fullmatch(r"[0-9a-f]{40}", head or ""):
+    if channel != "pr-backed" or not _HEAD.fullmatch(head or ""):
         head = None
     return TicketActionContext(*key, tracker, pr, channel, head, found)
 

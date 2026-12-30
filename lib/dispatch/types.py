@@ -575,6 +575,9 @@ class TrackedTicket:
     job_timeout_minutes: int = DEFAULT_JOB_TIMEOUT_MINUTES
     ticket_url: str | None = None
     git_branch_name: str | None = None
+    # Why a Linear ticket has no branch to work on: no pull request of its own
+    # repo, and a gitBranchName that cannot be used.
+    branch_fault: str | None = None
     pr_number: str | None = None
     reviews: tuple[PullReview, ...] = ()
     # Read, like the reviews of a finish_line: merge PR, only on a fresh read.
