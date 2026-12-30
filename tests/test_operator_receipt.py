@@ -218,7 +218,6 @@ def test_binding_key_is_canonical_sha256(binding):
 @pytest.mark.parametrize("field,value", [
     ("project", "owner/other"),
     ("ticket_id", "ENG-7"),
-    ("channel", "github-issue"),
     ("head", "b" * 40),
     ("wait_state", "merge-queue"),
     ("wait_why", "visual-qa-review"),
@@ -229,12 +228,19 @@ def test_binding_key_changes_with_each_bound_field(binding, field, value):
     assert replace(binding, **{field: value}).binding_key != binding.binding_key
 
 
+def test_binding_key_changes_with_channel(binding):
+    close = replace(binding, head=None, action="close")
+    assert replace(close, channel="github-issue").binding_key != close.binding_key
+
+
 @pytest.mark.parametrize("changes", [
     {"project": "owner/repo/extra"},
     {"project": None},
     {"ticket_id": 42},
     {"ticket_id": "0"},
     {"channel": "github-issue", "ticket_id": "ENG-7"},
+    {"channel": "github-issue"},
+    {"channel": "github-issue", "action": "close"},
     {"channel": "unknown"},
     {"head": HEAD[:7]},
     {"head": HEAD.upper()},
@@ -280,6 +286,13 @@ def test_binding_for_uses_context_and_refuses_unoffered_action(db, binding):
     )
     assert max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "42"), "ok") == binding
 
+    source_row(db, "42", "#7", None)
+    issue = max_actions.ticket_action_context(db, REPO, "42")
+    assert (issue.channel, issue.pr_number, issue.head) == ("github-issue", None, None)
+    with pytest.raises(ValueError, match="requires a head"):
+        max_actions.binding_for(issue, "ok")
+    assert max_actions.binding_for(issue, "close").head is None
+
     add_ticket(db, REPO, "43", state="waiting-max", paused_action="clarify")
     with pytest.raises(ValueError):
         max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "43"), "hand-off")
@@ -291,6 +304,24 @@ def test_binding_for_uses_context_and_refuses_unoffered_action(db, binding):
 @pytest.fixture
 def receipt(binding):
     return max_actions.OperatorActionReceipt(binding, "alice", "request_12345678", 0, "submitted", "456", 201)
+
+
+def test_change_criterion_requires_stop_comment(receipt):
+    wait = max_actions.ticket_wait_of(
+        "waiting-max", False, None, "review", {"parked": "waiting-max-unsat", "question_id": "private"},
+    )
+    context = max_actions.TicketActionContext(REPO, "42", "github", "42", "pr-backed", None, wait)
+    with pytest.raises(ValueError, match="requires a stop comment"):
+        max_actions.binding_for(context, "change-criterion")
+    assert max_actions.binding_for(context, "another-round").wait_comment_id is None
+
+    binding = replace(
+        receipt.binding, head=None, wait_state="waiting-max", wait_why="unsat", action="change-criterion",
+    )
+    data = replace(receipt, binding=binding).as_dict()
+    assert max_actions.OperatorActionReceipt.from_dict(data).binding == binding
+    with pytest.raises(ValueError, match="requires a stop comment"):
+        max_actions.OperatorActionReceipt.from_dict({**data, "wait_comment_id": None})
 
 
 def test_receipt_round_trips_with_fixed_keys(receipt):
@@ -311,6 +342,8 @@ def test_receipt_round_trips_with_fixed_keys(receipt):
 def test_receipt_refuses_extra_missing_or_tampered_fields(receipt):
     data = receipt.as_dict()
     parse = max_actions.OperatorActionReceipt.from_dict
+    with pytest.raises(ValueError, match="invalid head"):
+        parse({**data, "channel": "github-issue"})
     for key in data:
         with pytest.raises(ValueError):
             parse({k: v for k, v in data.items() if k != key})
@@ -329,10 +362,23 @@ def test_receipt_refuses_extra_missing_or_tampered_fields(receipt):
         replace(receipt, binding=data)
 
 
-def test_receipt_rejects_recognizable_tokens_in_identifiers(receipt):
-    token = "lin_api_" + "x" * 24
+@pytest.mark.parametrize("token", [
+    "lin_api_" + "x" * 24,
+    "req_lin_api_" + "x" * 24,
+    "AKIA" + "A" * 16 + "_1",
+], ids=["bare", "prefixed", "suffixed"])
+def test_receipt_rejects_recognizable_tokens_in_identifiers(receipt, token):
     with pytest.raises(ValueError):
         replace(receipt.binding, project=f"owner/{token}")
     for key in ("actor", "request_id"):
         with pytest.raises(ValueError):
             max_actions.OperatorActionReceipt.from_dict({**receipt.as_dict(), key: token})
+
+
+def test_request_id_token_boundaries(receipt):
+    token = "ghp_" + "A" * 36
+    for request_id in ("req_" + token, token + "_1", "req_" + token + "_1"):
+        with pytest.raises(ValueError):
+            replace(receipt, request_id=request_id)
+    ordinary = replace(receipt, request_id="task-" + "a" * 24)
+    assert max_actions.OperatorActionReceipt.from_dict(ordinary.as_dict()) == ordinary

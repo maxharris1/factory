@@ -258,11 +258,24 @@ class TicketActionContext:
     ticket_wait: TicketWait
 
 
+def _identifier_secret_pattern(secret: re.Pattern[bytes]) -> re.Pattern[bytes]:
+    # Underscores can separate identifiers and also occur inside a token.
+    pattern = secret.pattern
+    if pattern.startswith(rb"\b"):
+        pattern = rb"(?<![A-Za-z0-9])" + pattern.removeprefix(rb"\b")
+    if pattern.endswith(rb"\b"):
+        pattern = pattern.removesuffix(rb"\b") + rb"(?![A-Za-z0-9])"
+    return re.compile(pattern, secret.flags)
+
+
+_IDENTIFIER_SECRETS = tuple(_identifier_secret_pattern(secret) for _, secret in SECRET_PATTERNS)
+
+
 def _valid_identifier(pattern: re.Pattern[str], value: object) -> bool:
     if not isinstance(value, str) or not pattern.fullmatch(value):
         return False
     encoded = value.encode("ascii")
-    return not any(secret.search(encoded) for _, secret in SECRET_PATTERNS)
+    return not any(secret.search(encoded) for secret in _IDENTIFIER_SECRETS)
 
 
 @dataclass(frozen=True)
@@ -287,7 +300,9 @@ class ActionBinding:
             or (not linear and _ISSUE_NUMBER.fullmatch(self.ticket_id))
         ):
             raise ValueError("invalid ticket for channel")
-        if self.head is not None and (linear or not isinstance(self.head, str) or not _HEAD.fullmatch(self.head)):
+        if self.head is not None and (
+            self.channel != "pr-backed" or not isinstance(self.head, str) or not _HEAD.fullmatch(self.head)
+        ):
             raise ValueError("invalid head")
         if not isinstance(self.wait_state, str) or self.wait_state not in (*WORKFLOW_STATES, "other"):
             raise ValueError("invalid wait state")
@@ -302,6 +317,8 @@ class ActionBinding:
             raise ValueError("action requires a head")
         if linear and spec.stop_bound:
             raise ValueError("stop-bound action unavailable before a Linear PR")
+        if spec.stop_bound and self.wait_comment_id is None:
+            raise ValueError("action requires a stop comment")
 
     @property
     def binding_key(self) -> str:
@@ -433,7 +450,7 @@ def ticket_action_context(
         return None
     head_field = _ASKED_HEAD.get(found.wait.why) if found.wait else None
     head = facts.get(key, {}).get(head_field) if head_field else None
-    if channel == "pre-pr-linear" or not _HEAD.fullmatch(head or ""):
+    if channel != "pr-backed" or not _HEAD.fullmatch(head or ""):
         head = None
     return TicketActionContext(*key, tracker, pr, channel, head, found)
 
