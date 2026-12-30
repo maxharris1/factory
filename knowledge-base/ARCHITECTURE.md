@@ -127,6 +127,16 @@ all its own parts are done. With no such replacement the parent stays open.
 While a ticket whose plan proposed a split still has a live PR, its issue stays open even
 if every filed part is done ([close tests](../tests/test_split_parent_close.py)).
 
+Linear intake sends one query for a repo's projects without `linear_assignees` and one
+for each distinct assignee list, so projects with the same list share a query. Lists that
+only overlap stay separate, and an empty list matches nobody and sends nothing. Each
+query pages on its own, up to 40 pages of 50 issues (2,000) shared by its projects. One
+`linear_intake` call reads one workflow state. If any of its queries fails or passes that
+cap, the call yields no issues. The feeder reads `linear_state` and `natural_linear_state`
+in separate calls, so a failed call drops only its own state's issues from that poll
+([intake tests](../tests/test_intake_assignees.py),
+[budget test](../tests/test_linear_discovery_floor.py)).
+
 When the [feeder](../lib/feeder/runner.py) needs a new Linear branch, it uses the
 issue's `gitBranchName` verbatim for the branch, PR head and ownership record.
 If the name is missing, invalid or names a different ticket, strict intake leaves
