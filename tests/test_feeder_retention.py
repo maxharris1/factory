@@ -319,3 +319,24 @@ def test_a_begun_feed_keeps_its_frozen_base_through_a_failed_scan(tmp_path: Path
     feeder.feed_once()
 
     assert FedPulls(tmp_path / "orch.db").base(LINEAR_REPO, "AUT-7") == TARGET
+
+
+@pytest.mark.parametrize(
+    "missing", [("poll",), ("state",), ("branch",), ("seen_at",), ("poll", "state", "branch", "seen_at")], ids="+".join
+)
+def test_a_base_reads_from_tables_that_cannot_show_a_retained_row(tmp_path: Path, missing: tuple[str, ...]) -> None:
+    db = tmp_path / "orch.db"
+    row = {
+        "repo": "owner/app", "issue": "7", "base_branch": TARGET, "state": "eligible", "branch": None, "seen_at": START,
+    }
+    columns = [name for name in row if name not in missing]
+    with sqlite3.connect(db) as connection:
+        connection.execute(f"CREATE TABLE feeder_items ({', '.join(columns)})")
+        connection.execute(
+            f"INSERT INTO feeder_items VALUES ({', '.join('?' * len(columns))})", [row[name] for name in columns]
+        )
+        if "poll" not in missing:
+            connection.execute("CREATE TABLE feeder_poll (id INTEGER PRIMARY KEY, at REAL NOT NULL)")
+            connection.execute("INSERT INTO feeder_poll VALUES (1, ?)", (START + 60,))
+
+    assert FedPulls(db).base("Owner/App", "7") == TARGET

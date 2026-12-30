@@ -239,7 +239,10 @@ class FedPulls:
     @_locked
     def base(self, repo: str, identifier: str) -> str | None:
         # A row kept through a failed listing before its feed began is not a current signal.
-        retained = f"{NEVER_BEGUN} AND EXISTS (SELECT 1 FROM {POLL_TABLE} WHERE at > seen_at)"
+        # Tables without the poll record or these columns cannot show that a row was kept.
+        retained = "0"
+        if {"state", "branch", "seen_at"} <= self._columns() and "at" in self._columns(POLL_TABLE):
+            retained = f"{NEVER_BEGUN} AND EXISTS (SELECT 1 FROM {POLL_TABLE} WHERE at > seen_at)"
         return self._read("base_branch", repo, identifier, unless=retained)
 
     @_locked
