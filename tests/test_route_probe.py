@@ -1565,3 +1565,35 @@ def test_module_help_still_prints() -> None:
     ran = _run_module("--help", stdout=subprocess.PIPE)
     assert (ran.returncode, ran.stderr) == (0, "")
     assert ran.stdout.startswith("usage: route_probe ") and ran.stdout.endswith("print one JSON line\n")
+
+
+def test_operations_guide_separates_authenticated_fallbacks_from_service_diagnostics() -> None:
+    guide = (Path(__file__).resolve().parents[1] / "knowledge-base" / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.split("## Read a dashboard route probe\n", 1)[1].split("\n## ", 1)[0]
+
+    for diagnosis in get_args(route_probe.Diagnosis):
+        assert f"`{diagnosis}`" in section
+
+    fallbacks_block = " ".join(
+        section[section.index("**Supported authenticated fallbacks"):].split("\n**", 1)[0].split()
+    )
+    for diagnostic in ("dashboard-http-service.sh", "orch health", "orch status"):
+        assert diagnostic not in fallbacks_block
+    assert "factory-dashboard-http.py" in fallbacks_block
+    assert "fresh signed-in view of the affected work" in fallbacks_block
+    assert "orch trace 'owner/repo#123'" in fallbacks_block
+    assert "dispatcher host" in fallbacks_block
+
+    diagnostics_block = " ".join(
+        section[section.index("**Host service diagnostics"):].split("\n**", 1)[0].split()
+    )
+    assert "dashboard-http-service.sh" in diagnostics_block
+    assert "anonymous" in diagnostics_block
+    assert "503" in diagnostics_block
+    assert "orch status" in diagnostics_block
+    assert "orch health" in diagnostics_block
+
+    stop_block = " ".join(section[section.index("**When to stop without resubmitting:**"):].split())
+    assert "fresh signed-in view" in stop_block
+    assert "orch trace 'owner/repo#123'" in stop_block
+    assert "uncertain" in stop_block
