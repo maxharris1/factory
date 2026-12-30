@@ -49,7 +49,7 @@ import re
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from markdown_it import MarkdownIt
 from markdown_it.common import html_re
@@ -58,6 +58,9 @@ from markdown_it.rules_inline import StateInline, html_inline, image
 
 from lib.factory_md import HOST_CAPABILITIES
 from lib.hold import glob_matches, glob_can_match_under
+
+if TYPE_CHECKING:
+    from lib.verified_dependency import VerifiedDependencyResult
 
 Tracker = Literal["github", "linear"]
 
@@ -537,6 +540,8 @@ class Wait:
 def blocker_waits(
     gated: Mapping[Ref, GateLines],
     statuses: Mapping[Ref, RefStatus],
+    *,
+    verified_review_heads: Mapping[tuple[Ref, Ref], VerifiedDependencyResult] | None = None,
 ) -> dict[Ref, Wait]:
     """Why each gated ticket waits on its blockers; absent means it need not.
 
@@ -544,13 +549,23 @@ def blocker_waits(
     waiting with no flag. A cycle among gated tickets flags every member and
     feeds none; a blocker closed without finishing, or one that does not
     exist, flags the ticket.
+
+    `verified_review_heads` is keyed by (consumer, blocker). A full
+    verified-review-head result clears an open blocker for that consumer only.
     """
+    cleared = {
+        pair
+        for pair, result in (verified_review_heads or {}).items()
+        if _progress(statuses, pair[1]) is Progress.OPEN and _is_verified_review_head(result)
+    }
     edges = {
         ref: sorted(
             (
                 blocker
                 for blocker in lines.blocked_by
-                if blocker in gated and _progress(statuses, blocker) is not Progress.DONE
+                if blocker in gated
+                and _progress(statuses, blocker) is not Progress.DONE
+                and (ref, blocker) not in cleared
             ),
             key=Ref.sort_key,
         )
@@ -569,6 +584,8 @@ def blocker_waits(
         for blocker in sorted(
             lines.blocked_by, key=lambda item: (item.repo != ref.repo, item.sort_key())
         ):
+            if (ref, blocker) in cleared:
+                continue
             status = statuses.get(blocker)
             label = blocker.label(ref.repo)
             if status is None:
@@ -585,6 +602,14 @@ def blocker_waits(
         if parts:
             waits[ref] = Wait("waiting on " + ", ".join(parts), attention, tuple(open_blockers))
     return waits
+
+
+def _is_verified_review_head(result: VerifiedDependencyResult) -> bool:
+    return (
+        result.satisfied is True
+        and result.mode == "verified-review-head"
+        and None not in (result.source_sha, result.base_sha, result.artifact_digest)
+    )
 
 
 def _progress(statuses: Mapping[Ref, RefStatus], ref: Ref) -> Progress | None:
