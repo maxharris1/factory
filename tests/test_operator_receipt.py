@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 from contextlib import closing
 from dataclasses import replace
 
@@ -382,3 +384,178 @@ def test_request_id_token_boundaries(receipt):
             replace(receipt, request_id=request_id)
     ordinary = replace(receipt, request_id="task-" + "a" * 24)
     assert max_actions.OperatorActionReceipt.from_dict(ordinary.as_dict()) == ordinary
+
+
+@pytest.fixture
+def root(tmp_path):
+    return tmp_path / "receipts"
+
+
+@pytest.fixture
+def store(root):
+    return max_actions.PrivateReceiptStore(root)
+
+
+def mode(path):
+    return stat.S_IMODE(path.lstat().st_mode)
+
+
+def plant(root, key, content):
+    root.mkdir(mode=0o700, exist_ok=True)
+    path = root / f"{key}.json"
+    path.write_bytes(content)
+    path.chmod(0o600)
+    return path
+
+
+def test_store_round_trips_with_private_modes(store, root, receipt):
+    key = receipt.binding.binding_key
+    assert store.read(key) is None
+    assert not root.exists()
+
+    pending = replace(receipt, submission_state="pending", comment_id=None, http_status=None)
+    store.write(pending)
+    path = root / f"{key}.json"
+    assert (mode(root), mode(path)) == (0o700, 0o600)
+    assert store.read(key) == pending
+    store.write(receipt)
+    assert store.read(key) == receipt
+    assert mode(path) == 0o600
+    assert os.listdir(root) == [path.name]
+    assert json.loads(path.read_bytes()).keys() == max_actions.RECEIPT_KEYS
+    assert store.read("0" * 64) is None
+
+
+def test_store_refuses_a_missing_parent(tmp_path, receipt):
+    with pytest.raises(max_actions.ReceiptStoreError):
+        max_actions.PrivateReceiptStore(tmp_path / "missing" / "receipts").write(receipt)
+    assert os.listdir(tmp_path) == []
+
+
+def test_store_refuses_symlinked_root_and_receipt(store, root, tmp_path, receipt):
+    key = receipt.binding.binding_key
+    store.write(receipt)
+    link = tmp_path / "link"
+    link.symlink_to(root, target_is_directory=True)
+    for linked in (link, f"{link}/"):
+        with pytest.raises(max_actions.ReceiptStoreError):
+            max_actions.PrivateReceiptStore(linked).read(key)
+        with pytest.raises(max_actions.ReceiptStoreError):
+            max_actions.PrivateReceiptStore(linked).write(receipt)
+
+    path = root / f"{key}.json"
+    target = tmp_path / "target.json"
+    path.rename(target)
+    before = target.read_bytes()
+    path.symlink_to(target)
+    with pytest.raises(max_actions.ReceiptStoreError):
+        store.read(key)
+    pending = replace(receipt, submission_state="pending")
+    store.write(pending)
+    assert not path.is_symlink()
+    assert store.read(key) == pending
+    assert target.read_bytes() == before
+
+
+def test_store_refuses_loose_or_foreign_modes(store, root, receipt, monkeypatch):
+    key = receipt.binding.binding_key
+    store.write(receipt)
+    path = root / f"{key}.json"
+    for loose in (0o750, 0o701, 0o777):
+        root.chmod(loose)
+        with pytest.raises(max_actions.ReceiptStoreError):
+            store.read(key)
+        with pytest.raises(max_actions.ReceiptStoreError):
+            store.write(receipt)
+        assert mode(root) == loose
+    root.chmod(0o700)
+    for loose in (0o644, 0o640):
+        path.chmod(loose)
+        with pytest.raises(max_actions.ReceiptStoreError):
+            store.read(key)
+        assert mode(path) == loose
+    path.chmod(0o600)
+    assert store.read(key) == receipt
+
+    owner = os.geteuid()
+    with monkeypatch.context() as patch:
+        patch.setattr(max_actions.os, "geteuid", lambda: owner + 1)
+        with pytest.raises(max_actions.ReceiptStoreError):
+            store.read(key)
+        with pytest.raises(max_actions.ReceiptStoreError):
+            store.write(receipt)
+    owners = iter((owner, owner + 1))
+    with monkeypatch.context() as patch:
+        patch.setattr(max_actions.os, "geteuid", lambda: next(owners))
+        with pytest.raises(max_actions.ReceiptStoreError):
+            store.read(key)
+    assert next(owners, None) is None
+
+    path.unlink()
+    path.mkdir(mode=0o700)
+    with pytest.raises(max_actions.ReceiptStoreError):
+        store.read(key)
+    path.rmdir()
+    os.mkfifo(path, 0o600)
+    with pytest.raises(max_actions.ReceiptStoreError):
+        store.read(key)
+
+
+def test_store_write_is_atomic(store, root, receipt, monkeypatch):
+    key = receipt.binding.binding_key
+    pending = replace(receipt, submission_state="pending")
+    store.write(pending)
+    synced = []
+    fsync = os.fsync
+
+    def record(fd):
+        synced.append(stat.S_ISREG(os.fstat(fd).st_mode))
+        fsync(fd)
+
+    def fail(*args, **kwargs):
+        assert synced == [True]
+        assert store.read(key) == pending
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(max_actions.os, "fsync", record)
+        patch.setattr(max_actions.os, "replace", fail)
+        with pytest.raises(max_actions.ReceiptStoreError):
+            store.write(receipt)
+    assert store.read(key) == pending
+    assert os.listdir(root) == [f"{key}.json"]
+
+
+def test_store_rejects_non_key_names(store, tmp_path, receipt):
+    key = receipt.binding.binding_key
+    for name in ("../x", "/etc/passwd", key.upper(), f"{key}.json", f"{key}\n", key[:63], "", 42, None):
+        with pytest.raises(max_actions.ReceiptStoreError):
+            store.read(name)
+    assert os.listdir(tmp_path) == []
+
+
+def test_store_refuses_oversize_or_mismatched_content(store, root, receipt):
+    key = receipt.binding.binding_key
+    data = receipt.as_dict()
+    valid = json.dumps(data).encode()
+    plant(root, key, valid.ljust(16 * 1024))
+    assert store.read(key) == receipt
+    for content in (
+        valid.ljust(16 * 1024 + 1),
+        b"",
+        b"\xff",
+        b"{private",
+        b"[" * 16 * 1024,
+        json.dumps({**data, "token": "private"}).encode(),
+        json.dumps({**data, "cookie": "private"}).encode(),
+        json.dumps({**data, "binding_key": "0" * 64}).encode(),
+    ):
+        plant(root, key, content)
+        with pytest.raises(max_actions.ReceiptStoreError) as refused:
+            store.read(key)
+        assert "private" not in str(refused.value)
+
+    other = replace(receipt.binding, wait_comment_id="124").binding_key
+    plant(root, other, valid)
+    with pytest.raises(max_actions.ReceiptStoreError):
+        store.read(other)
