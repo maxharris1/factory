@@ -843,17 +843,29 @@ def _operator_receipt(argv: list[str]) -> int:
         binding, actor=args.actor, approver=approver, approvals=approvals, db=db,
         store=max_actions.PrivateReceiptStore(args.receipt_dir), audit_path=args.audit_log,
     )
-    if report.evidence == "no-receipt":
-        # The settings worker posts without a receipt, so a missing one does not show that nothing was sent.
+    if report.submitted == "not_submitted":
+        # The dashboard and settings worker post without receipts, so a refusal may precede a post nobody recorded.
         retry = "suppress_ambiguous" if report.decision == "allow_submit" else report.decision
         report = replace(report, submitted="unknown", decision=retry)
     _print_receipt(binding, report, as_json=args.json)
     return 0
 
 
+def _file_version(path: Path) -> tuple[bytes, int, int, int] | None:
+    if not path.is_file():
+        return None
+    info = path.stat()
+    return path.read_bytes(), info.st_dev, info.st_ino, info.st_ctime_ns
+
+
 def _receipt_authority(path: Path) -> tuple[str | None, Approvals | None]:
+    files = (path, overlay_path(path))
     try:
-        config, findings = load_orch_yml(path, allow_placeholders=True)
+        before = [_file_version(file) for file in files]
+        config, findings = load_orch_yml(path, allow_placeholders=True, overlay=before[1] is not None)
+        # The loader reads the two files in turn, so a change between reads could mix two versions' authority.
+        if [_file_version(file) for file in files] != before:
+            return None, None
     except (OSError, ValueError):
         return None, None
     if config is None or config.dashboard.settings is None:

@@ -1728,12 +1728,39 @@ def test_operator_receipt_cli_post_without_a_receipt_is_unknown(tmp_path, root, 
     assert (lines[1], lines[-1]) == ("submitted: unknown evidence=no-receipt", "retry: suppress_ambiguous")
 
 
-def test_operator_receipt_cli_recorded_refusal_allows_retry(db, store, receipt, cli):
+def test_operator_receipt_cli_refusal_before_an_unrecorded_post_is_unknown(tmp_path, store, client, cli):
+    box, path = _linear_box(tmp_path, client)
+    (tmp_path / "orch.yml").write_text(orch_config("maxharris1"), encoding="utf-8")
+    with closing(sqlite3.connect(path)) as connection:
+        bound = max_actions.binding_for(max_actions.ticket_action_context(connection, REPO, "ENG-7"), "answer")
+    refused = submit(bound, store, path, Transport((409, None)), actor="maxharris1", approver="maxharris1")
+    assert (refused.submitted, refused.decision) == ("not_submitted", "allow_submit")
+    box.linear_act()
+    assert [entry.result for entry in box.run()] == ["applied"]
+    assert len(client.posts) == 1
+
+    code, found = cli("--ticket", "ENG-7", "--audit-log", str(box.applier.audit_path),
+                      actor="maxharris1", action="answer", db=path)
+    assert (code, found["binding"]["key"]) == (0, bound.binding_key)
+    assert found["submitted"] == {"state": "unknown", "comment_id": None, "evidence": "receipt-refused"}
+    assert (found["wait"], found["retry"]) == ("current", "suppress_ambiguous")
+
+
+def test_operator_receipt_cli_refusal_is_unknown_on_every_channel(db, tmp_path, store, receipt, spooled, cli):
     hold(db)
     store.write(unposted(receipt, "refused", 409))
     code, found = cli()
     assert (code, found["submitted"]["state"], found["submitted"]["evidence"], found["retry"]) == (
-        0, "not_submitted", "receipt-refused", "allow_submit")
+        0, "unknown", "receipt-refused", "suppress_ambiguous")
+    assert reconcile(receipt.binding, store, tmp_path / "orch.db").decision == "allow_submit"
+
+    park_plan_size(db)
+    audit = tmp_path / "audit"
+    audit_line(audit, spooled, "refused")
+    bound = spooled.binding
+    code, found = cli("--ticket", bound.ticket_id, "--audit-log", str(audit), *wait_flags(bound), action=bound.action)
+    assert (code, found["submitted"]["state"], found["submitted"]["evidence"]) == (0, "unknown", "audit-refused")
+    assert (found["wait"], found["retry"]) == ("current", "suppress_ambiguous")
 
 
 def test_operator_receipt_cli_reads_authority_from_one_config(tmp_path, db, store, receipt, cli, monkeypatch):
@@ -1759,6 +1786,70 @@ def test_operator_receipt_cli_reads_authority_from_one_config(tmp_path, db, stor
     code, found = cli(*flags)
     assert (code, found["retry"], found["submitted"]["comment_id"]) == (1, "refuse_unauthorized", None)
     assert path.read_text(encoding="utf-8") == after
+
+
+OVERLAY = "dashboard:\n  settings:\n    approver: {}\n"
+
+
+def test_operator_receipt_cli_refuses_a_config_changed_while_loading(
+    tmp_path, db, store, receipt, cli, monkeypatch, local_overlay,
+):
+    hold(db)
+    store.write(receipt)
+    base, local = tmp_path / "orch.yml", tmp_path / "orch.local.yml"
+    old, new = (orch_config("bob", extra=f"approver_logins: {logins}\n") for logins in ("[bob, alice]", "[bob]"))
+    flags = wait_flags(receipt.binding)
+    for text, approver in ((old, "bob"), (new, "bob"), (new, "alice")):
+        base.write_text(text, encoding="utf-8")
+        local.write_text(OVERLAY.format(approver), encoding="utf-8")
+        assert cli(*flags)[0] == 1
+
+    load = orch_yml.load_yaml
+
+    def replaced_after_read(text):
+        base.write_text(new, encoding="utf-8")
+        local.write_text(OVERLAY.format("alice"), encoding="utf-8")
+        return load(text)
+
+    base.write_text(old, encoding="utf-8")
+    local.write_text(OVERLAY.format("bob"), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(orch_yml, "load_yaml", replaced_after_read)
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened orch.db"))
+        patch.setattr(max_actions.PrivateReceiptStore, "read", lambda *a: pytest.fail("opened receipts"))
+        code, found = cli(*flags)
+    assert (code, found["retry"], found["submitted"]["comment_id"]) == (1, "refuse_unauthorized", None)
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["added", "added-then-removed"])
+def test_operator_receipt_cli_refuses_an_overlay_that_appears_while_loading(
+    tmp_path, db, store, receipt, cli, monkeypatch, local_overlay, restored,
+):
+    hold(db)
+    store.write(receipt)
+    (tmp_path / "orch.yml").write_text(orch_config("bob"), encoding="utf-8")
+    local = tmp_path / "orch.local.yml"
+    apply = orch_yml.apply_overlay
+
+    def appears(path, data):
+        local.write_text(OVERLAY.format("alice"), encoding="utf-8")
+        merged = apply(path, data)
+        if restored:
+            local.unlink()
+        return merged
+
+    monkeypatch.setattr(orch_yml, "apply_overlay", appears)
+    code, found = cli(*wait_flags(receipt.binding))
+    assert (code, found["submitted"]["comment_id"]) == (1, None)
+
+
+def test_operator_receipt_cli_accepts_an_unchanged_overlay(tmp_path, db, store, receipt, cli, local_overlay):
+    hold(db)
+    store.write(receipt)
+    (tmp_path / "orch.yml").write_text(orch_config("bob"), encoding="utf-8")
+    (tmp_path / "orch.local.yml").write_text(OVERLAY.format("alice"), encoding="utf-8")
+    code, found = cli()
+    assert (code, found["submitted"]["comment_id"]) == (0, "456")
 
 
 def test_operator_receipt_cli_accepts_an_unrelated_placeholder(tmp_path, db, store, receipt, cli):
