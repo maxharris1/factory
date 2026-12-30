@@ -340,6 +340,30 @@ class RawSplitPart:
 
 
 @dataclass(frozen=True)
+class OrderedSplitPart:
+    order: int
+    part_id: str
+    part: RawSplitPart
+    blocked_by_parts: tuple[str, ...] = ()
+    external_blockers: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_int(self.order, "order", minimum=1)
+        expected_id = f"part-{self.order}"
+        if _require_str(self.part_id, "part_id") != expected_id:
+            raise ValueError(f"part_id must be {expected_id!r}, got {self.part_id!r}")
+        if not isinstance(self.part, RawSplitPart):
+            raise TypeError(f"part must be a RawSplitPart, got {type(self.part).__name__}")
+        object.__setattr__(self, "blocked_by_parts", _freeze_items(self.blocked_by_parts, "blocked_by_parts", str))
+        for blocker in self.blocked_by_parts:
+            if _require_match(blocker, "blocked_by_parts", _PART_ID) == self.part_id:
+                raise ValueError(f"{blocker} must not block itself")
+        object.__setattr__(self, "external_blockers", _freeze_items(self.external_blockers, "external_blockers", str))
+        for key in self.external_blockers:
+            _require_match(key, "external_blockers", _LINEAR_KEY)
+
+
+@dataclass(frozen=True)
 class SourceRevisionBinding:
     repo: str
     issue_id: str
@@ -589,6 +613,131 @@ def parse_linear_split_parts(plan_text: str) -> tuple[tuple[RawSplitPart, ...], 
             )
         )
     return ((), tuple(defects)) if defects else (tuple(parts), ())
+
+
+def _canonical_part_key(part: RawSplitPart) -> tuple[str, str]:
+    content = asdict(part)
+    content.pop("source_part_index")
+    content.pop("depends_on_parts")
+    content["external_blockers"] = sorted(set(part.external_blockers))
+    content["requires"] = sorted(set(part.requires))
+    if part.touches is not None:
+        content["touches"] = sorted(set(part.touches))
+    serialized = json.dumps(_to_jsonable(content), sort_keys=True, separators=(",", ":"))
+    return (part.title.casefold(), serialized)
+
+
+def _join_part_numbers(numbers: Sequence[int]) -> str:
+    items = [str(number) for number in numbers]
+    if len(items) <= 1:
+        return "".join(items)
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def order_linear_split_parts(
+    parts: Iterable[RawSplitPart],
+    external_blockers: Iterable[str] = (),
+) -> tuple[tuple[OrderedSplitPart, ...], tuple[NativeBlockerEdge, ...], tuple[SplitDefect, ...]]:
+    """Topologically order raw split parts deterministically and build their native blocker edges."""
+    raw_parts = _freeze_items(parts, "parts", RawSplitPart)
+    by_index: dict[int, RawSplitPart] = {}
+    for part in raw_parts:
+        if part.source_part_index in by_index:
+            raise ValueError(f"duplicate source_part_index: {part.source_part_index}")
+        by_index[part.source_part_index] = part
+
+    deps: dict[int, set[int]] = {}
+    dependents: dict[int, list[int]] = {index: [] for index in by_index}
+    for index, part in by_index.items():
+        part_deps: set[int] = set()
+        for dep in part.depends_on_parts:
+            if dep not in by_index:
+                raise ValueError(f"part {index} depends on unknown part index {dep}")
+            part_deps.add(dep)
+        deps[index] = part_deps
+        for dep in part_deps:
+            dependents[dep].append(index)
+
+    inherited = _freeze_items(external_blockers, "external_blockers", str)
+    bad_inherited = sorted({key for key in inherited if not _LINEAR_KEY.fullmatch(key)})
+    valid_inherited = {key for key in inherited if _LINEAR_KEY.fullmatch(key)}
+    defects: list[SplitDefect] = [
+        SplitDefect(
+            "invalid-external-blocker",
+            f"inherited external blocker {key!r} is not a valid Linear issue key",
+            field="external_blockers",
+        )
+        for key in bad_inherited
+    ]
+
+    in_degree = {index: len(part_deps) for index, part_deps in deps.items()}
+    content_keys = {index: _canonical_part_key(part) for index, part in by_index.items()}
+    order_by_index: dict[int, int] = {}
+    ready = {index for index, degree in in_degree.items() if degree == 0}
+    ordered_indices: list[int] = []
+    while ready:
+        current = min(
+            ready,
+            key=lambda index: (
+                *content_keys[index],
+                tuple(sorted(order_by_index[dep] for dep in deps[index])),
+                index,
+            ),
+        )
+        ready.remove(current)
+        ordered_indices.append(current)
+        order_by_index[current] = len(ordered_indices)
+        for dependent in dependents[current]:
+            in_degree[dependent] -= 1
+            if in_degree[dependent] == 0:
+                ready.add(dependent)
+
+    if len(ordered_indices) < len(by_index):
+        cycle_parts = set(by_index) - set(ordered_indices)
+        while True:
+            pruned = {
+                index
+                for index in cycle_parts
+                if any(dependent in cycle_parts for dependent in dependents[index])
+            }
+            if pruned == cycle_parts:
+                break
+            cycle_parts = pruned
+        defects.append(
+            SplitDefect(
+                "dependency-cycle",
+                f"parts {_join_part_numbers(sorted(cycle_parts))} form a dependency cycle",
+                field="depends_on",
+            )
+        )
+
+    if defects:
+        return (), (), tuple(defects)
+
+    part_id_by_index = {index: f"part-{order}" for index, order in order_by_index.items()}
+    ordered_parts: list[OrderedSplitPart] = []
+    edges: list[NativeBlockerEdge] = []
+    for index in ordered_indices:
+        order = order_by_index[index]
+        part_id = part_id_by_index[index]
+        part = by_index[index]
+        dep_indices = sorted(deps[index], key=order_by_index.__getitem__)
+        blocked_by_parts = tuple(part_id_by_index[dep] for dep in dep_indices)
+        merged_external = tuple(sorted(valid_inherited | set(part.external_blockers)))
+        ordered_parts.append(
+            OrderedSplitPart(
+                order=order,
+                part_id=part_id,
+                part=part,
+                blocked_by_parts=blocked_by_parts,
+                external_blockers=merged_external,
+            )
+        )
+        for dep_id in blocked_by_parts:
+            edges.append(NativeBlockerEdge(dep_id, None, part_id))
+        for key in merged_external:
+            edges.append(NativeBlockerEdge(None, key, part_id))
+    return tuple(ordered_parts), tuple(edges), ()
 
 
 def _journey_fields(journey: Journey) -> tuple[str, bool]:
