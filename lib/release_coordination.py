@@ -3,6 +3,7 @@ import hmac
 import json
 import re
 from collections.abc import Iterator, Mapping
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from typing import ClassVar, Literal, Protocol, cast, get_args
 
@@ -37,6 +38,11 @@ PreviewReasonCode = CoordinationReasonCode | DependencyReasonCode | BlockerReaso
 PREVIEW_REASON_CODES = frozenset(code for codes in get_args(PreviewReasonCode) for code in get_args(codes))
 IntakeAction = Literal["open_branch", "open_draft_pr", "post_brief", "post_go"]
 IntakeReasonCode = Literal["preview-mismatch", "preview-waits", "changed-since-preview"]
+LedgerState = Literal["intended", "acknowledged"]
+NativeState = Literal["present", "absent", "unknown"]
+ReconcileDecision = Literal[
+    "allow_submit", "applied", "refused", "acknowledged", "suppress_duplicate", "suppress_ambiguous", "needs_operator",
+]
 _NOT_ATOMIC = "Each tracker is written separately; no cross-service write is atomic."
 _TICKET_KEY = {"linear": re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*"), "github": re.compile(r"[1-9][0-9]*")}
 _STALE_PIN_CODES = frozenset({"stale-read", "stale-evidence", "moved-head", "moved-base"})
@@ -170,6 +176,43 @@ class IntakeResult:
         return "refused" if self.reasons else "applied"
 
 
+class LedgerError(Exception):
+    """The ledger could not be read, or a write to it may not have landed."""
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    key: str = field(repr=False)
+    fingerprint: str = field(repr=False)
+    state: LedgerState
+
+
+class CoordinationLedger(Protocol):
+    """Raises LedgerError when it cannot answer. The caller serializes submit_side calls for the same side."""
+
+    def get(self, key: str) -> LedgerEntry | None: ...
+
+    def put(self, entry: LedgerEntry) -> None: ...
+
+
+class NativeReader(Protocol):
+    """Reads the tracker itself. "absent" must be definite: it permits a resubmit."""
+
+    def read(self, request: IntakeRequest) -> NativeState: ...
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    tracker: Tracker
+    action: IntakeAction
+    decision: ReconcileDecision
+    reasons: tuple[IntakeReasonCode | PreviewReasonCode, ...]
+
+    @property
+    def operator_required(self) -> bool:
+        return self.decision in ("suppress_ambiguous", "needs_operator")
+
+
 def side_consumer_id(ref: Ref) -> str:
     """The consumer a side's private record must name, so a record never binds the other side."""
     return f"{ref.tracker}:{_normalized(ref.repo) or ref.repo.lower()}:{ref.key}"
@@ -188,9 +231,7 @@ def intake_side(
     preview: ReleasePreview, statuses: Mapping[Ref, RefStatus], now: float, port: IntakePort,
 ) -> IntakeResult:
     """Submit one action for one side if it still matches the authorized preview. Call again for each action."""
-    if tracker not in get_args(Tracker) or action not in get_args(IntakeAction):
-        raise ValueError("intake names a tracker or action outside its vocabulary")
-    side: ReleaseSide = getattr(fresh, tracker)
+    side = _named_side(fresh, tracker, action)
     shown: SidePreview = getattr(preview, tracker)
     current = _preview_side(side, fresh.blocker, fresh.authorized, statuses, now)
 
@@ -205,6 +246,85 @@ def intake_side(
     if not reasons:
         port.submit(_intake_request(side, action))
     return IntakeResult(tracker, action, tuple(reasons))
+
+
+def reconcile_side(
+    fresh: ReleasePair, tracker: Tracker, action: IntakeAction, *,
+    statuses: Mapping[Ref, RefStatus], now: float, ledger: CoordinationLedger, native: NativeReader,
+) -> Reconciliation:
+    """Decide one side's action from that side's ledger entries and native state. Never submits.
+
+    Any recorded action whose fingerprint differs from the side's current one holds all of the side's actions.
+    `allow_submit` means only that no earlier attempt bars the action. `reasons` are the side's current waits.
+    """
+    side = _named_side(fresh, tracker, action)
+    current = _preview_side(side, fresh.blocker, fresh.authorized, statuses, now)
+    try:
+        decision = _reconcile(side, action, current.fingerprint, ledger, native)
+    except LedgerError:
+        decision = "suppress_ambiguous"
+    return Reconciliation(tracker, action, decision, current.reasons)
+
+
+def submit_side(
+    fresh: ReleasePair, tracker: Tracker, action: IntakeAction, *,
+    preview: ReleasePreview, statuses: Mapping[Ref, RefStatus], now: float,
+    port: IntakePort, ledger: CoordinationLedger, native: NativeReader,
+) -> Reconciliation:
+    """Run intake_side unless the side has drifted or an earlier attempt at this action was posted or is uncertain."""
+    before = reconcile_side(fresh, tracker, action, statuses=statuses, now=now, ledger=ledger, native=native)
+    if before.decision != "allow_submit":
+        return before
+    shown: SidePreview = getattr(preview, tracker)
+    key = _ledger_key(getattr(fresh, tracker), action)
+    ledgered = _LedgeredPort(port, ledger, LedgerEntry(key, shown.fingerprint, "intended"))
+    result = intake_side(fresh, tracker, action, preview=preview, statuses=statuses, now=now, port=ledgered)
+    return Reconciliation(tracker, action, ledgered.decision, result.reasons)
+
+
+class _LedgeredPort:
+    def __init__(self, port: IntakePort, ledger: CoordinationLedger, intent: LedgerEntry) -> None:
+        self._port, self._ledger, self._intent = port, ledger, intent
+        self.decision: ReconcileDecision = "refused"
+
+    def submit(self, request: IntakeRequest) -> None:
+        self.decision = "suppress_ambiguous"
+        with suppress(Exception):
+            self._ledger.put(self._intent)
+            self._port.submit(request)
+            self._ledger.put(replace(self._intent, state="acknowledged"))
+            self.decision = "applied"
+
+
+def _reconcile(
+    side: ReleaseSide, action: IntakeAction, fingerprint: str, ledger: CoordinationLedger, native: NativeReader,
+) -> ReconcileDecision:
+    entries = {name: ledger.get(_ledger_key(side, name)) for name in get_args(IntakeAction)}
+    if any(entry is not None and entry.fingerprint != fingerprint for entry in entries.values()):
+        return "needs_operator"
+    entry = entries[action]
+    if entry is None:
+        return "allow_submit"
+    if entry.state == "acknowledged":
+        return "suppress_duplicate"
+    try:
+        state = native.read(_intake_request(side, action))
+    except Exception:
+        return "suppress_ambiguous"
+    if state == "present":
+        ledger.put(replace(entry, state="acknowledged"))
+        return "acknowledged"
+    return "allow_submit" if state == "absent" else "suppress_ambiguous"
+
+
+def _ledger_key(side: ReleaseSide, action: IntakeAction) -> str:
+    return f"{side_consumer_id(side.consumer)}:{action}"
+
+
+def _named_side(pair: ReleasePair, tracker: Tracker, action: IntakeAction) -> ReleaseSide:
+    if tracker not in get_args(Tracker) or action not in get_args(IntakeAction):
+        raise ValueError("intake names a tracker or action outside its vocabulary")
+    return pair.linear if tracker == "linear" else pair.github
 
 
 def render_preview(preview: ReleasePreview) -> str:

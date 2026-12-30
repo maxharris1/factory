@@ -1,4 +1,6 @@
+import ast
 import base64
+import inspect
 import json
 import logging
 import socket
@@ -24,9 +26,10 @@ from lib.feeder.template import IntakeIssue, parse_intake
 from lib.feeder_gates import Progress, Ref, RefStatus
 from lib.orch_yml import Intake, OrchConfig, Project, load_orch_yml
 from lib.release_coordination import (
-    COORDINATION_REASON_CODES, CoordinationReasonCode, CoordinationRefused, IntakeAction, IntakeRequest, ReleasePair,
-    ReleaseSide, SidePreview, TrustedSource, check_side_source, intake_side, preview_release, render_preview,
-    side_consumer_id, trusted_source,
+    COORDINATION_REASON_CODES, CoordinationLedger, CoordinationReasonCode, CoordinationRefused, IntakeAction,
+    IntakePort, IntakeRequest, LedgerError, NativeReader, ReleasePair, ReleaseSide, SidePreview, TrustedSource,
+    check_side_source, intake_side, preview_release, reconcile_side, render_preview, side_consumer_id, submit_side,
+    trusted_source,
 )
 from lib.verified_dependency import evaluate_verified_dependency, verify_review_target
 from tests.test_verified_dependency import GOOD, NOW, POLICY, PR, READ, TRACKER
@@ -1132,3 +1135,278 @@ def test_release_preview_cli_refuses_a_factory_md_the_feeder_would_not_use(relea
     orch = release_cli.orch.read_text(encoding="utf-8")
     release_cli.orch.write_text(orch.replace(f"    factory_ref: {FACTORY.base_branch}\n", ""), encoding="utf-8")
     assert release_cli() == (2, "", UNREADABLE)
+
+
+class FakePort(RecordingPort):
+    error = None
+
+    def submit(self, request):
+        super().submit(request)
+        if self.error is not None:
+            raise self.error
+
+
+class FakeLedger:
+    def __init__(self):
+        self.entries, self.fail_next = {}, []
+
+    def _maybe_fail(self, call):
+        if call in self.fail_next:
+            self.fail_next.remove(call)
+            raise LedgerError("private-sentinel")
+
+    def get(self, key):
+        self._maybe_fail("get")
+        return self.entries.get(key)
+
+    def put(self, entry):
+        self._maybe_fail(entry.state)
+        self.entries[entry.key] = entry
+
+
+class FakeNative:
+    def __init__(self):
+        self.states, self.error = {}, None
+
+    def read(self, request):
+        if self.error is not None:
+            raise self.error
+        return self.states.get(request, "unknown")
+
+
+class Watched:
+    def __init__(self, target, touched):
+        self._target, self._touched = target, touched
+
+    def __getattr__(self, name):
+        self._touched.add(name)
+        return getattr(self._target, name)
+
+
+PRIVATE_WORDS = {
+    word.lower() for word in nested_text(ReleasePair(LINEAR, GITHUB, BLOCKER)) | {"sentinel", "c" * 40}
+    if len(word.strip()) > 2 and word.lower() not in WORDS_ALSO_IN_FIXED_VOCABULARY
+}
+
+
+class Desk:
+    touched, submitted = set(), set()
+
+    def __init__(self):
+        self.port, self.ledger, self.native = FakePort(), FakeLedger(), FakeNative()
+
+    def submit(self, tracker, action="open_draft_pr", *, shown=None, **sides):
+        return self._run(
+            submit_side, tracker, action, sides, preview=shown or preview(**sides),
+            port=Watched(self.port, self.touched),
+        )
+
+    def reconcile(self, tracker, action="open_draft_pr", **sides):
+        before = list(self.port.requests)
+        result = self._run(reconcile_side, tracker, action, sides)
+        assert self.port.requests == before
+        return result
+
+    def _run(self, call, tracker, action, sides, **options):
+        fresh = ReleasePair(**{**SIDES, **sides}, blocker=BLOCKER, authorized=True)
+        result = call(
+            fresh, tracker, action, statuses=STATUSES, now=NOW, ledger=Watched(self.ledger, self.touched),
+            native=Watched(self.native, self.touched), **options,
+        )
+        self.submitted.update(request.action for request in self.port.requests)
+        assert (result.tracker, result.action) == (tracker, action)
+        assert result.operator_required is (result.decision in ("suppress_ambiguous", "needs_operator"))
+        for surface in (repr(result), *map(repr, self.ledger.entries.values())):
+            private = PRIVATE_WORDS | {entry.fingerprint for entry in self.ledger.entries.values()}
+            assert not [word for word in private if word in surface.lower()]
+        return result
+
+    def entry(self, tracker, action="open_draft_pr"):
+        return self.ledger.entries.get(f"{side_consumer_id(SIDES[tracker].consumer)}:{action}")
+
+
+def native_request(tracker, action="open_draft_pr"):
+    return APPLIED[tracker][1][ACTIONS.index(action)]
+
+
+def test_duplicate_request_suppressed():
+    for tracker, action in product(SIDES, ACTIONS):
+        desk = Desk()
+        assert [desk.submit(tracker, action).decision for _ in range(3)] == [
+            "applied", "suppress_duplicate", "suppress_duplicate",
+        ]
+        assert desk.reconcile(tracker, action).decision == "suppress_duplicate"
+        assert desk.port.requests == [native_request(tracker, action)]
+        assert list(desk.ledger.entries.values()) == [desk.entry(tracker, action)]
+        assert desk.entry(tracker, action).state == "acknowledged"
+        assert desk.submit(OTHER[tracker], action).decision == "applied"
+
+
+def test_partial_success_keeps_done_side_and_retries_other():
+    for finished, failed in OTHER.items():
+        desk = Desk()
+        assert desk.submit(finished).decision == "applied"
+        kept = desk.entry(finished)
+        desk.port.error = TimeoutError("private-sentinel")
+        assert desk.submit(failed).decision == "suppress_ambiguous"
+        assert desk.entry(failed).state == "intended"
+        desk.port.error = None
+
+        desk.native.states[native_request(failed)] = "absent"
+        assert desk.submit(finished).decision == "suppress_duplicate"
+        assert desk.reconcile(failed).decision == "allow_submit"
+        assert desk.submit(failed).decision == "applied"
+        assert desk.submit(failed).decision == "suppress_duplicate"
+        assert desk.port.requests == [native_request(finished), *[native_request(failed)] * 2]
+        assert desk.entry(finished) == kept
+        assert desk.entry(failed).state == "acknowledged"
+
+
+def test_missed_event_reconciles_from_native_read():
+    for tracker in SIDES:
+        desk = Desk()
+        desk.ledger.fail_next = ["acknowledged"]
+        assert desk.submit(tracker).decision == "suppress_ambiguous"
+        assert desk.entry(tracker).state == "intended"
+
+        desk.native.states[native_request(tracker)] = "present"
+        desk.ledger.fail_next = ["acknowledged"]
+        assert desk.reconcile(tracker).decision == "suppress_ambiguous"
+        assert desk.reconcile(tracker).decision == "acknowledged"
+        assert desk.entry(tracker).state == "acknowledged"
+        assert desk.reconcile(tracker).decision == desk.submit(tracker).decision == "suppress_duplicate"
+        assert desk.port.requests == [native_request(tracker)]
+
+
+def test_lost_ack_unknown_native_state_suppresses_and_needs_operator():
+    for tracker in SIDES:
+        desk = Desk()
+        desk.port.error = TimeoutError("private-sentinel")
+        assert desk.submit(tracker).operator_required
+        desk.port.error = None
+        for error, state in ((None, "unknown"), (None, "state-sentinel"), (OSError("private-sentinel"), "absent")):
+            desk.native.error, desk.native.states[native_request(tracker)] = error, state
+            for call in (desk.submit, desk.reconcile):
+                assert call(tracker).decision == "suppress_ambiguous"
+        assert desk.entry(tracker).state == "intended"
+        assert desk.port.requests == [native_request(tracker)]
+
+        unread = Desk()
+        unread.ledger.fail_next = ["get", "get"]
+        assert unread.submit(tracker).decision == unread.reconcile(tracker).decision == "suppress_ambiguous"
+        assert unread.port.requests == []
+
+
+def test_changed_pin_is_drift_needing_operator():
+    for tracker, own in SIDES.items():
+        changed = {tracker: replace(own, policy=replace(POLICY, expected_source_sha="c" * 40))}
+        for state in ("acknowledged", "intended"):
+            desk = Desk()
+            desk.ledger.fail_next = ["acknowledged"] if state == "intended" else []
+            desk.submit(tracker)
+            original = desk.entry(tracker)
+            assert (original.state, original.fingerprint) == (state, getattr(preview(), tracker).fingerprint)
+
+            for native in ("present", "absent", "unknown"):
+                desk.native.states[native_request(tracker)] = native
+                for call in (desk.submit, desk.reconcile):
+                    result = call(tracker, **changed)
+                    assert (result.decision, result.reasons) == (
+                        "needs_operator", ("blocker-open", "moved-head", "pin-stale"),
+                    )
+            assert desk.ledger.entries == {original.key: original}
+            assert desk.port.requests == [native_request(tracker)]
+            assert desk.submit(OTHER[tracker], **changed).decision == "applied"
+
+
+def test_changed_side_that_is_ready_again_is_still_drift():
+    for tracker in SIDES:
+        desk, changed = Desk(), {tracker: with_receipt(tracker, title="changed")}
+        desk.submit(tracker)
+        result = desk.submit(tracker, **changed)
+        assert (result.decision, result.reasons) == ("needs_operator", ())
+        assert len(desk.port.requests) == 1
+
+
+def test_drift_after_one_action_holds_every_action_on_that_side():
+    sha = "c" * 40
+    repinned = {
+        "policy": replace(POLICY, expected_source_sha=sha),
+        "dependency_evidence": replace(
+            GOOD,
+            pull_request=replace(GOOD.pull_request, head_sha=sha),
+            reviews=replace(GOOD.reviews, reviews=tuple(replace(r, head_sha=sha) for r in GOOD.reviews.reviews)),
+            checks=replace(GOOD.checks, checks=tuple(replace(c, head_sha=sha) for c in GOOD.checks.checks)),
+            contract_artifact=replace(GOOD.contract_artifact, head_sha=sha),
+        ),
+    }
+    changes = [(name, replace(with_record(name, source_revision=sha), **repinned)) for name in SIDES]
+    changes.append(("linear", with_receipt("linear", branch="sent-11-branch-v2")))
+    for (tracker, side), first, state in product(changes, ACTIONS, ("acknowledged", "intended")):
+        desk, changed = Desk(), {tracker: side}
+        assert getattr(preview(**changed), tracker).status == "ready"
+        desk.ledger.fail_next = ["acknowledged"] if state == "intended" else []
+        desk.submit(tracker, first)
+        original = desk.entry(tracker, first)
+        assert original.state == state
+        for action, call in product(ACTIONS, (desk.reconcile, desk.submit)):
+            assert (action, call(tracker, action, **changed).decision) == (action, "needs_operator")
+        assert desk.ledger.entries == {original.key: original}
+        assert desk.port.requests == [native_request(tracker, first)]
+        assert desk.submit(OTHER[tracker], first, **changed).decision == "applied"
+
+
+def test_unchanged_side_submits_every_action_in_turn():
+    for tracker in SIDES:
+        desk = Desk()
+        assert [desk.submit(tracker, action).decision for action in ACTIONS] == ["applied"] * len(ACTIONS)
+        assert desk.port.requests == APPLIED[tracker][1]
+
+
+def test_refused_or_unrecorded_intent_never_reaches_the_port():
+    for tracker in SIDES:
+        desk, changed = Desk(), {tracker: with_record(tracker, source_repo=OTHER_REPO)}
+        result = desk.submit(tracker, shown=preview(), **changed)
+        assert (result.decision, result.reasons) == ("refused", ("changed-since-preview", "source-mismatch"))
+        assert desk.reconcile(tracker, **changed).reasons == ("source-mismatch",)
+
+        desk.ledger.fail_next = ["intended"]
+        assert desk.submit(tracker).decision == "suppress_ambiguous"
+        assert (desk.port.requests, desk.ledger.entries) == ([], {})
+
+
+def test_reconcile_refuses_values_outside_its_vocabulary():
+    for call in (Desk().submit, Desk().reconcile):
+        for tracker, action in (("linear", "merge"), ("blocker", "open_branch"), ("github", None)):
+            with pytest.raises(ValueError, match="^intake names a tracker or action outside its vocabulary$"):
+                call(tracker, action)
+
+
+def test_module_has_no_merge_done_or_qa_waiver_path(caplog, capsys):
+    names = set()
+    for node in ast.walk(ast.parse(inspect.getsource(release_coordination))):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+    assert {"submit_side", "_LedgeredPort", "submit", "put"} <= names
+    forbidden = ("merge", "close", "done", "waive", "qa", "delete")
+    assert not [name for name in names if any(word in name.lower() for word in forbidden)]
+    for protocol, methods in ((IntakePort, {"submit"}), (CoordinationLedger, {"get", "put"}), (NativeReader, {"read"})):
+        declared = {name for name, value in vars(protocol).items() if inspect.isfunction(value)}
+        assert {name for name in declared if not name.startswith("_")} == methods
+    assert get_args(IntakeAction) == ("open_branch", "open_draft_pr", "post_brief", "post_go")
+
+    caplog.set_level(logging.DEBUG)
+    Desk.touched.clear()
+    Desk.submitted.clear()
+    for scenario in (
+        test_duplicate_request_suppressed, test_partial_success_keeps_done_side_and_retries_other,
+        test_missed_event_reconciles_from_native_read,
+        test_lost_ack_unknown_native_state_suppresses_and_needs_operator, test_changed_pin_is_drift_needing_operator,
+    ):
+        scenario()
+    assert Desk.touched == {"submit", "get", "put", "read"}
+    assert Desk.submitted == set(ACTIONS)
+    assert not [word for word in PRIVATE_WORDS if word in caplog.text.lower()]
+    assert capsys.readouterr() == ("", "")
