@@ -524,8 +524,8 @@ def test_ac3_not_wired_live():
 
     evaluators = ("evaluate_blocker_waits", "evaluate_verified_dependency", "verify_review_target")
     assert mentions("verified_review_heads", *evaluators) == {
-        "lib/dispatch/holds.py", "lib/feeder/runner.py", "lib/feeder_gates.py", "lib/release_coordination.py",
-        "lib/verified_dependency.py",
+        "lib/correction_gate.py", "lib/dispatch/holds.py", "lib/feeder/runner.py", "lib/feeder_gates.py",
+        "lib/release_coordination.py", "lib/verified_dependency.py",
     }
     assert mentions("verified_dependency") == {
         "lib/correction_gate.py",
