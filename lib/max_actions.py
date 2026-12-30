@@ -14,6 +14,7 @@ checks that its table matches this one.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -21,9 +22,10 @@ import re
 import secrets
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, get_args
 
@@ -350,6 +352,10 @@ _SUBMISSION_FIELDS = ("actor", "request_id", "created_at", "submission_state", "
 RECEIPT_KEYS = frozenset(("schema", "binding_key", *_BINDING_FIELDS, *_SUBMISSION_FIELDS))
 
 
+def _valid_http_status(value: object) -> bool:
+    return type(value) is int and 100 <= value <= 599
+
+
 @dataclass(frozen=True)
 class OperatorActionReceipt:
     binding: ActionBinding
@@ -373,7 +379,7 @@ class OperatorActionReceipt:
             raise ValueError("invalid submission state")
         if self.comment_id is not None and public_comment_id(self.comment_id) is None:
             raise ValueError("invalid comment")
-        if self.http_status is not None and (type(self.http_status) is not int or not 100 <= self.http_status <= 599):
+        if self.http_status is not None and not _valid_http_status(self.http_status):
             raise ValueError("invalid HTTP status")
 
     def as_dict(self) -> dict:
@@ -398,6 +404,7 @@ _BINDING_KEY = re.compile(r"[0-9a-f]{64}")
 _MAX_RECEIPT_BYTES = 16 * 1024
 _ROOT_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_LOCK_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -415,11 +422,31 @@ class PrivateReceiptStore:
         self._root = Path(root)
 
     @contextmanager
-    def _open_root(self) -> Iterator[int]:
+    def _open_root(self, *, create: bool = False) -> Iterator[int]:
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(self._root, 0o700)
         fd = os.open(self._root, _ROOT_FLAGS)
         try:
             _require_private(os.fstat(fd))
             yield fd
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def locked(self, binding: ActionBinding) -> Iterator[None]:
+        try:
+            with self._open_root(create=True) as root:
+                fd = os.open(f".{binding.binding_key}.lock", _LOCK_FLAGS, 0o600, dir_fd=root)
+        except OSError as error:
+            raise ReceiptStoreError("receipt lock failed") from error
+        try:
+            _require_private(os.fstat(fd))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as error:
+                raise ReceiptStoreError("receipt lock failed") from error
+            yield
         finally:
             os.close(fd)
 
@@ -428,9 +455,7 @@ class PrivateReceiptStore:
         content = json.dumps(receipt.as_dict(), sort_keys=True, separators=(",", ":")).encode("ascii")
         temp = f".{key}.{secrets.token_hex(6)}.tmp"
         try:
-            with suppress(FileExistsError):
-                os.mkdir(self._root, 0o700)
-            with self._open_root() as root:
+            with self._open_root(create=True) as root:
                 fd = os.open(temp, _CREATE_FLAGS, 0o600, dir_fd=root)
                 try:
                     with open(fd, "wb") as file:
@@ -607,6 +632,75 @@ def reconcile_receipt(
         wait, progress = "unknown", {}
     decision = _retry_decision(submitted, progress.get("handled"), wait)
     return ReceiptReport(key, evidence, decision, submitted, comment_id, wait=wait, **progress)
+
+
+Transport = Callable[[OperatorActionReceipt], tuple[int | None, str | None]]
+
+
+def submit_guarded_action(
+    binding: ActionBinding,
+    *,
+    actor: str,
+    request_id: str,
+    approver: str | None,
+    approvals: Approvals | None,
+    db: str | os.PathLike[str],
+    store: PrivateReceiptStore,
+    transport: Transport,
+    clock: Callable[[], float] = time.time,
+    audit_path: str | os.PathLike[str] | None = None,
+    tracker_lookup: Callable[[OperatorActionReceipt], str | None] | None = None,
+) -> ReceiptReport:
+    """Send one authorized action, at most once while its outcome is posted or uncertain.
+
+    `transport` gets the stored pending receipt and returns `(http_status, comment_id)`.
+    """
+    key = binding.binding_key
+    if not is_authorized_actor(actor, approver=approver, approvals=approvals):
+        return ReceiptReport(key, "unauthorized", "refuse_unauthorized")
+
+    def reconcile() -> ReceiptReport:
+        return reconcile_receipt(
+            binding, actor=actor, approver=approver, approvals=approvals, db=db, store=store,
+            audit_path=audit_path, tracker_lookup=tracker_lookup,
+        )
+
+    try:
+        with store.locked(binding):
+            before = reconcile()
+            if before.decision != "allow_submit":
+                return before
+            pending = OperatorActionReceipt(binding, actor, request_id, int(clock()), "pending", None, None)
+            store.write(pending)
+    except ReceiptStoreError:
+        return ReceiptReport(key, "receipt-store-error", "suppress_ambiguous")
+    result = _send(transport, pending)
+    with suppress(ReceiptStoreError), store.locked(binding):
+        if store.read(key) == pending:
+            store.write(result)
+    return reconcile()
+
+
+def _send(transport: Transport, pending: OperatorActionReceipt) -> OperatorActionReceipt:
+    try:
+        status, found = transport(pending)
+    except OSError:
+        return replace(pending, submission_state="timeout_uncertain")
+    except Exception:
+        return replace(pending, submission_state="unknown")
+    comment_id = public_comment_id(found)
+    if not _valid_http_status(status):
+        status = None
+    state: SubmissionState
+    if comment_id:
+        state = "submitted"
+    elif status == 202 and pending.binding.channel == "pre-pr-linear":
+        state = "spooled"
+    elif status is None or 200 <= status < 300:
+        state = "unknown"
+    else:
+        state = "refused" if 400 <= status < 500 else "failed"
+    return replace(pending, submission_state=state, comment_id=comment_id, http_status=status)
 
 
 def _retry_decision(submitted: Submitted, handled: Handled | None, wait: WaitStatus) -> RetryDecision:
