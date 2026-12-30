@@ -8,14 +8,19 @@ import pytest
 
 from lib.correction_gate import (
     CORRECTION_GATE_REASONS, CorrectionDecision, CorrectionDiff, CorrectionPairing, CorrectionRefused,
-    PreparedCorrection, SelectedCorrection, check_relationships, correction_blocker_waits, gate_verified_results,
+    PreparedCorrection, SelectedCorrection, check_relationships, correction_blocker_waits, correction_pins,
+    gate_verified_results,
 )
 from lib.contract_packet import (
     PacketRefused, bind_private_record, check_binding, export_packet, generate_synthetic_example,
 )
 from lib.correction_input import AllowedFile, BaseTree, SourceManifest, plan_correction_files
+from lib.dispatcher import Dispatcher
+from lib.feeder.runner import VerifiedPins
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits
+from lib.queue import SQLiteJobQueue, VerifiedPin, refresh_pin, stamp_pin
 from lib.verified_dependency import ReadEnvelope, VerifiedDependencyResult, evaluate_blocker_waits
+from tests import test_verified_dependency_lifecycle as lifecycle
 from tests.test_correction_input import _bind_for, _entry, _sha256
 from tests.test_verified_dependency import CONTENT as ORIGINAL, GOOD, NOW, POLICY, PR
 
@@ -844,11 +849,393 @@ def test_ac2_separate_unblocked_example_keeps_semantics(change):
     assert results[D, A] == verified_edges[D, A] and results[D, A].satisfied
 
 
+TEN, ELEVEN, TWELVE, ORDINARY_TEN = (Ref("linear", "org/repo", f"TEAM-{number}") for number in (10, 11, 12, 13))
+PIN_B = replace(lifecycle.POLICY, dependency=LINEAR_B, expected_pr_number=77, expected_source_sha=HEAD)
+PIN_POLICIES = {(TEN, A): lifecycle.POLICY, (TEN, LINEAR_B): PIN_B}
+PIN_PAIR = pair(
+    TEN, prepared=replace(PREPARED, source_artifact_digest=lifecycle.DIGEST),
+    correction=LINEAR_B, branch="factory/team-9-fix",
+)
+STALE_READ = "provider-unavailable"
+SECRETS = (
+    PR.head_sha, PR.base_sha, HEAD, MOVED, lifecycle.OTHER, DIGEST, lifecycle.DIGEST, "src/one.py", "secret-operator",
+)
+
+
+def at_correction(proof):
+    proof = lifecycle.approved_at(HEAD)(proof)
+    artifact = replace(proof.contract_artifact, content=CORRECTED, approved_digest=DIGEST)
+    return replace(proof, pull_request=replace(proof.pull_request, number=77), contract_artifact=artifact)
+
+
+class PairedIntake(lifecycle.Intake):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.changes, self.reads_before_changes, self.diff = {}, 0, DIFF
+
+    def read(self, edge, policy):
+        proof = super().read(edge, policy)
+        proof = at_correction(proof) if edge[1] == LINEAR_B else proof
+        if edge[1] in self.changes and len(self.reads) > self.reads_before_changes:
+            return self.changes[edge[1]](proof)
+        return proof
+
+    def native(self):
+        return {
+            Ref("linear", "org/repo", made.key): GateLines(frozenset(
+                Ref("linear", "org/repo", key) for key, _ in made.blocked_by
+            )) for made in self.linear.issues
+        }
+
+    def gated_pins(self, policies=PIN_POLICIES, pairings=(PIN_PAIR,), **kwargs):
+        kwargs = {"enabled": True, **kwargs}
+        return correction_pins(
+            VerifiedPins(policies, self.read), pairings, native=self.native, clock=lambda: self.now[0],
+            correction_diffs=lambda ref: self.diff, **kwargs,
+        )
+
+    def history(self, key="TEAM-10"):
+        pins, events = self.pins()
+        return {
+            pin["blocker"]: (pin["state"], [
+                tuple(event[5:]) for event in events if event[2:4] == (key, pin["blocker"])
+            ]) for pin in pins if pin["ticket_id"] == key
+        }
+
+
+class PairedConsumer(lifecycle.PinnedConsumer):
+    def __init__(self, tmp_path, *others, reviewed=False, fed=("TEAM-10",), **pins):
+        self.intake = intake = PairedIntake(tmp_path, lifecycle.consumer("TEAM-10", "TEAM-7", "TEAM-9"), *others)
+        self.feeder = intake.feeder(intake.gated_pins(**pins))
+        assert [ref.ticket_id for ref in self.feeder.feed_once().fed] == list(fed)
+        self.actions = lifecycle.FakeReviewActions()
+        self.dispatcher = Dispatcher(
+            intake.db, intake.queue, log=intake.logs.append,
+            trusted_logins={**lifecycle.TRUSTED_LOGINS, "linear": {"linear:max-linear-id": {"grok-bot"}}},
+            review_actions=self.actions, grok_delivery=lifecycle.FakeGrokDelivery(), feeder=self.feeder,
+        )
+        self.factory = replace(lifecycle.factory_config(ship="handoff"), hold=None, base_branch="dev")
+        self.approve = lifecycle.comment(
+            "approve-1", lifecycle.VERDICT.format(round=1, head=lifecycle.CONSUMER_HEAD, verdict="APPROVE", risk="high"),
+            author="codex-login", created_at=NOW + 20,
+        )
+        for key in fed:
+            self.dispatcher.process(self.ticket_of(key, *(
+                replace(post, author=f"linear:{post.author}") for post in intake.linear.posted[f"uuid-{key}"]
+            )))
+        self.upstream = self.upstream_writes()
+        if reviewed:
+            self.build_and_review()
+
+    def ticket_of(self, key, *comments):
+        branch = lifecycle.consumer(key).branch
+        number = next(number for (_, number), pull in self.intake.github.pulls.items() if pull["head"] == branch)
+        return replace(self.ticket(*comments), ticket_id=key, pr_number=str(number), git_branch_name=branch)
+
+    def gate_of(self, key):
+        return self.dispatcher.holds.gate(self.ticket_of(key, self.approve), self.approve, lifecycle.CONSUMER_HEAD)
+
+    def claimed(self):
+        job = self.intake.queue.claim("claude")
+        return job and job.request.ticket_id
+
+
+def both(state, *events):
+    return {blocker: (state, list(events)) for blocker in ("TEAM-7", "TEAM-9")}
+
+
+def objected(proof):
+    (review,) = proof.reviews.reviews
+    objection = replace(review, reviewer="human", state="CHANGES_REQUESTED")
+    return replace(proof, reviews=replace(proof.reviews, reviews=(review, objection)))
+
+
+def inherited(proof):
+    (review,) = proof.reviews.reviews
+    return replace(proof, reviews=replace(proof.reviews, reviews=(replace(review, head_sha=PR.head_sha),)))
+
+
+FED, REFRESHED = ("intake", "fresh", None), ("recheck", "refreshed", None)
+PIN_CHANGES = [
+    *(pytest.param({"changes": {side: change}}, id=f"{name}-{label}") for name, side in (("a", A), ("b", LINEAR_B))
+      for label, change in (
+          ("head", lifecycle.moved(head_sha=lifecycle.OTHER)), ("base-sha", lifecycle.moved(base_sha=lifecycle.OTHER)),
+          ("base-ref", lifecycle.moved(base_ref="release")), ("approval", lifecycle.without_approval),
+          ("objection", objected), ("check", lifecycle.failed_ci), ("artifact", lifecycle.reapproved_artifact),
+          ("unreadable", lifecycle.unreadable),
+      )),
+    pytest.param({"changes": {LINEAR_B: inherited}}, id="b-inherits-a"),
+    pytest.param({"diff": replace(DIFF, files=PREPARED.files)}, id="b-diff"),
+    pytest.param({"diff": None}, id="b-diff-unread"),
+]
+
+
+@pytest.mark.parametrize("change", PIN_CHANGES)
+def test_ac3_pin_stages_fail_closed_on_either_side_change(tmp_path, change):
+    def apply(intake):
+        for name, value in change.items():
+            setattr(intake, name, value)
+
+    intake = PairedIntake(tmp_path / "intake", lifecycle.consumer("TEAM-10", "TEAM-7", "TEAM-9"))
+    apply(intake)
+    assert intake.poll(intake.gated_pins()) == []
+    assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7, TEAM-9")
+    assert intake.pins() == ([], []) and intake.linear.posted == {}
+
+    stale = "stale", STALE_READ
+    queued = PairedConsumer(tmp_path / "queued")
+    assert queued.intake.history() == both("fresh", FED)
+    apply(queued.intake)
+    queued.poll()
+    assert queued.claimed() is None
+    assert queued.intake.history() == both("stale", FED, ("recheck", *stale))
+
+    running = PairedConsumer(tmp_path / "running")
+    running.poll()
+    assert running.claimed() == "TEAM-10"
+    apply(running.intake)
+    running.poll()
+    assert running.gate() == running.gate() == lifecycle.REFUSED
+    assert running.intake.history() == both("stale", FED, REFRESHED, ("recheck", *stale), ("handoff", *stale))
+
+    reviewed = PairedConsumer(tmp_path / "reviewed", reviewed=True)
+    apply(reviewed.intake)
+    reviewed.assert_refused()
+    assert reviewed.intake.history() == both("stale", FED, ("handoff", *stale))
+
+    for seen in (intake, queued.intake, running.intake, reviewed.intake):
+        text = "\n".join([*seen.logs, seen.published()])
+        assert "CorrectionRefused: correction-" in text
+        assert not any(secret in text for secret in (*SECRETS, "provider down"))
+
+
+def test_ac3_unchanged_pair_stays_fresh_through_every_stage(tmp_path):
+    run = PairedConsumer(tmp_path, reviewed=True)
+    run.poll()
+    run.process(run.approve)
+    assert (run.handled(), run.actions.handoffs) == ("handed-off", [lifecycle.CONSUMER_HEAD])
+    assert run.intake.history() == both("fresh", FED, REFRESHED)
+
+
+def test_ac3_change_between_the_two_rechecks_refuses_the_claim(tmp_path):
+    run = PairedConsumer(tmp_path)
+    run.intake.changes = {A: lifecycle.failed_ci}
+    run.intake.reads_before_changes = len(run.intake.reads) + 2
+    run.poll()
+    assert sorted(state for state, _ in run.intake.history().values()) == ["fresh", "stale"]
+    assert run.claimed() is None
+    run.poll()
+    assert {state for state, _ in run.intake.history().values()} == {"stale"}
+    assert run.claimed() is None
+
+
+def test_ac3_restart_requires_new_decision(tmp_path):
+    run = PairedConsumer(tmp_path)
+    intake = run.intake
+    intake.changes = {LINEAR_B: lifecycle.approved_at(MOVED)}
+    intake.now[0] += lifecycle.POLICY.max_read_age_seconds + 1
+    restarted = intake.queue = SQLiteJobQueue(intake.db, clock=lambda: intake.now[0])
+    assert run.claimed() is None
+
+    def polled(*args, **kwargs):
+        run.feeder = intake.feeder(intake.gated_pins(*args, **kwargs))
+        run.poll()
+
+    def stamp(blocker, number, head, digest):
+        at = intake.now[0]
+        with restarted.connect() as db:
+            stamp_pin(db, VerifiedPin(
+                "org/repo", "TEAM-10", blocker, "TEAM-10", "org/repo", number, head, PR.base_sha, digest,
+                at, at, at + lifecycle.POLICY.max_read_age_seconds,
+            ), at=at)
+
+    polled()
+    refused = both("stale", FED, ("recheck", "stale", STALE_READ))
+
+    def assert_still_refused():
+        with restarted.connect() as db:
+            assert not any(refresh_pin(
+                db, "org/repo", "TEAM-10", blocker, checked_at=intake.now[0], fresh_until=intake.now[0] + 300,
+            ) for blocker in refused)
+        assert intake.history() == refused and run.claimed() is None
+
+    assert_still_refused()
+    changed, intake.changes = intake.changes, {}
+    polled()
+    assert_still_refused()
+
+    intake.changes, intake.diff = changed, replace(DIFF, head_sha=MOVED)
+    current = {
+        "policies": PIN_POLICIES | {(TEN, LINEAR_B): replace(PIN_B, expected_source_sha=MOVED)},
+        "pairings": [replace(PIN_PAIR, correction_head_sha=MOVED)],
+    }
+    polled(**current)
+    assert_still_refused()
+
+    stamp("TEAM-7", 42, PR.head_sha, lifecycle.DIGEST)
+    polled(**current)
+    assert intake.history() == {**refused, "TEAM-7": ("fresh", [*refused["TEAM-7"][1], FED, REFRESHED])}
+    assert run.claimed() is None
+
+    stamp("TEAM-9", 77, MOVED, DIGEST)
+    polled(**current)
+    assert intake.history() == {
+        "TEAM-7": ("fresh", [*refused["TEAM-7"][1], FED, REFRESHED, REFRESHED]),
+        "TEAM-9": ("fresh", [*refused["TEAM-9"][1], FED, REFRESHED]),
+    }
+    assert run.claimed() == "TEAM-10"
+
+
+def test_ac3_two_consumers_duplicate_signals_unrelated_blocker(tmp_path):
+    paired = TEN, ELEVEN, TWELVE
+    pins = {
+        "policies": {(ref, blocker): policy for ref in paired for (_, blocker), policy in PIN_POLICIES.items()}
+        | {(ORDINARY_TEN, A): lifecycle.POLICY},
+        "pairings": [PIN_PAIR, PIN_PAIR, *(replace(PIN_PAIR, consumer=ref) for ref in (ELEVEN, TWELVE))],
+    }
+    others = [
+        lifecycle.consumer("TEAM-11", "TEAM-7", "TEAM-9"), lifecycle.consumer("TEAM-12", "TEAM-7", "TEAM-9", "TEAM-8"),
+        lifecycle.consumer("TEAM-13", "TEAM-7"),
+    ]
+    off = PairedConsumer(tmp_path / "off", *others, fed=["TEAM-13"], enabled=False, **pins)
+    assert off.intake.reads == [(ORDINARY_TEN, A)]
+    assert off.intake.state("TEAM-10") == ("waiting-blocked", "waiting on TEAM-7, TEAM-9")
+
+    run = PairedConsumer(tmp_path / "on", *others, fed=["TEAM-10", "TEAM-11", "TEAM-13"], **pins)
+    intake = run.intake
+    run.poll()
+    run.poll()
+    fresh = both("fresh", FED, REFRESHED, REFRESHED)
+    assert intake.history("TEAM-10") == intake.history("TEAM-11") == fresh
+    assert intake.history("TEAM-12") == {}
+    assert intake.state("TEAM-12") == ("waiting-blocked", "waiting on TEAM-8")
+
+    intake.changes = {LINEAR_B: lifecycle.moved(head_sha=lifecycle.OTHER)}
+    run.poll()
+    run.poll()
+    assert [run.claimed(), run.claimed()] == ["TEAM-13", None]
+    for key in ("TEAM-10", "TEAM-11"):
+        assert [run.gate_of(key), run.gate_of(key)] == [lifecycle.REFUSED] * 2
+        assert intake.history(key) == both(
+            "stale", FED, REFRESHED, REFRESHED, ("recheck", "stale", STALE_READ), ("handoff", "stale", STALE_READ),
+        )
+    assert intake.history("TEAM-13") == {"TEAM-7": ("fresh", [FED, *[REFRESHED] * 4])}
+    assert intake.history("TEAM-12") == {}
+
+    intake.changes = {}
+    intake.linear.issues[2] = replace(others[1], blocked_by=(
+        ("TEAM-7", "started"), ("TEAM-9", "started"), ("TEAM-8", "completed"),
+    ))
+    assert [ref.ticket_id for ref in run.feeder.feed_once().fed] == ["TEAM-12"]
+    assert intake.history("TEAM-12") == both("fresh", FED)
+    assert intake.history("TEAM-10")["TEAM-9"][0] == "stale"
+
+
+def reader(*, policies=POLICIES, evidence=EVIDENCE, pairings=(PAIR,), reads=None, **kwargs):
+    def read(edge, policy):
+        if reads is not None:
+            reads.append(edge)
+        return evidence[edge]
+
+    kwargs = {"native": GATED, "clock": lambda: NOW, "correction_diffs": DIFFS, "enabled": True, **kwargs}
+    return correction_pins(VerifiedPins(policies, read), pairings, **kwargs)
+
+
+def raising(*args):
+    raise RuntimeError("secret-operator")
+
+
+def test_ac3_reader_returns_each_edges_own_evidence_from_mappings_or_callables():
+    policies, native, diffs = dict(POLICIES), dict(GATED), dict(DIFFS)
+    for given in ({"native": native, "correction_diffs": diffs}, {"native": lambda: GATED, "correction_diffs": DIFFS.get}):
+        pins = reader(policies=policies, **given)
+        policies.clear(), native.clear(), diffs.clear()
+        assert isinstance(pins, VerifiedPins) and pins.policies == POLICIES
+        assert {edge: pins.read_evidence(edge, policy) for edge, policy in POLICIES.items()} == EVIDENCE
+        policies.update(POLICIES)
+
+
+@pytest.mark.parametrize("reason,change", [
+    ("correction-disabled", {"enabled": 1}),
+    ("correction-unpaired", {"native": raising}), ("correction-unpaired", {"native": lambda: None}),
+    ("correction-unpaired", {"pairings": (), "known_corrections": [B]}),
+    ("correction-unpaired", {"native": ORDINARY, "pairings": (), "known_corrections": [B]}),
+    ("correction-blocker-missing", {"native": ORDINARY}),
+    ("correction-unauthorized", {"pairings": [replace(PAIR, authorized=False)]}),
+    ("correction-conflict", {"pairings": [PAIR, pair(C2, correction_pr=78)]}),
+])
+def test_ac3_reader_refuses_a_bad_relationship_before_any_read(reason, change):
+    reads = []
+    pins = reader(reads=reads, **change)
+    for blocker in (A, B):
+        with pytest.raises(CorrectionRefused, match=f"^{reason}$"):
+            pins.read_evidence((C, blocker), POLICIES[C, blocker])
+    assert reads == []
+
+
+@pytest.mark.parametrize("reason,change", [
+    ("correction-stale", {"clock": lambda: float("nan")}), ("correction-stale", {"clock": lambda: True}),
+    ("correction-stale", {"correction_diffs": lambda ref: replace(DIFF, head_sha=MOVED)}),
+    ("correction-unverified", {"correction_diffs": raising}), ("correction-unverified", {"correction_diffs": {}}),
+    ("correction-stale", {"clock": lambda: NOW + 301}),
+    ("correction-unverified", {"evidence": without((C, A))}), ("correction-unverified", {"evidence": without((C, B))}),
+    ("correction-unverified", {"evidence": EVIDENCE | {(C, A): None}}),
+    ("correction-unverified", {"policies": {(C, B): POLICY_B}}),
+    ("correction-inherited-approval", {"evidence": REPLAYED | {(C, B): replace(
+        GOOD_B, reviews=replace(GOOD_B.reviews, reviews=(EARLIER,)),
+    )}}),
+])
+def test_ac3_reader_refuses_both_edges_without_current_proof_of_each(reason, change):
+    pins = reader(**change)
+    for blocker in (A, B):
+        with pytest.raises(CorrectionRefused, match=f"^{reason}$"):
+            pins.read_evidence((C, blocker), POLICIES[C, blocker])
+    assert pins.read_evidence((D, A), POLICY) is GOOD
+
+
+def test_ac3_reader_refuses_a_policy_it_was_not_given():
+    with pytest.raises(CorrectionRefused, match="^correction-unverified$"):
+        reader().read_evidence((C, A), replace(POLICY, max_read_age_seconds=10**6))
+
+
+def test_ac3_reader_covers_other_spellings_and_trackers_of_a_paired_consumer():
+    respelled_c = replace(C, repo="Org/Repo")
+    pins = reader(
+        policies={(respelled_c, blocker): POLICIES[C, blocker] for blocker in (A, B)},
+        evidence={(respelled_c, blocker): EVIDENCE[C, blocker] for blocker in (A, B)},
+        native={respelled_c: GATED[C]},
+    )
+    assert pins.read_evidence((respelled_c, B), POLICY_B) == GOOD_B
+    twin = replace(C, tracker="linear")
+    pins = reader(policies=POLICIES | {(twin, A): POLICY}, evidence=EVIDENCE | {(twin, A): GOOD})
+    with pytest.raises(CorrectionRefused, match="^correction-unpaired$"):
+        pins.read_evidence((twin, A), POLICY)
+
+
+def test_ac3_reader_holds_the_pair_apart_from_another_enrolled_blocker():
+    policies = POLICIES | {(C, F): replace(POLICY, dependency=F)}
+    pins = reader(policies=policies, native=GATED | blocked(C, A, B, F))
+    assert pins.read_evidence((C, A), POLICY) == GOOD
+    with pytest.raises(CorrectionRefused, match="^correction-unverified$"):
+        pins.read_evidence((C, F), policies[C, F])
+
+
+@pytest.mark.parametrize("change", [
+    {"native": None}, {"clock": NOW}, {"correction_diffs": None}, {"pairings": None}, {"pairings": [None]},
+    {"policies": None},
+])
+def test_ac3_reader_refuses_an_unusable_input_when_made(change):
+    with pytest.raises(CorrectionRefused, match="^correction-unpaired$"):
+        reader(**change)
+
+
 def test_correction_gate_not_wired_live():
     root = Path(__file__).resolve().parents[1]
     files = [*(root / "lib").rglob("*.py"), *(path for path in (root / "bin").rglob("*") if path.is_file())]
     mentions = {
         path.relative_to(root).as_posix() for path in files
-        if any(name in path.read_text(errors="ignore") for name in ("correction_gate", "check_relationships"))
+        if any(name in path.read_text(errors="ignore") for name in (
+            "correction_gate", "check_relationships", "correction_pins",
+        ))
     }
     assert mentions == {"lib/correction_gate.py"}
