@@ -1975,7 +1975,7 @@ class PlanCoordinator:
         plan_text: str,
         generation: int,
     ) -> bool:
-        from lib.dispatch.retry import _predates_stop
+        from lib.dispatch.retry import predates_stop
 
         if self.size_approval_refused(connection, ticket, approval.id):
             return True
@@ -1997,7 +1997,7 @@ class PlanCoordinator:
         if not changed:
             stopped_at = float(stops[-1]["created_at"])
             # GitHub times are whole seconds, so one in the stop's own second may be from before it.
-            if approval.created_at <= stopped_at or _predates_stop(connection, key, approval, stopped_at):
+            if approval.created_at <= stopped_at or predates_stop(connection, key, approval, stopped_at):
                 changed = "the approval predates this stop"
         if not changed:
             return False
