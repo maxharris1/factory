@@ -1380,6 +1380,167 @@ def _low_risk_path(path: str, hold_paths: Collection[str]) -> bool:
     return not matches_at_or_under(hold_paths, f"{path}/")
 
 
+_GLOB_WILDCARDS = ("**/", "**", "*", "?")
+_GLOB_REPEATS = frozenset({"**/", "**", "*"})
+_TOUCH_WILDCARDS = frozenset({"*", "?"})
+_OTHER_CHAR = ""
+_MAX_CONTAINMENT_STATES = 10_000
+
+
+def _glob_tokens(pattern: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    index = 0
+    while index < len(pattern):
+        token = next((wild for wild in _GLOB_WILDCARDS if pattern.startswith(wild, index)), pattern[index])
+        tokens.append(token)
+        index += len(token)
+    return tuple(tokens)
+
+
+def _pattern_globs(pattern: str) -> tuple[tuple[str, ...], ...]:
+    if pattern.endswith("/"):
+        directory = pattern[:-1]
+        return (_glob_tokens(directory), _glob_tokens(f"{directory}/**"))
+    return (_glob_tokens(pattern),)
+
+
+def _skip_glob_repeats(tokens: tuple[str, ...], states: set[tuple[int, bool]]) -> set[tuple[int, bool]]:
+    pending = list(states)
+    while pending:
+        index, in_segment = pending.pop()
+        if not in_segment and index < len(tokens) and tokens[index] in _GLOB_REPEATS:
+            skipped = (index + 1, False)
+            if skipped not in states:
+                states.add(skipped)
+                pending.append(skipped)
+    return states
+
+
+def _step_glob_state(tokens: tuple[str, ...], state: tuple[int, bool], char: str) -> tuple[tuple[int, bool], ...]:
+    index, in_segment = state
+    if in_segment:
+        return ((index, char != "/"),)
+    if index == len(tokens):
+        return ()
+    token = tokens[index]
+    if token == "**" or (token == "*" and char != "/"):
+        return ((index, False),)
+    if token == "**/" and char != "/":
+        return ((index, True),)
+    if (token == "?" and char != "/") or token == char:
+        return ((index + 1, False),)
+    return ()
+
+
+def _step_glob_nfa(
+    globs: tuple[tuple[str, ...], ...],
+    states: frozenset[tuple[int, int, bool]],
+    char: str,
+) -> frozenset[tuple[int, int, bool]]:
+    by_glob: dict[int, set[tuple[int, bool]]] = {}
+    for glob_index, token_index, in_segment in states:
+        stepped = _step_glob_state(globs[glob_index], (token_index, in_segment), char)
+        if stepped:
+            by_glob.setdefault(glob_index, set()).update(stepped)
+    return frozenset(
+        (glob_index, token_index, in_segment)
+        for glob_index, glob_states in by_glob.items()
+        for token_index, in_segment in _skip_glob_repeats(globs[glob_index], glob_states)
+    )
+
+
+def _is_valid_literal_path(path: str) -> bool:
+    return (
+        bool(path)
+        and not path.startswith("/")
+        and not path.endswith("/")
+        and "//" not in path
+        and not (_TOUCH_WILDCARDS & set(path))
+    )
+
+
+def _globs_contained(
+    child_globs: tuple[tuple[str, ...], ...],
+    parent_globs: tuple[tuple[str, ...], ...],
+) -> bool:
+    literals = {
+        token
+        for tokens in (*child_globs, *parent_globs)
+        for token in tokens
+        if token not in _GLOB_WILDCARDS
+    }
+    alphabet = ("/", _OTHER_CHAR, *sorted(literals - {"/"}))
+
+    parent_start = frozenset(
+        (glob_index, token_index, in_segment)
+        for glob_index, tokens in enumerate(parent_globs)
+        for token_index, in_segment in _skip_glob_repeats(tokens, {(0, False)})
+    )
+    child_starts = [
+        (glob_index, token_index, in_segment)
+        for glob_index, tokens in enumerate(child_globs)
+        for token_index, in_segment in _skip_glob_repeats(tokens, {(0, False)})
+    ]
+
+    # path_state restricts witnesses to repo-relative paths ([^/]+(?:/[^/]+)*):
+    # 0 = start, 1 = inside segment (accepting), 2 = after '/'.
+    visited: set[tuple[tuple[int, int, bool], frozenset[tuple[int, int, bool]], int]] = {
+        (child_state, parent_start, 0) for child_state in child_starts
+    }
+    if len(visited) > _MAX_CONTAINMENT_STATES:
+        return False
+    queue = list(visited)
+    matched_valid_path = False
+
+    while queue:
+        child_state, parent_states, path_state = queue.pop()
+        glob_index, token_index, in_segment = child_state
+        if path_state == 1 and not in_segment and token_index == len(child_globs[glob_index]):
+            matched_valid_path = True
+            if not any(
+                not p_in_seg and p_idx == len(parent_globs[p_glob])
+                for p_glob, p_idx, p_in_seg in parent_states
+            ):
+                return False
+
+        for char in alphabet:
+            if char == "/":
+                if path_state != 1:
+                    continue
+                next_path_state = 2
+            else:
+                next_path_state = 1
+
+            stepped = _step_glob_state(child_globs[glob_index], (token_index, in_segment), char)
+            if not stepped:
+                continue
+            next_child_states = _skip_glob_repeats(child_globs[glob_index], set(stepped))
+            next_parent_states = _step_glob_nfa(parent_globs, parent_states, char)
+            for next_idx, next_in_seg in next_child_states:
+                item = ((glob_index, next_idx, next_in_seg), next_parent_states, next_path_state)
+                if item not in visited:
+                    if len(visited) >= _MAX_CONTAINMENT_STATES:
+                        return False
+                    visited.add(item)
+                    queue.append(item)
+
+    return matched_valid_path
+
+
+def _touch_within_parent(child: str, parent_touches: tuple[str, ...]) -> bool:
+    if child in parent_touches:
+        return True
+    if _is_valid_literal_path(child):
+        return path_matches(parent_touches, child)
+    child_globs = _pattern_globs(child)
+    if len(parent_touches) > 1 and any(
+        _globs_contained(child_globs, _pattern_globs(parent)) for parent in parent_touches
+    ):
+        return True
+    parent_globs = tuple(glob for pattern in parent_touches for glob in _pattern_globs(pattern))
+    return _globs_contained(child_globs, parent_globs)
+
+
 def _narrow_touches(
     part_touches: tuple[str, ...] | None, parent_touches: tuple[str, ...]
 ) -> tuple[tuple[str, ...], bool]:
@@ -1387,7 +1548,7 @@ def _narrow_touches(
         return parent_touches, True
     if not parent_touches:
         return tuple(sorted(set(part_touches))), True
-    narrowed = tuple(sorted({path for path in part_touches if path_matches(parent_touches, path)}))
+    narrowed = tuple(sorted({path for path in part_touches if _touch_within_parent(path, parent_touches)}))
     return (narrowed, True) if narrowed else ((), False)
 
 

@@ -3204,6 +3204,137 @@ def test_build_linear_child_specs_narrows_touches():
         ("touches-outside-parent", "part-1", "touches")
     ]
 
+    broad_parent = replace(base_constraints, touches=("docs/*/index.md",))
+    broad_child = _build_part(1, touches=("docs/**/index.md",))
+    children, defects = build_linear_child_specs(source, plan, target, (broad_child,), broad_parent)
+    assert children == ()
+    assert [(defect.code, defect.part_id, defect.field) for defect in defects] == [
+        ("touches-outside-parent", "part-1", "touches")
+    ]
+
+    mixed_child = _build_part(1, touches=("docs/**/index.md", "docs/guide/index.md"))
+    children, defects = build_linear_child_specs(source, plan, target, (mixed_child,), broad_parent)
+    assert defects == ()
+    assert children[0].touches == ("docs/guide/index.md",)
+    _assert_clean_bodies(children)
+
+    nested_source = replace(source, description=children[0].body)
+    nested_parent = parent_constraints(nested_source, target)
+    nested_children, nested_defects = build_linear_child_specs(
+        nested_source, plan, target, (_build_part(1, touches=("docs/guide/deep/index.md",)),), nested_parent
+    )
+    assert nested_children == ()
+    assert [(defect.code, defect.part_id, defect.field) for defect in nested_defects] == [
+        ("touches-outside-parent", "part-1", "touches")
+    ]
+
+
+@pytest.mark.parametrize(
+    "parent_touches, child_touch, allowed",
+    [
+        (("docs/*/index.md",), "docs/**/index.md", False),
+        (("docs/**/index.md",), "docs/*/index.md", True),
+        (("docs/*/index.md",), "docs/guide/index.md", True),
+        (("docs/*/index.md",), "docs/?/index.md", True),
+        (("docs/?/index.md",), "docs/*/index.md", False),
+        (("docs/*.md",), "docs/a*.md", True),
+        (("docs/a*.md",), "docs/*.md", False),
+        (("docs/*.md",), "docs/**.md", False),
+        (("docs/*",), "docs/**", False),
+        (("docs/**",), "docs/*", True),
+        (("docs/foo",), "docs/foo/", False),
+        (("docs/foo/",), "docs/foo", True),
+        (("docs/*",), "docs/sub/", False),
+        (("docs/",), "docs/sub/", True),
+        (("docs/**",), "docs/sub/", True),
+        (("docs/",), "docs/**", True),
+        (("docs/**",), "docs/", False),
+        (("docs", "docs/**"), "docs/", True),
+        (("docs/*", "docs/*/**"), "docs/**", True),
+        (("a/*/**",), "a/**/b", False),
+        (("a/b", "a/*/**/b"), "a/**/b", True),
+        (("docs/a.md", "docs/b.md"), "docs/?.md", False),
+        (("docs/*/index.md",), "docs//index.md", False),
+        (("docs/[a].md",), "docs/a.md", False),
+        (("docs/[a].md",), "docs/[a].md", True),
+    ],
+    ids=[
+        "globstar-broader-than-star",
+        "star-within-globstar",
+        "literal-within-star",
+        "qmark-within-star",
+        "star-broader-than-qmark",
+        "prefix-star-within-star",
+        "star-broader-than-prefix-star",
+        "double-star-ext-broader-than-star",
+        "globstar-broader-than-dir-star",
+        "dir-star-within-globstar",
+        "dir-broader-than-file",
+        "file-within-dir",
+        "subdir-broader-than-star",
+        "subdir-within-dir",
+        "subdir-within-globstar",
+        "globstar-within-dir",
+        "dir-broader-than-globstar",
+        "dir-within-file-and-globstar-union",
+        "globstar-within-star-and-nested-union",
+        "globstar-zero-segments-escapes-star-globstar",
+        "globstar-within-union-of-zero-and-more",
+        "qmark-broader-than-two-literals",
+        "malformed-double-slash-rejected",
+        "brackets-are-literal-mismatch",
+        "brackets-are-literal-match",
+    ],
+)
+def test_build_linear_child_specs_narrows_touches_pattern_containment(parent_touches, child_touch, allowed):
+    source = _make_issue_snapshot(identifier="LIN-42")
+    plan = _make_plan_snapshot()
+    target = _policy_target()
+    constraints = ParentConstraints(None, None, None, None, "low", touches=parent_touches)
+    part = _build_part(1, touches=(child_touch,))
+
+    children, defects = build_linear_child_specs(source, plan, target, (part,), constraints)
+
+    if allowed:
+        assert defects == ()
+        assert children[0].touches == (child_touch,)
+        _assert_clean_bodies(children)
+    else:
+        assert children == ()
+        assert [(defect.code, defect.part_id, defect.field) for defect in defects] == [
+            ("touches-outside-parent", "part-1", "touches")
+        ]
+
+
+def test_build_linear_child_specs_nested_split_preserves_parent_touches():
+    source = _make_issue_snapshot(identifier="LIN-42")
+    plan = _make_plan_snapshot()
+    target = _policy_target()
+    root_constraints = ParentConstraints(None, None, None, None, "low", touches=("docs/**/index.md",))
+
+    children, defects = build_linear_child_specs(
+        source, plan, target, (_build_part(1, touches=("docs/*/index.md",)),), root_constraints
+    )
+    assert defects == ()
+    assert children[0].touches == ("docs/*/index.md",)
+    _assert_clean_bodies(children)
+
+    child_source = replace(source, description=children[0].body)
+    child_constraints = parent_constraints(child_source, target)
+    ok_grand, ok_defects = build_linear_child_specs(
+        child_source, plan, target, (_build_part(1, touches=("docs/guide/index.md",)),), child_constraints
+    )
+    assert ok_defects == ()
+    assert ok_grand[0].touches == ("docs/guide/index.md",)
+
+    bad_grand, bad_defects = build_linear_child_specs(
+        child_source, plan, target, (_build_part(1, touches=("docs/guide/deep/index.md",)),), child_constraints
+    )
+    assert bad_grand == ()
+    assert [(defect.code, defect.part_id, defect.field) for defect in bad_defects] == [
+        ("touches-outside-parent", "part-1", "touches")
+    ]
+
 
 @pytest.mark.parametrize(
     "parent_risk, part_risk, parent_touches, part_touches, hold, expected",
