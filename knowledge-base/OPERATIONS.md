@@ -1251,8 +1251,13 @@ The [reusable job](../.github/workflows/crm-pr-verification.yml) accepts no
 inputs or secrets. A reviewed CRM caller pins its Factory commit. Only a
 synchronize event from the same repository on the enrolled settings PR can
 start a check. A builder push or host publication supplies the PR head.
-The [role brief](../lib/brief/crm_evidence.py) tells the builder how to report
-pending proof and the reviewer how to compare the results independently.
+A green check alone proves nothing, because the candidate controls its caller.
+The [role brief](../lib/brief/crm_evidence.py) credits hosted evidence only when
+the [provenance verifier](../lib/isolated_proof.py) prints `provenance=trusted`
+and `credit=yes` for the exact PR head. The reviewer collects the bundle from
+GitHub and never credits one the candidate or builder supplied. Both roles report
+scenario, regression and cleanup separately, and the builder marks unpublished
+proof pending. See the [scope and fault tests](../tests/test_crm_role_evidence.py).
 Keep the full QA report, review and any release holds separate.
 
 The caller's SHA identifies CRM, so the job checks the entire verifier tree
