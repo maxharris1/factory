@@ -335,3 +335,49 @@ class SplitDefect:
         _require_nonempty(self.message, "message")
         _optional_nonempty(self.part_id, "part_id")
         _optional_nonempty(self.field, "field")
+
+
+@dataclass(frozen=True)
+class LinearSplitPreviewResult:
+    ok: bool
+    proposal: LinearSplitProposal | None
+    defects: tuple[SplitDefect, ...]
+    coverage: CoverageReport | None
+    binding: SourceRevisionBinding
+    decision_state: str = DECISION_STATE
+
+    def __post_init__(self) -> None:
+        if type(self.ok) is not bool:
+            raise TypeError(f"ok must be a bool, got {type(self.ok).__name__}")
+        if not isinstance(self.binding, SourceRevisionBinding):
+            raise TypeError(f"binding must be a SourceRevisionBinding, got {type(self.binding).__name__}")
+        if self.coverage is not None and not isinstance(self.coverage, CoverageReport):
+            raise TypeError(f"coverage must be a CoverageReport or None, got {type(self.coverage).__name__}")
+        if self.proposal is not None and not isinstance(self.proposal, LinearSplitProposal):
+            raise TypeError(f"proposal must be a LinearSplitProposal or None, got {type(self.proposal).__name__}")
+        object.__setattr__(self, "defects", _freeze_items(self.defects, "defects", SplitDefect))
+        if _require_str(self.decision_state, "decision_state") != DECISION_STATE:
+            raise ValueError(f"decision_state must be {DECISION_STATE!r}, got {self.decision_state!r}")
+        if self.ok:
+            if self.proposal is None:
+                raise ValueError("proposal must be set when ok is True")
+            if self.defects:
+                raise ValueError("defects must be empty when ok is True")
+            if self.binding != self.proposal.binding:
+                raise ValueError("binding must equal proposal.binding when ok is True")
+            if self.coverage != self.proposal.coverage:
+                raise ValueError("coverage must equal proposal.coverage when ok is True")
+            if not self.proposal.coverage.ok:
+                raise ValueError("coverage must pass when ok is True")
+        else:
+            if self.proposal is not None:
+                raise ValueError("proposal must be None when ok is False")
+            if not self.defects:
+                raise ValueError("defects must not be empty when ok is False")
+
+    def to_dict(self) -> dict[str, Any]:
+        raw = asdict(self)
+        raw["proposal"] = None if self.proposal is None else self.proposal.to_dict()
+        if self.coverage is not None:
+            raw["coverage"]["ok"] = self.coverage.ok
+        return _to_jsonable(raw)
