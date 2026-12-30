@@ -1,5 +1,8 @@
 import ast
+import copy
 import hashlib
+import socket
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import get_args
@@ -7,7 +10,7 @@ from typing import get_args
 import pytest
 
 from lib import verified_dependency
-from lib.feeder_gates import Ref
+from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, Wait, blocker_waits
 from lib.verified_dependency import (
     REASON_CODES,
     CheckSnapshot,
@@ -23,6 +26,7 @@ from lib.verified_dependency import (
     VerifiedDependencyEvidence,
     VerifiedDependencyPolicy,
     VerifiedDependencyResult,
+    evaluate_blocker_waits,
     evaluate_verified_dependency,
     verify_review_target,
 )
@@ -40,6 +44,8 @@ POLICY = VerifiedDependencyPolicy(
     expected_pr_repo="org/repo",
     expected_pr_number=42,
     expected_base_ref="main",
+    expected_source_sha="a" * 40,
+    expected_base_sha="b" * 40,
     required_checks=("ci", "lint"),
     expected_artifact_id="contract-1",
 )
@@ -154,10 +160,11 @@ def test_ac1_module_is_pure():
     imports = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imports.update(node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom))
     assert imports <= {
-        "__future__", "re", "dataclasses", "hashlib", "hmac", "math", "typing", "lib.feeder_gates", "lib.redact",
+        "__future__", "collections.abc", "re", "dataclasses", "hashlib", "hmac", "math", "typing", "lib.feeder_gates", "lib.redact",
     }
 
 
+MOVED = "c" * 40
 REVIEW_PR = replace(PR, author="author", writers=frozenset({"writer"}), writer_families=frozenset({"build-family"}))
 APPROVAL = ReviewRecord("reviewer", "APPROVED", PR.head_sha, PR.base_sha, NOW - 15, "review-family", trusted=True)
 BLOCK = replace(APPROVAL, state="CHANGES_REQUESTED", reviewer="other", submitted_at=NOW - 30)
@@ -186,6 +193,8 @@ def with_artifact(**changes):
     (APPROVAL,),
     (APPROVAL, replace(BLOCK, reviewer="Reviewer")),
     (BLOCK, DISMISSAL, APPROVAL),
+    (APPROVAL, BLOCK, replace(DISMISSAL, state="APPROVED")),
+    (APPROVAL, BLOCK, replace(DISMISSAL, trusted=False, submitted_at=NOW - 20), DISMISSAL),
     (replace(APPROVAL, reviewer="author"), APPROVAL),
     (APPROVAL, replace(DISMISSAL, reviewer="reviewer", state="COMMENTED")),
 ])
@@ -271,6 +280,18 @@ REVIEW_REJECTIONS = [
     ("changes-requested", evidence(APPROVAL, replace(BLOCK, head_sha="c" * 40))),
     ("changes-requested", evidence(APPROVAL, replace(BLOCK, trusted=False))),
     ("changes-requested", evidence(APPROVAL, BLOCK, replace(DISMISSAL, state="COMMENTED"))),
+    *(
+        ("changes-requested", evidence(APPROVAL, BLOCK, replace(DISMISSAL, **changes)))
+        for changes in (
+            {"trusted": False},
+            {"head_sha": MOVED},
+            {"base_sha": MOVED},
+            {"state": "APPROVED", "trusted": False},
+            {"state": "APPROVED", "head_sha": MOVED},
+            {"state": "APPROVED", "base_sha": MOVED},
+        )
+    ),
+    ("changes-requested", evidence(replace(DISMISSAL, trusted=False), BLOCK, APPROVAL)),
     ("changes-requested", evidence(replace(TIED_BLOCK, submitted_at=NOW - 11), APPROVAL)),
     ("changes-requested", evidence(APPROVAL, TIED_BLOCK)),
     ("changes-requested", evidence(TIED_BLOCK, APPROVAL)),
@@ -299,7 +320,6 @@ REVIEW_REJECTIONS = [
     *((reason, evidence(APPROVAL, read=read, pr=replace(REVIEW_PR, updated_at=None))) for reason, read in BAD_READS),
 ]
 
-MOVED = "c" * 40
 EVIDENCE_REJECTIONS = [
     ("missing-required-check", with_checks(CI)),
     ("missing-required-check", with_checks(replace(CI, name="CI"), LINT)),
@@ -366,3 +386,140 @@ def test_ac2_private_reason_is_redacted():
     ):
         result = evaluate_verified_dependency(POLICY, snapshot, now=NOW)
         assert result.private_reason and all(word not in result.private_reason for word in error.split())
+
+
+BLOCKER = POLICY.dependency
+FIVE, SIX = Ref("github", "org/repo", "5"), Ref("github", "org/repo", "6")
+PAIR = (FIVE, BLOCKER)
+GATED = {FIVE: GateLines(blocked_by=frozenset({BLOCKER}))}
+OPEN = {BLOCKER: RefStatus(Progress.OPEN)}
+GOOD = evidence(APPROVAL)
+BOUNDARY_REJECTIONS = [
+    *((reason, policy, replace(GOOD, tracker=tracker, pull_request=pr)) for reason, policy, tracker, pr in REJECTIONS),
+    *((reason, POLICY, snapshot) for reason, snapshot in REVIEW_REJECTIONS + EVIDENCE_REJECTIONS),
+    ("provider-unavailable", POLICY, None),
+]
+
+
+@pytest.mark.parametrize("reason,policy,snapshot", BOUNDARY_REJECTIONS)
+def test_ac3_boundary_keeps_default_wait(reason, policy, snapshot):
+    items = {} if snapshot is None else {PAIR: snapshot}
+    waits, results = evaluate_blocker_waits(GATED, OPEN, {PAIR: policy}, items, now=NOW)
+    assert waits == blocker_waits(GATED, OPEN) == {FIVE: Wait("waiting on TEAM-7", None, (BLOCKER,))}
+    assert not results[PAIR].satisfied and results[PAIR].reason_code == reason
+    assert results[PAIR].private_reason and results[PAIR].private_reason not in waits[FIVE].reason
+
+
+@pytest.mark.parametrize("field,moved", [("expected_source_sha", "moved-head"), ("expected_base_sha", "moved-base")])
+def test_ac3_pinned_shas_required(field, moved):
+    unpinned = replace(POLICY, **{field: None})
+    assert verify_review_target(unpinned, TRACKER, REVIEW_PR, now=NOW).satisfied
+    assert evaluate_verified_dependency(unpinned, GOOD, now=NOW).reason_code == "incomplete-policy"
+    for pin in (getattr(POLICY, field)[:7], getattr(POLICY, field).upper(), ""):
+        result = evaluate_verified_dependency(replace(POLICY, **{field: pin}), GOOD, now=NOW)
+        assert not result.satisfied and result.reason_code == moved
+
+
+def test_ac3_clears_only_its_own_pair():
+    gated = {**GATED, SIX: GATED[FIVE]}
+    waits, results = evaluate_blocker_waits(gated, OPEN, {PAIR: POLICY}, {PAIR: GOOD}, now=NOW)
+    assert waits == {SIX: Wait("waiting on TEAM-7", None, (BLOCKER,))}
+    assert results.keys() == {PAIR} and results[PAIR].satisfied
+
+    policies = {PAIR: POLICY, (SIX, BLOCKER): POLICY}
+    waits, results = evaluate_blocker_waits(gated, OPEN, policies, {PAIR: GOOD}, now=NOW)
+    assert waits.keys() == {SIX} and results[(SIX, BLOCKER)].reason_code == "provider-unavailable"
+
+    second = Ref("linear", "org/repo", "TEAM-8")
+    gated = {FIVE: GateLines(blocked_by=frozenset({BLOCKER, second}))}
+    statuses = {**OPEN, second: RefStatus(Progress.OPEN)}
+    waits, _ = evaluate_blocker_waits(gated, statuses, {PAIR: POLICY}, {PAIR: GOOD}, now=NOW)
+    assert waits == {FIVE: Wait("waiting on TEAM-8", None, (second,))}
+
+
+@pytest.mark.parametrize("policy,reason", [
+    (VerifiedDependencyPolicy(BLOCKER), "mode-not-selected"),
+    (replace(POLICY, authorized=False), "unauthorized-mode"),
+    (replace(POLICY, dependency=replace(BLOCKER, key="TEAM-8")), "incomplete-policy"),
+])
+def test_ac3_default_and_unauthorized_keep_merged_requirement(policy, reason):
+    default = blocker_waits(GATED, OPEN)
+    waits, results = evaluate_blocker_waits(GATED, OPEN, {PAIR: policy}, {PAIR: GOOD}, now=NOW)
+    assert waits == default and results[PAIR].reason_code == reason
+    assert blocker_waits(GATED, OPEN, verified_review_heads={}) == default
+    done = {BLOCKER: RefStatus(Progress.DONE)}
+    assert evaluate_blocker_waits(GATED, done, {PAIR: policy}, {}, now=NOW)[0] == {}
+
+
+def test_ac3_skips_pairs_that_are_not_edges():
+    policies = {(SIX, BLOCKER): POLICY, (FIVE, SIX): replace(POLICY, dependency=SIX)}
+    items = dict.fromkeys(policies, GOOD)
+    assert evaluate_blocker_waits(GATED, OPEN, policies, items, now=NOW) == (blocker_waits(GATED, OPEN), {})
+
+
+@pytest.mark.parametrize("statuses", [
+    {BLOCKER: RefStatus(Progress.UNFINISHED)}, {BLOCKER: RefStatus(Progress.MISSING)}, {},
+])
+def test_ac3_only_open_blockers_clear(statuses):
+    waits, results = evaluate_blocker_waits(GATED, statuses, {PAIR: POLICY}, {PAIR: GOOD}, now=NOW)
+    assert results[PAIR].satisfied
+    assert waits == blocker_waits(GATED, statuses) and waits.keys() == {FIVE}
+
+
+def test_ac3_discovery_result_does_not_clear():
+    discovered = verify_review_target(POLICY, TRACKER, REVIEW_PR, now=NOW)
+    verified = evaluate_verified_dependency(POLICY, GOOD, now=NOW)
+    assert discovered.satisfied and verified.satisfied
+    for result in (discovered, replace(verified, mode="merged"), replace(verified, satisfied=False)):
+        assert blocker_waits(GATED, OPEN, verified_review_heads={PAIR: result}) == blocker_waits(GATED, OPEN)
+    assert blocker_waits(GATED, OPEN, verified_review_heads={PAIR: verified}) == {}
+
+
+def test_ac3_cleared_edge_breaks_cycle():
+    gated = {FIVE: GateLines(blocked_by=frozenset({SIX})), SIX: GateLines(blocked_by=frozenset({FIVE}))}
+    statuses = {FIVE: RefStatus(Progress.OPEN), SIX: RefStatus(Progress.OPEN)}
+    pair = (FIVE, SIX)
+    assert blocker_waits(gated, statuses)[FIVE].attention == "blocker-cycle"
+    waits, _ = evaluate_blocker_waits(gated, statuses, {pair: replace(POLICY, dependency=SIX)}, {pair: GOOD}, now=NOW)
+    assert waits == {SIX: Wait("waiting on #5", None, (FIVE,))}
+
+
+def test_ac3_private_reason_redacted_at_boundary():
+    login = "ghp_" + "x" * 36
+    error = f"provider detail {login} https://example.org/path reader@example.org"
+    bad = replace(READ, error=error)
+    for snapshot in (
+        replace(GOOD, tracker=replace(TRACKER, read=bad)),
+        evidence(APPROVAL, pr=replace(REVIEW_PR, read=bad)),
+        evidence(APPROVAL, read=bad),
+        evidence(APPROVAL, replace(BLOCK, reviewer=login)),
+        evidence(APPROVAL, checks=replace(CHECKS, read=bad)),
+        evidence(APPROVAL, artifact=replace(ARTIFACT, read=bad)),
+    ):
+        waits, results = evaluate_blocker_waits(GATED, OPEN, {PAIR: POLICY}, {PAIR: snapshot}, now=NOW)
+        assert waits == blocker_waits(GATED, OPEN) and results[PAIR].private_reason
+        assert all(word not in results[PAIR].private_reason + waits[FIVE].reason for word in error.split())
+
+
+def test_ac3_evaluation_has_no_side_effects(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("evaluation must stay offline")
+
+    for owner, name in ((subprocess, "run"), (subprocess, "Popen"), (socket, "socket")):
+        monkeypatch.setattr(owner, name, forbidden)
+    inputs = (dict(GATED), dict(OPEN), {PAIR: POLICY}, {PAIR: GOOD})
+    before = copy.deepcopy(inputs)
+    assert evaluate_blocker_waits(*inputs, now=NOW)[0] == {}
+    assert inputs == before
+
+
+def test_ac3_not_wired_live():
+    root = Path(verified_dependency.__file__).parents[1]
+    names = ("verified_review_heads", "evaluate_blocker_waits", "verified_dependency")
+    files = [*(root / "lib").rglob("*.py"), *(path for path in (root / "bin").rglob("*") if path.is_file())]
+    mentions = {
+        path.relative_to(root).as_posix()
+        for path in files
+        if any(name in path.read_text(errors="ignore") for name in names)
+    }
+    assert mentions == {"lib/feeder_gates.py", "lib/verified_dependency.py"}

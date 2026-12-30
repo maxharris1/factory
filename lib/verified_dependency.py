@@ -1,11 +1,12 @@
 import hashlib
 import hmac
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Literal, get_args
 
-from lib.feeder_gates import Ref
+from lib.feeder_gates import GateLines, Ref, RefStatus, Wait, blocker_waits
 from lib.redact import redact
 
 DependencyMode = Literal["merged", "verified-review-head"]
@@ -266,7 +267,10 @@ def evaluate_verified_dependency(
     if not target.satisfied:
         return target
     assert pr is not None
+    if policy.expected_source_sha is None or policy.expected_base_sha is None:
+        return _reject(policy, "incomplete-policy", "Missing expected head or base commit")
 
+    revision = (target.source_sha, target.base_sha)
     required = policy.required_checks
     if (
         type(required) is not tuple
@@ -302,7 +306,15 @@ def evaluate_verified_dependency(
             if login not in latest or key > latest[login]:
                 latest[login] = key
 
-    if any(priority == _REVIEW_TIE_PRIORITY["CHANGES_REQUESTED"] for _, priority in latest.values()):
+    blocking: set[str] = set()
+    decisions = (review for review in snapshot.reviews if review.state in _REVIEW_TIE_PRIORITY)
+    for review in sorted(decisions, key=lambda item: (item.submitted_at, _REVIEW_TIE_PRIORITY[item.state])):
+        login = review.reviewer.strip().casefold()
+        if review.state == "CHANGES_REQUESTED":
+            blocking.add(login)
+        elif review.trusted is True and (review.head_sha, review.base_sha) == revision:
+            blocking.discard(login)
+    if blocking:
         return _reject(policy, "changes-requested", "An active review requests changes")
 
     stale = self_review = False
@@ -312,7 +324,7 @@ def evaluate_verified_dependency(
         login = review.reviewer.strip().casefold()
         if latest[login] != (review.submitted_at, _REVIEW_TIE_PRIORITY["APPROVED"]):
             continue
-        if (review.head_sha, review.base_sha) != (target.source_sha, target.base_sha):
+        if (review.head_sha, review.base_sha) != revision:
             stale = True
             continue
         family = (review.reviewer_family or "").strip().casefold()
@@ -327,7 +339,6 @@ def evaluate_verified_dependency(
             return _reject(policy, "stale-evidence", "Approval does not cover the current head and base")
         return _reject(policy, "missing-approval", "Missing trusted approval")
 
-    revision = (target.source_sha, target.base_sha)
     checks = evidence.checks
     if checks is None:
         return _reject(policy, "provider-unavailable", "Missing check snapshot")
@@ -359,3 +370,25 @@ def evaluate_verified_dependency(
     if not hmac.compare_digest(digest, approved_digest):
         return _reject(policy, "contract-digest-mismatch", "Contract content differs from the approved digest")
     return replace(target, artifact_digest=digest)
+
+
+def evaluate_blocker_waits(
+    gated: Mapping[Ref, GateLines],
+    statuses: Mapping[Ref, RefStatus],
+    policies: Mapping[tuple[Ref, Ref], VerifiedDependencyPolicy],
+    evidence: Mapping[tuple[Ref, Ref], VerifiedDependencyEvidence],
+    *,
+    now: float,
+) -> tuple[dict[Ref, Wait], dict[tuple[Ref, Ref], VerifiedDependencyResult]]:
+    results: dict[tuple[Ref, Ref], VerifiedDependencyResult] = {}
+    for pair, policy in policies.items():
+        consumer, blocker = pair
+        if consumer not in gated or blocker not in gated[consumer].blocked_by:
+            continue
+        if policy.dependency != blocker:
+            results[pair] = _reject(policy, "incomplete-policy", "Policy names a different dependency")
+            continue
+        results[pair] = evaluate_verified_dependency(
+            policy, evidence.get(pair, VerifiedDependencyEvidence()), now=now
+        )
+    return blocker_waits(gated, statuses, verified_review_heads=results), results
