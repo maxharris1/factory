@@ -348,6 +348,11 @@ and how a failed observation is reproduced. Rehearsals earn no production credit
 - **Tracker history** records human decisions and receipts. A comment alone cannot
   prove dispatch registration, execution, current configuration or an unreported attempt.
 
+An [operator action receipt](../lib/max_actions.py) binds the project, ticket,
+channel, head, wait and action with a SHA-256 key. Only a PR can supply a head.
+Changing a criterion requires the stop comment ID. The [receipt tests](../tests/test_operator_receipt.py)
+cover these checks and rejection of recognizable tokens in identifiers.
+
 ## Two routing questions
 
 Which harness was assigned to build or review? Which cloud runner actually executed
