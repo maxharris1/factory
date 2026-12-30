@@ -14,7 +14,9 @@ import threading
 import traceback
 import warnings
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -244,7 +246,7 @@ def test_redirect_not_followed(status: int) -> None:
 @pytest.mark.parametrize("interim", [100, 102, 103, 199])
 @pytest.mark.parametrize(("final", "outcome", "http_class", "body"), [
     (b"302 Found\r\nLocation: /login", "redirect_refused", "http_3xx", b""),
-    (b"200 OK", "http_response", "http_2xx", b"{}"),
+    (b"200 OK", "http_response", "http_200", b"{}"),
 ])
 def test_final_status_decides_after_interim(
     interim: int, final: bytes, outcome: str, http_class: str, body: bytes,
@@ -275,6 +277,7 @@ def test_untrusted_cert_is_tls_error(certs: dict[str, Path]) -> None:
     with _server(OK, _tls(certs["loopback"])) as (port, seen):
         probe = _remote(port)
     assert (probe.outcome, probe.http_class, probe.body) == ("tls_error", "none", b"")
+    assert probe.server_signal == "none"
     assert seen == []
 
 
@@ -284,7 +287,7 @@ def test_trusted_cert_reads(
     monkeypatch.setenv("SSL_CERT_FILE", str(certs["loopback"]))
     with _server(OK, _tls(certs["loopback"])) as (port, seen):
         probe = _remote(port)
-    assert (probe.outcome, probe.http_class, probe.body) == ("http_response", "http_2xx", b"{}")
+    assert (probe.outcome, probe.http_class, probe.body) == ("http_response", "http_200", b"{}")
     assert seen[0].startswith(b"GET /status.json HTTP/1.1\r\n")
     assert _untouched(ambient_proxy)
 
@@ -343,7 +346,7 @@ def test_non_http_reply_is_transport_error() -> None:
 
 
 @pytest.mark.parametrize(("status", "http_class"), [
-    (200, "http_2xx"), (204, "http_2xx"), (400, "http_4xx"), (401, "http_401"),
+    (200, "http_200"), (204, "http_2xx"), (400, "http_4xx"), (401, "http_401"),
     (403, "http_403"), (404, "http_4xx"), (500, "http_5xx"), (503, "http_503"), (600, "http_other"),
 ])
 def test_http_classes(status: int, http_class: str) -> None:
@@ -352,14 +355,38 @@ def test_http_classes(status: int, http_class: str) -> None:
     assert (probe.outcome, probe.http_class) == ("http_response", http_class)
 
 
+@pytest.mark.parametrize(("status", "headers", "signal"), [
+    (200, [], "none"),
+    (204, [" \t"], "none"),
+    (503, ["factory-dashboard "], "dashboard_server"),
+    (200, ["factory-dashboard/1.2"], "dashboard_server"),
+    (503, ["nginx"], "proxy_or_other"),
+    (302, ["factory-dashboard-proxy"], "proxy_or_other"),
+    (503, ["factory-dashboard", "factory-dashboard"], "proxy_or_other"),
+    (503, ["factory-dashboard/é"], "proxy_or_other"),
+    (200, ["canary"], "proxy_or_other"),
+])
+def test_server_signal_classification(
+    status: int, headers: list[str], signal: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(route_probe, "_now", lambda: datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC))
+    fields = "".join(f"Server: {value}\r\n" for value in headers)
+    with _server(f"HTTP/1.0 {status} X\r\n{fields}\r\n".encode("latin-1")) as (port, _):
+        probe = _local(port)
+    assert probe.observed_at == "2026-01-02T03:04:05Z"
+    assert probe.server_signal == signal
+    assert "canary" not in repr(probe) + repr(vars(probe))
+
+
 @pytest.mark.parametrize(("size", "outcome", "kept"), [
     (1024 * 1024, "http_response", 1024 * 1024),
     (1024 * 1024 + 1, "oversize_body", 0),
 ])
 def test_body_cap(size: int, outcome: str, kept: int) -> None:
-    with _server(b"HTTP/1.0 200 OK\r\n\r\n" + b"x" * size) as (port, _):
+    with _server(b"HTTP/1.0 200 OK\r\nServer: factory-dashboard\r\n\r\n" + b"x" * size) as (port, _):
         probe = _local(port)
     assert (probe.outcome, len(probe.body)) == (outcome, kept)
+    assert probe.server_signal == "dashboard_server"
 
 
 def test_probe_repr_hides_the_body() -> None:
@@ -367,6 +394,117 @@ def test_probe_repr_hides_the_body() -> None:
         probe = _local(port)
     assert probe.body == b"canary"
     assert "canary" not in repr(probe)
+
+
+GENERATED = "1970-01-01T00:00:01Z"
+SNAPSHOT = {"schema": "factory-dashboard/v1", "generated_at": GENERATED, "generated_at_epoch": 1, "extra": "canary"}
+VALID = json.dumps(SNAPSHOT).encode()
+
+
+@pytest.mark.parametrize("vantage", ["remote", "local"])
+def test_classify_outcomes(vantage: str) -> None:
+    cases = [
+        ("transport_error", "none", "none", "transport_error"),
+        ("tls_error", "none", "none", "tls_error"),
+        ("timeout", "none", "none", "timeout"),
+        ("redirect_refused", "http_3xx", "proxy_or_other", "redirect_refused"),
+        ("oversize_body", "http_200", "none", "oversize_body"),
+        ("http_response", "http_401", "dashboard_server", "auth_challenge"),
+        ("http_response", "http_403", "none", "auth_challenge"),
+        ("http_response", "http_503", "dashboard_server", "service_unavailable"),
+        ("http_response", "http_503", "proxy_or_other", "service_unavailable"),
+        ("http_response", "http_200", "dashboard_server", "valid_read"),
+        ("http_response", "http_200", "none", "invalid_payload"),
+        *[("http_response", code, "none", "unexpected_http")
+          for code in ("http_2xx", "http_4xx", "http_5xx", "http_other")],
+    ]
+    outcomes = set()
+    for raw, code, signal, expected in cases:
+        body = b"canary" if expected == "invalid_payload" else VALID
+        result = route_probe.classify(Probe(vantage, raw, code, GENERATED, body, server_signal=signal))
+        assert (result.vantage, result.outcome, result.http_class) == (vantage, expected, code)
+        assert (result.server_signal, result.observed_at) == (signal, GENERATED)
+        assert not hasattr(result, "body") and "canary" not in repr(result)
+        if expected != "valid_read":
+            assert (result.snapshot_at, result.freshness_age_seconds) == (None, None)
+            assert (result.freshness, result.poller_health) == ("unknown", "none")
+        outcomes.add(result.outcome)
+    assert outcomes == set(get_args(route_probe.Classification))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.outcome = "timeout"
+
+
+@pytest.mark.parametrize(("age", "state", "expected", "health"), [
+    (0, "ok", "fresh", "ok"),
+    (180, "late", "fresh", "late"),
+    (181, "ok", "stale", "ok"),
+    (-30, None, "fresh", "none"),
+    (-31, "ok", "unknown", "ok"),
+    (0, "stale", "stale", "stale"),
+    (-31, "stale", "stale", "stale"),
+    (181, "unknown", "stale", "unknown"),
+    (0, "unknown", "unknown", "unknown"),
+    (0, "canary", "unknown", "unknown"),
+    (0, "none", "unknown", "unknown"),
+])
+def test_classify_utc_freshness_and_payload_validation(age: int, state: str | None, expected: str, health: str) -> None:
+    observed = datetime.fromtimestamp(1 + age, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    data = dict(SNAPSHOT, generated_at_epoch=1.75)
+    if state is not None:
+        data["poller"] = {"health": {"state": state}}
+    probe = Probe("local", "http_response", "http_200", observed, json.dumps(data).encode())
+    result = route_probe.classify(probe)
+    assert (result.outcome, result.snapshot_at, result.freshness_age_seconds) == ("valid_read", GENERATED, age)
+    assert (result.freshness, result.poller_health) == (expected, health)
+    assert "canary" not in repr(result)
+
+
+def test_classify_custom_cutoff() -> None:
+    probe = Probe("local", "http_response", "http_200", "1970-01-01T00:00:12Z", VALID)
+    assert route_probe.classify(probe).freshness == "fresh"
+    assert route_probe.classify(probe, stale_after=10).freshness == "stale"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("schema", "factory-dashboard/v2"),
+    ("poller", None),
+    ("poller", {"health": []}),
+    ("poller", {"health": {"state": None}}),
+    ("poller", {"health": {"state": 1}}),
+    *(("generated_at_epoch", epoch) for epoch in (None, True, "1", 2, 0.99, 10**400)),
+    *(("generated_at", stamp) for stamp in (
+        None, GENERATED[:-1], GENERATED[:-1] + "z", GENERATED[:-1] + "+00:00",
+        "1969-12-31T19:00:01-05:00", "1970-02-30T00:00:01Z", "1970-1-01T00:00:01Z",
+    )),
+])
+def test_classify_invalid_field(field: str, value: object) -> None:
+    body = json.dumps(SNAPSHOT | {field: value}).encode()
+    result = route_probe.classify(Probe("remote", "http_response", "http_200", GENERATED, body))
+    assert (result.outcome, result.freshness) == ("invalid_payload", "unknown")
+
+
+@pytest.mark.parametrize("body", [
+    *(json.dumps({k: v for k, v in SNAPSHOT.items() if k != key}).encode()
+      for key in ("schema", "generated_at", "generated_at_epoch")),
+    VALID.replace(b'"canary"', b'{"dup":0,"dup":1}'),
+    VALID.replace(b'"canary"', b"NaN"),
+    VALID.replace(b'"canary"', b"Infinity"),
+    VALID.replace(b"canary", b"\xff"),
+    pytest.param(VALID.replace(b'"canary"', b"[" * 60000 + b"]" * 60000), id="deep-nesting"),
+    VALID.replace(b": 1,", b": 1e999,"),
+    b"[]",
+])
+def test_classify_invalid_payload(body: bytes) -> None:
+    result = route_probe.classify(Probe("remote", "http_response", "http_200", GENERATED, body))
+    assert (result.outcome, result.freshness) == ("invalid_payload", "unknown")
+    assert "canary" not in repr(result)
+
+
+@pytest.mark.parametrize("field", ["outcome", "http_class", "observed_at", "server_signal", "vantage"])
+def test_classify_refuses_unbounded_metadata(field: str) -> None:
+    probe = Probe("remote", "http_response", "http_200", GENERATED, VALID)
+    with pytest.raises(ProbeRefusal, match="^internal$"):
+        route_probe.classify(dataclasses.replace(probe, **{field: "canary"}))
 
 
 REMOTE = approved_origin("remote", "https://canary.example")
@@ -724,24 +862,25 @@ def test_output_grammar_text_and_json(
         stamps = [probe.pop("observed_at") for probe in shape["probes"]]
         assert all(re.fullmatch(STAMP, stamp, re.ASCII) for stamp in stamps)
         assert shape == {"schema": "factory-route-probe/v1", "probes": [
-            {"vantage": vantage, "outcome": "http_response", "http_class": "http_2xx"}
+            {"vantage": vantage, "outcome": "http_response", "http_class": "http_200"}
             for vantage in ("remote", "local")
         ]}
         assert out.count("\n") == 1 and out.endswith("\n")
     else:
         first, second = out.splitlines(keepends=True)
-        assert _line("remote", "http_response", "http_2xx").fullmatch(first)
-        assert _line("local", "http_response", "http_2xx").fullmatch(second)
+        assert _line("remote", "http_response", "http_200").fullmatch(first)
+        assert _line("local", "http_response", "http_200").fullmatch(second)
     for leak in ("canary", "127.0.0.1", str(tmp_path)):
         assert leak not in out
 
 
 @pytest.mark.parametrize(("reply", "outcome", "http_class", "code"), [
-    (OK, "http_response", "http_2xx", 0),
+    (OK, "http_response", "http_200", 0),
+    (b"HTTP/1.0 204 No Content\r\n\r\n", "http_response", "http_2xx", 0),
     (b"HTTP/1.0 503 canary\r\n\r\ncanary", "http_response", "http_503", 1),
     (b"HTTP/1.0 401 canary\r\n\r\ncanary", "http_response", "http_401", 1),
     (b"HTTP/1.0 302 canary\r\nLocation: https://canary.example/x\r\n\r\n", "redirect_refused", "http_3xx", 1),
-    (b"HTTP/1.0 200 OK\r\n\r\n" + b"x" * (route_probe.BODY_CAP + 1), "oversize_body", "http_2xx", 1),
+    (b"HTTP/1.0 200 OK\r\n\r\n" + b"x" * (route_probe.BODY_CAP + 1), "oversize_body", "http_200", 1),
     (b"canary\r\n", "transport_error", "none", 1),
 ])
 def test_exit_codes(
@@ -755,7 +894,7 @@ def test_exit_codes(
     assert err == ""
 
 
-GOOD = Probe("remote", "http_response", "http_2xx", "2026-01-02T03:04:05Z", b"canary")
+GOOD = Probe("remote", "http_response", "http_200", "2026-01-02T03:04:05Z", b"canary")
 
 
 @pytest.mark.filterwarnings("error")

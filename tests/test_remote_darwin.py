@@ -32,6 +32,7 @@ import pytest
 from lib import remote
 from lib.device_monitor import DeviceMonitor
 from lib.worktrees import pid_alive
+from tests.conftest import NO_SHARED_CACHE
 from tests.test_remote_start import (
     Ssh,
     config_of,
@@ -649,7 +650,7 @@ def test_darwin_hostile_workdir_and_environment_values_reach_the_command_verbati
     script = remote.start_script(t, [sys.executable, "-c", dump, "a b", "$(touch pwn6)", "'"], values)
     result = subprocess.run(
         ["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={"PATH": mac.path(os.environ["PATH"])}, start_new_session=True,
+        env={"PATH": mac.path(os.environ["PATH"]), "FACTORY_SHARED_CACHE": NO_SHARED_CACHE}, start_new_session=True,
     )
     assert result.returncode == 0, result.stderr
     seen = json.loads(report.read_text(encoding="utf-8"))
@@ -682,7 +683,8 @@ def test_a_remote_job_gets_a_private_temp_dir_beside_its_folder(tmp_path: Path) 
     script = remote.start_script(t, [sys.executable, "-c", dump], {"TMPDIR": "/elsewhere"})
     result = subprocess.run(
         ["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={"PATH": mac.path(os.environ["PATH"]), "TMPDIR": "/tmp"}, start_new_session=True,
+        env={"PATH": mac.path(os.environ["PATH"]), "TMPDIR": "/tmp", "FACTORY_SHARED_CACHE": NO_SHARED_CACHE},
+        start_new_session=True,
     )
     assert result.returncode == 0, result.stderr
     temp = f"{t.job_dir}{remote.JOB_TMP}/{TAG}"

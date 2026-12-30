@@ -21,8 +21,9 @@ import os
 import posixpath
 import shlex
 import stat
+import subprocess
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -52,6 +53,8 @@ SHARED_CACHES = MappingProxyType(
         "NODE_COMPILE_CACHE": "node-compile",
     }
 )
+# Node names each folder in its compile cache for one uid, so only the top is shared.
+_PER_USER_INSIDE = frozenset({"NODE_COMPILE_CACHE"})
 _CASE_INSENSITIVE = frozenset({"npm_config_cache"})
 NEVER_INDEX = ".metadata_never_index"
 
@@ -126,6 +129,96 @@ def shared_cache_root(environ: Mapping[str, str], platform: str = sys.platform) 
     return SHARED_CACHE_DARWIN if platform == "darwin" else SHARED_CACHE_DEFAULT
 
 
+# Every local macOS account is in staff. An inherited ACL entry, unlike the
+# setgid bit, grants the group writes whatever umask or mode a tool uses.
+_MAC_GROUP = "staff"
+_MAC_WRITE = "delete,readattr,writeattr,readextattr,writeextattr,readsecurity"
+_MAC_FILE_ACL = f"group:{_MAC_GROUP} allow read,write,append,{_MAC_WRITE}"
+_MAC_DIR_ACL = (
+    f"group:{_MAC_GROUP} allow list,search,add_file,add_subdirectory,delete_child,{_MAC_WRITE},directory_inherit",
+    f"{_MAC_FILE_ACL},file_inherit,directory_inherit,only_inherit",
+)
+# Reads `ls -lde` and prints the type and path of each entry whose ACL does not
+# give staff, before any deny, every right above. $root starts each path.
+MAC_UNSHARED_AWK = " ".join(f"""
+function lacks(scope, rights,   n, i, right) {{
+  n = split(rights, right, ",");
+  for (i = 1; i <= n; i++) if (got[scope, right[i]] != "allow") return 1;
+  return 0
+}}
+function report() {{
+  if (path == "") return;
+  if (type == "d" ? lacks("self", on_dir) || lacks("dirs", on_dir) || lacks("files", to_file) : lacks("self", on_file)) print type path
+}}
+function see(scope,   i) {{
+  for (i = 1; i <= count; i++)
+    if (!((scope, rights[i]) in got) && (kind == "deny" || $2 == "group:{_MAC_GROUP}")) got[scope, rights[i]] = kind
+}}
+BEGIN {{
+  root = ENVIRON["root"];
+  on_file = "read,write,append,{_MAC_WRITE}";
+  to_file = "list,add_file,add_subdirectory,{_MAC_WRITE}";
+  on_dir = to_file ",search,delete_child"
+}}
+/^ [0-9]+: / {{
+  kind = $(NF - 1); count = split($NF, rights, ","); flags = "," $NF ",";
+  if (flags !~ /,only_inherit,/) see("self");
+  if (kind == "allow" && flags ~ /,limit_inherit,/) next;
+  if (flags ~ /,directory_inherit,/) see("dirs");
+  if (flags ~ /,file_inherit,/) see("files");
+  next
+}}
+{{ report(); split("", got); type = substr($0, 1, 1); at = index($0, root); path = at ? substr($0, at) : "" }}
+END {{ report() }}
+""".split())
+# $0 is the cache folder. A tool may link inside its cache, as uv does, and to files
+# deep in it that it only reads. Any other link sends writes where nothing is checked.
+_MAC_UNWRITABLE_SH = (
+    'root=$0; cd -P -- "$0" 2>/dev/null && root=$PWD; for p; do if [ -L "$p" ]; then '
+    'if [ -d "$p" ]; then cd -P -- "$p" 2>/dev/null && case $PWD in ("$root"|"$root"/*) continue ;; esac; '
+    'else case ${p#"$0"/} in (_cacache/index-*|_cacache/content-*) ;; (*/*/*) continue ;; esac; fi; '
+    "printf '%s is a link\\n' \"$p\"; exit 1; fi; "
+    '{ [ -w "$p" ] && { [ ! -d "$p" ] || [ -x "$p" ]; }; } || [ ! -e "$p" ] || '
+    "{ printf '%s is not writable\\n' \"$p\"; exit 1; }; done"
+)
+# $1 is a cache folder and $2 the find option that limits its depth, if any.
+# `+a# 0` puts a grant before any deny and, unlike `+a`, never merges it into an unrelated entry.
+_MAC_SHARE_SH = (
+    '_orch_unshared() { /usr/bin/find "$1" $2 "(" -type d -o -type f ")" -user "$EUID" -exec /bin/ls -lde {} + '
+    f'2>/dev/null | root="$1" LC_ALL=C /usr/bin/awk {shlex.quote(MAC_UNSHARED_AWK)}; }}; '
+    '_orch_each() { local kind="$1"; shift; printf "%s\\n" "$l" | LC_ALL=C sed -n "s/^$kind//p" | '
+    "LC_ALL=C tr '\\n' '\\0' | /usr/bin/xargs -0 \"$@\"; } >/dev/null 2>&1; "
+    "_orch_share_cache() { local l; "
+    "[ ! -L \"$1\" ] || { printf '%s is a link' \"$1\"; return 0; }; "
+    '[ -e "$1" ] || mkdir "$1" 2>/dev/null; '
+    "[ -d \"$1\" ] || { printf '%s is not writable' \"$1\"; return 0; }; "
+    'l=$(_orch_unshared "$1" "$2"); if [ -n "$l" ]; then '
+    f"_orch_each - /bin/chmod +a# 0 {shlex.quote(_MAC_FILE_ACL)}; "
+    f"_orch_each d /usr/bin/chgrp {_MAC_GROUP}; _orch_each d /bin/chmod g+rwxs; "
+    f"_orch_each d /bin/chmod +a# 0 {shlex.quote(_MAC_DIR_ACL[1])}; "
+    f"_orch_each d /bin/chmod +a# 0 {shlex.quote(_MAC_DIR_ACL[0])}; "
+    'l=$(_orch_unshared "$1" "$2" | LC_ALL=C sed -n "s/^d//p"); '
+    "[ -z \"$l\" ] || { printf '%s cannot be shared' \"${l%%[[:cntrl:]]*}\"; return 0; }; fi; "
+    'l=$(/usr/bin/find "$1" $2 "(" -type d -o -type f -o -type l ! -path "*/node_modules/*" ")" '
+    f'-exec /bin/sh -c {shlex.quote(_MAC_UNWRITABLE_SH)} "$1" {{}} + 2>/dev/null); '
+    "printf %s \"${l%%[[:cntrl:]]*}\"; }; "
+)
+
+
+def _mac_depth(name: str) -> str:
+    return "-maxdepth 0" if name in _PER_USER_INSIDE else ""
+
+
+def _repair_and_find_problem(name: str, path: str, platform: str) -> str:
+    if platform == "darwin":
+        script = _MAC_SHARE_SH + '_orch_share_cache "$1" "$2"'
+        return subprocess.run(
+            ["/bin/bash", "-c", script, "bash", path, _mac_depth(name)],
+            stdout=subprocess.PIPE, text=True, errors="surrogateescape", check=False,
+        ).stdout
+    return "" if not os.path.lexists(path) or _usable_dir(path) else f"{path} is not writable"
+
+
 def _usable_dir(path: str) -> bool:
     return os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
 
@@ -144,17 +237,24 @@ def _unset_sh(name: str) -> str:
     return test
 
 
-def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -> dict[str, str]:
+def shared_cache_env(
+    environ: Mapping[str, str], log: Callable[[str], None], platform: str = sys.platform
+) -> dict[str, str]:
     configured = shared_cache_root(environ, platform)
     if not os.path.isdir(configured):
         return {}
     root = os.path.realpath(configured)
     if not _usable_dir(root):
+        log(f"shared cache: {root} is not writable; using per-user caches")
         return {}
     env = {}
     for name, sub in SHARED_CACHES.items():
+        if _overridden(name, environ):
+            continue
         path = os.path.join(root, sub)
-        if not _overridden(name, environ) and (not os.path.lexists(path) or _usable_dir(path)):
+        if problem := _repair_and_find_problem(name, path, platform):
+            log(f"shared cache: {problem}; {name} left unset, using the per-user cache")
+        else:
             env[name] = path
     return env
 
@@ -162,21 +262,27 @@ def shared_cache_env(environ: Mapping[str, str], platform: str = sys.platform) -
 def shared_cache_sh() -> str:
     usable = '[ -d "{0}" ] && [ -w "{0}" ] && [ -x "{0}" ]'
     exports = "".join(
-        f'p="$r"/{shlex.quote(sub)}; '
-        + _unset_sh(name)
-        + f'{{ {{ [ ! -e "$p" ] && [ ! -L "$p" ]; }} || {{ {usable.format("$p")}; }}; }} && export {name}="$p"; '
+        _unset_sh(name)
+        + f'{{ p="$r"/{shlex.quote(sub)}; '
+        f'if [ -n "$mac" ]; then l=$(_orch_share_cache "$p" {shlex.quote(_mac_depth(name))}); '
+        f'elif {{ [ ! -e "$p" ] && [ ! -L "$p" ]; }} || {{ {usable.format("$p")}; }}; then l=; else l="$p is not writable"; fi; '
+        f'if [ -z "$l" ]; then export {name}="$p"; else '
+        f'echo "orch: shared cache: $l; {name} left unset, using the per-user cache" >&2; fi; }}; '
         for name, sub in SHARED_CACHES.items()
     )
     return (
-        "_orch_shared_cache() { "
-        f'local p r="${{{SHARED_CACHE_ENV}:-}}"; '
-        f'[ -n "$r" ] || {{ [ "$(uname -s 2>/dev/null)" = Darwin ] '
+        _MAC_SHARE_SH
+        + "_orch_shared_cache() { "
+        f'local l mac= p r="${{{SHARED_CACHE_ENV}:-}}"; '
+        '[ "$(uname -s 2>/dev/null)" != Darwin ] || mac=1; '
+        f'[ -n "$r" ] || {{ [ -n "$mac" ] '
         f"&& r={shlex.quote(SHARED_CACHE_DARWIN)} || r={shlex.quote(SHARED_CACHE_DEFAULT)}; }}; "
         'case "$r" in /*) ;; *) r="$(env pwd -P)/$r" ;; esac; '
         'r=$(CDPATH= cd -P -- "$r" 2>/dev/null && pwd -P) || return 0; '
-        f"{usable.format('$r')} || return 0; "
+        f"{usable.format('$r')} || "
+        '{ echo "orch: shared cache: $r is not writable; using per-user caches" >&2; return 0; }; '
         f"{exports}return 0; }}; "
-        "_orch_shared_cache; unset -f _orch_shared_cache; "
+        "_orch_shared_cache; unset -f _orch_shared_cache _orch_share_cache _orch_unshared _orch_each; "
     )
 
 

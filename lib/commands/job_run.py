@@ -652,7 +652,7 @@ def _run_placed(
     inherited.update({**job_env, DB_ENV: str(database), **harness_env(owner)})
     environment = account_environ(inherited, owner, placed.account_home)
     if not placed.remote:
-        environment.update(shared_cache_env(environment))
+        environment.update(shared_cache_env(environment, log))
     if proof is not None and not placed.remote:
         # Not sent to a remote device: it would be on the ssh command line.
         environment[job_token.PROOF_ENV] = proof

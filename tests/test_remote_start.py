@@ -41,6 +41,7 @@ from lib.queue import JobRequest, SQLiteJobQueue
 from lib.suite_slot import LIMIT_ENV
 from lib.wait import WaitError, deliver, wait_for_job
 from lib.worktrees import pid_alive, process_start
+from tests.conftest import NO_SHARED_CACHE
 from tests.pool_helpers import TARGET_MACHINES_YML, poller_adopts, write_target_machines
 from tests.test_dispatcher import (
     GO,
@@ -2919,7 +2920,7 @@ def test_r1_gap_hostile_workdir_and_environment_values_reach_the_command_verbati
     )
     result = subprocess.run(
         ["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={"PATH": os.environ["PATH"]},
+        env={"PATH": os.environ["PATH"], "FACTORY_SHARED_CACHE": NO_SHARED_CACHE},
     )
     assert result.returncode == 0, result.stderr
     seen = json.loads(report.read_text(encoding="utf-8"))
@@ -2942,7 +2943,7 @@ def test_an_uncontained_start_says_so_in_the_run_log_and_still_runs(tmp_path: Pa
     script = remote.start_script(target, ["/bin/echo", "HARNESS_RAN"], {})
     result = subprocess.run(
         ["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={"PATH": fake_linger(tmp_path, "no")},
+        env={"PATH": fake_linger(tmp_path, "no"), "FACTORY_SHARED_CACHE": NO_SHARED_CACHE},
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == "HARNESS_RAN\n"
@@ -2986,7 +2987,7 @@ def test_a_remote_linux_worker_and_its_grandchild_run_on_the_capped_cpu_window(
     script = remote.start_script(target, [sys.executable, "-c", AFFINITY], {}, **capped)
     result = subprocess.run(
         ["setsid", "sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={"PATH": fake_linger(tmp_path, "yes" if contained else "no"), "HOME": str(tmp_path)},
+        env={"PATH": fake_linger(tmp_path, "yes" if contained else "no"), "HOME": str(tmp_path), "FACTORY_SHARED_CACHE": NO_SHARED_CACHE},
     )
     assert result.returncode == 0, result.stderr
     window = sorted(cpu_window(allowed, cap or CPU_CAP, target.tag))
@@ -3044,7 +3045,7 @@ def test_a_remote_linux_start_without_affinity_says_so_and_runs_under_the_env_ca
     )
     result = subprocess.run(
         ["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={"PATH": without_cpu_tools(tmp_path, **fakes)},
+        env={"PATH": without_cpu_tools(tmp_path, **fakes), "FACTORY_SHARED_CACHE": NO_SHARED_CACHE},
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{CPU_CAP}\n"
@@ -3096,7 +3097,7 @@ def test_a_contained_start_reaches_the_command_verbatim_whatever_systemd_run_exp
     )
     result = subprocess.run(
         ["setsid", "sh", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={"PATH": path, "HOME": str(tmp_path)},
+        env={"PATH": path, "HOME": str(tmp_path), "FACTORY_SHARED_CACHE": NO_SHARED_CACHE},
     )
     assert result.returncode == 0, result.stderr
     assert (Path(target.job_dir) / remote.scope_record(target.tag)).exists(), (

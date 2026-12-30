@@ -46,6 +46,7 @@ from lib.telemetry import (
     start_session,
     stream_flags,
 )
+from tests.conftest import NO_SHARED_CACHE
 from tests.pool_helpers import LOCAL_BOX_MACHINES, pool_claim
 from tests.test_cursor_driver import CURSOR_HANDOFF_CASES
 from tests.test_remote_start import past_uncontained
@@ -1659,7 +1660,7 @@ def test_a_tracing_login_profile_never_echoes_an_environment_value(
     target = RemoteTarget("pc", "unused", "codex-bot", str(tmp_path / "work"), "job", new_tag())
     script = start_script(target, ["/usr/bin/printf", "finished\n"], {"JOB_TOKEN": job_secret}, report_env=report_env)
     run = subprocess.run(
-        ["sh", "-c", script], env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        ["sh", "-c", script], env={"HOME": str(home), "PATH": "/usr/bin:/bin", "FACTORY_SHARED_CACHE": NO_SHARED_CACHE},
         start_new_session=True, capture_output=True, text=True, timeout=30,
     )
     assert run.returncode == 0, run.stderr
