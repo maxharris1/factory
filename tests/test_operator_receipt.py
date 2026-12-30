@@ -1,6 +1,8 @@
 import hashlib
+import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 
 import pytest
 
@@ -197,3 +199,140 @@ def test_failed_approval_load_denies_dashboard_approver(tmp_path, config):
 def test_authority_requires_approvals_argument():
     with pytest.raises(TypeError, match="approvals"):
         max_actions.is_authorized_actor("alice", approver="alice")
+
+
+@pytest.fixture
+def binding():
+    return max_actions.ActionBinding(REPO, "42", "pr-backed", HEAD, "awaiting-ok", "awaiting-ok", "123", "ok")
+
+
+def test_binding_key_is_canonical_sha256(binding):
+    canonical = (
+        b'["factory-operator-binding/v1","owner/repo","42","pr-backed",'
+        b'"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","awaiting-ok","awaiting-ok","123","ok"]'
+    )
+    assert binding.binding_key == hashlib.sha256(canonical).hexdigest()
+    assert replace(binding, project=REPO.upper()).binding_key == binding.binding_key
+
+
+@pytest.mark.parametrize("field,value", [
+    ("project", "owner/other"),
+    ("ticket_id", "ENG-7"),
+    ("channel", "github-issue"),
+    ("head", "b" * 40),
+    ("wait_state", "merge-queue"),
+    ("wait_why", "visual-qa-review"),
+    ("wait_comment_id", "124"),
+    ("action", "close"),
+])
+def test_binding_key_changes_with_each_bound_field(binding, field, value):
+    assert replace(binding, **{field: value}).binding_key != binding.binding_key
+
+
+@pytest.mark.parametrize("changes", [
+    {"project": "owner/repo/extra"},
+    {"project": None},
+    {"ticket_id": 42},
+    {"ticket_id": "0"},
+    {"channel": "github-issue", "ticket_id": "ENG-7"},
+    {"channel": "unknown"},
+    {"head": HEAD[:7]},
+    {"head": HEAD.upper()},
+    {"head": None},
+    {"head": 42},
+    {"wait_state": "unknown"},
+    {"wait_why": "unknown", "action": "close"},
+    {"wait_comment_id": "some words"},
+    {"wait_comment_id": 123},
+    {"action": []},
+    {"action": "unknown"},
+    {"action": "split"},
+    {"channel": "pre-pr-linear", "head": None, "action": "close"},
+    {"channel": "pre-pr-linear", "ticket_id": "eng-7", "head": None, "action": "close"},
+    {"channel": "pre-pr-linear", "ticket_id": "ENG-7", "action": "close"},
+    {"channel": "pre-pr-linear", "ticket_id": "ENG-7"},
+    {"channel": "pre-pr-linear", "ticket_id": "ENG-7", "head": None, "wait_why": "unsat",
+     "action": "change-criterion"},
+])
+def test_binding_rejects_invalid_fields(binding, changes):
+    with pytest.raises(ValueError):
+        replace(binding, **changes)
+
+
+def test_binding_for_uses_context_and_refuses_unoffered_action(db, binding):
+    add_ticket(db, REPO, "ENG-7", tracker="linear", state="waiting-max", paused_action="plan")
+    db.execute("UPDATE ticket_state SET paused_question_id = '123'")
+    db.execute(
+        "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES (?, 'ENG-7', '123', 'waiting-max-size')",
+        (REPO,),
+    )
+    plan = max_actions.ticket_action_context(db, REPO, "ENG-7")
+    assert max_actions.binding_for(plan, "approve-plan") == max_actions.ActionBinding(
+        REPO, "ENG-7", "pre-pr-linear", None, "waiting-max", "plan-size", "123", "approve-plan",
+    )
+    with pytest.raises(ValueError):
+        max_actions.binding_for(plan, "ok")
+
+    add_ticket(db, REPO, "42", state="awaiting-ok")
+    db.execute(
+        "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+        "VALUES (?, '42', ?, 'alice', 'label', '123', 0)", (REPO, HEAD),
+    )
+    assert max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "42"), "ok") == binding
+
+    add_ticket(db, REPO, "43", state="waiting-max", paused_action="clarify")
+    with pytest.raises(ValueError):
+        max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "43"), "hand-off")
+    add_ticket(db, REPO, "44", state="building")
+    with pytest.raises(ValueError):
+        max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "44"), "close")
+
+
+@pytest.fixture
+def receipt(binding):
+    return max_actions.OperatorActionReceipt(binding, "alice", "request_12345678", 0, "submitted", "456", 201)
+
+
+def test_receipt_round_trips_with_fixed_keys(receipt):
+    data = receipt.as_dict()
+    assert data == {
+        "schema": "factory-operator-receipt/v1", "binding_key": receipt.binding.binding_key,
+        "project": REPO, "ticket_id": "42", "channel": "pr-backed", "head": HEAD,
+        "wait_state": "awaiting-ok", "wait_why": "awaiting-ok", "wait_comment_id": "123", "action": "ok",
+        "actor": "alice", "request_id": "request_12345678", "created_at": 0, "submission_state": "submitted",
+        "comment_id": "456", "http_status": 201,
+    }
+    assert set(data) == max_actions.RECEIPT_KEYS
+    assert max_actions.OperatorActionReceipt.from_dict(data) == receipt
+    pending = replace(receipt, submission_state="pending", comment_id=None, http_status=None)
+    assert max_actions.OperatorActionReceipt.from_dict(json.loads(json.dumps(pending.as_dict()))) == pending
+
+
+def test_receipt_refuses_extra_missing_or_tampered_fields(receipt):
+    data = receipt.as_dict()
+    parse = max_actions.OperatorActionReceipt.from_dict
+    for key in data:
+        with pytest.raises(ValueError):
+            parse({k: v for k, v in data.items() if k != key})
+    for key, value in [
+        ("body", ""), ("token", ""), ("cookie", ""), ("authorization", ""),
+        ("schema", "factory-operator-receipt/v2"), ("binding_key", "0" * 64), ("action", "close"),
+        ("actor", "bad login"), ("actor", 123), ("request_id", "short"), ("request_id", None),
+        ("created_at", -1), ("created_at", True), ("submission_state", "done"), ("comment_id", "bad"),
+        ("http_status", True), ("http_status", 99), ("http_status", 600), ("http_status", 201.0),
+    ]:
+        with pytest.raises(ValueError):
+            parse({**data, key: value})
+    with pytest.raises(ValueError):
+        parse(list(data))
+    with pytest.raises(ValueError):
+        replace(receipt, binding=data)
+
+
+def test_receipt_rejects_recognizable_tokens_in_identifiers(receipt):
+    token = "lin_api_" + "x" * 24
+    with pytest.raises(ValueError):
+        replace(receipt.binding, project=f"owner/{token}")
+    for key in ("actor", "request_id"):
+        with pytest.raises(ValueError):
+            max_actions.OperatorActionReceipt.from_dict({**receipt.as_dict(), key: token})
