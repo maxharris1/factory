@@ -583,6 +583,7 @@ class Feeder:
         self._not_ours: dict[tuple[str, str], str] = {}  # this poll's held tickets, and why
         self._unread: set[str] = set()  # repos whose intake this poll could not list
         self._linear_branch_holds: dict[tuple[str, str], str] = {}
+        self._linear_pulls_unread: set[tuple[str, str]] = set()
         self.ledger: LockLedger | None = None
         with self.queue.connect() as connection:
             ensure_tables(connection)
@@ -596,7 +597,8 @@ class Feeder:
 
     def feed_once(self) -> FeedReport:
         now = self.queue.now()
-        self._not_ours, self._unread, self._linear_branch_holds = {}, set(), {}
+        self._not_ours, self._unread = {}, set()
+        self._linear_branch_holds, self._linear_pulls_unread = {}, set()
         if not self._retire_abandoned():
             self.log("feeder: abandoned rows not retired, orch.db is locked; retrying next poll")
         contexts, context_errors = self._contexts()
@@ -625,11 +627,9 @@ class Feeder:
             ref for ref, state in states.items()
             if state in UNSTARTED or (state in IN_FLIGHT and ref not in begun)
         }
-        linear_holds = {
-            c.ref: reason for c in candidates
-            if states[c.ref] not in FINAL and c.ref not in split
-            and (reason := self._linear_branch_problem(c.issue)) is not None
-        }
+        linear_holds, linear_errors = self._linear_holds(
+            [c for c in candidates if states[c.ref] not in FINAL and c.ref not in split], rows
+        )
         refusable = pending - begun - linear_holds.keys()
         malformed = {c.ref for c in candidates if c.ref in refusable and c.template.defects}
         unfed = split | linear_holds.keys()
@@ -691,6 +691,7 @@ class Feeder:
         held_pulls: dict[Ref, int] = {}
         busy = {candidate.ref.repo for candidate in candidates} if paused else set()
         errors = read_errors + stop_errors + target_errors + parent_errors + map_errors + recovery.errors
+        errors += linear_errors
         if not gate_read:
             errors += 1
         order = sorted(candidates, key=lambda item: (
@@ -712,8 +713,8 @@ class Feeder:
                 continue
             accepted_go = recovery.accepted.get(candidate.ref)
             if branch_problem is not None:
-                self._hold_linear_branch(candidate.issue, branch_problem)
-                if accepted_go is None:
+                # A go that was posted, or may have been, keeps the state that holds the ticket's paths.
+                if accepted_go is None and candidate.ref not in recovery.unreadable:
                     writes.append(_state_write(candidate, "waiting-blocked", reason=branch_problem))
                 blocked += 1
                 continue
@@ -827,8 +828,9 @@ class Feeder:
                 )
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} shares {shares}")
         self._set_states(writes)
+        branch_held = self._linear_branch_holds.keys() | self._linear_pulls_unread
         errors += self._note_held(
-            [c for c in candidates if (c.ref.repo, c.ref.key) not in self._linear_branch_holds], writes, held_pulls
+            [c for c in candidates if (c.ref.repo, c.ref.key) not in branch_held], writes, held_pulls
         )
         if gate_read:
             self._sync_idle(blocked_on, busy, read_repos, now)
@@ -1585,6 +1587,7 @@ class Feeder:
                         continue
                     except Exception as exc:
                         errors += 1
+                        self._linear_pulls_unread.add((issue.repo.lower(), issue.key))
                         self.log(
                             f"feeder: cannot open natural intake PR for {project.repo}#{issue.key}: "
                             f"{safe_ship_error(exc)}"
@@ -1708,8 +1711,7 @@ class Feeder:
         Raises _Held when a PR or the branch is somebody else's, or this Factory let the ticket
         go. Ours is what the row records; a PR nobody recorded is ours only when this Factory
         claimed the ticket, and its login opened the PR with our marker."""
-        repo, slug = issue.repo, self.config.factory_owner
-        assert slug is not None
+        repo = issue.repo
         owned = self._owned(issue)
         takeover = f"orch ownership takeover {repo} {issue.key}"
         if owned is not None and not owned.active and (owned.pr_number or owned.state == ownership.HANDING_OFF):
@@ -1723,21 +1725,11 @@ class Feeder:
                 self._check_linear_pull(issue, number)
                 self._refuse_marker(issue, self.github.pull_owner_facts(repo, number)[1])
                 return number, True
-        with self.queue.connect() as connection:
-            others = ownership.pulls_of_others(connection, repo, issue.key)
-        pulls = {
-            number: pull.branch for number, pull in self.github.open_pull_commits(repo).items()
-            if ownership.names_ticket(pull.branch, issue.key) and str(number) not in others
-        }
-        if (exact := self.github.find_pull(repo, branch)) is not None:
-            pulls[exact] = branch
-        facts = {number: self.github.pull_owner_facts(repo, number) for number in sorted(pulls)}
-        for number, (author, body) in facts.items():
-            marked = ownership.markers(body) == {ownership.Marker(slug)}
-            its_branch = pulls[number] == branch or (owned is not None and pulls[number] == owned.branch)
-            if claimed and marked and its_branch and author.lower() == self.github.own_login().lower():
-                self._own_number(issue, number)
-                return number, True
+        pulls, facts, ours = self._ticket_pulls(issue, branch, owned)
+        if ours is not None:
+            self._check_linear_pull(issue, ours)
+            self._own_number(issue, ours)
+            return ours, True
         # A person who took the ticket was asked about the unmarked ones on other branches.
         asked = owned is not None and claimed and owned.source in ("takeover", "seed")
         for number, (_, body) in facts.items():
@@ -1756,6 +1748,33 @@ class Feeder:
                 issue, f"its branch {branch} exists and this Factory did not make it; {takeover} builds on it"
             )
         return None, tip is not None
+
+    def _ticket_pulls(
+        self, issue: IntakeIssue, branch: str, owned: Owned | None
+    ) -> tuple[dict[int, str], dict[int, tuple[str, str]], int | None]:
+        """Open PRs that name the ticket: their branches, their (author, body), and which one is ours.
+
+        Ours is on the ticket's branch. A Linear ticket's may be on another, for the caller to hold."""
+        repo = issue.repo
+        with self.queue.connect() as connection:
+            others = ownership.pulls_of_others(connection, repo, issue.key)
+        pulls = {
+            number: pull.branch for number, pull in self.github.open_pull_commits(repo).items()
+            if ownership.names_ticket(pull.branch, issue.key) and str(number) not in others
+        }
+        if (exact := self.github.find_pull(repo, branch)) is not None:
+            pulls[exact] = branch
+        facts = {number: self.github.pull_owner_facts(repo, number) for number in sorted(pulls)}
+        if owned is None or not owned.active:
+            return pulls, facts, None
+        assert self.config.factory_owner is not None
+        marker = ownership.Marker(self.config.factory_owner)
+        marked = [
+            number for number, (author, body) in facts.items()
+            if ownership.markers(body) == {marker} and author.lower() == self.github.own_login().lower()
+        ]
+        on_branch = [number for number in marked if pulls[number] in (branch, owned.branch)]
+        return pulls, facts, next(iter(on_branch or (marked if issue.tracker == "linear" else ())), None)
 
     def _refuse_marker(self, issue: IntakeIssue, body: str) -> None:
         assert self.config.factory_owner is not None
@@ -1857,27 +1876,74 @@ class Feeder:
         if (reason := self._linear_branch_problem(issue)) is not None:
             raise self._hold_linear_branch(issue, reason)
 
-    def _check_linear_pull(self, issue: IntakeIssue, number: int) -> None:
+    def _linear_pull_problem(self, issue: IntakeIssue, number: int) -> str | None:
         if issue.tracker != "linear":
-            return
+            return None
         assert issue.branch is not None
-        if number not in self.github.branch_pulls(issue.repo, issue.branch):
-            raise self._hold_linear_branch(
-                issue, f"{issue.key} PR #{number} is not on its gitBranchName {issue.branch!r}"
-            )
+        if number in self.github.branch_pulls(issue.repo, issue.branch):
+            return None
+        return f"{issue.key} PR #{number} is not on its gitBranchName {issue.branch!r}"
+
+    def _check_linear_pull(self, issue: IntakeIssue, number: int) -> None:
+        if (reason := self._linear_pull_problem(issue, number)) is not None:
+            raise self._hold_linear_branch(issue, reason)
+
+    def _linear_holds(
+        self, candidates: Sequence[_Candidate], rows: Mapping[Ref, sqlite3.Row]
+    ) -> tuple[dict[Ref, str], int]:
+        """Why each Linear ticket is held, before any other intake decision. A PR that cannot be
+        read holds its ticket too, but raises no flag."""
+        holds: dict[Ref, str] = {}
+        errors = 0
+        for candidate in candidates:
+            issue = candidate.issue
+            if issue.tracker != "linear":
+                continue
+            reason = self._linear_branch_problem(issue)
+            if reason is None:
+                try:
+                    number = self._open_linear_pull(candidate, rows[candidate.ref])
+                    reason = None if number is None else self._linear_pull_problem(issue, number)
+                except Exception as exc:
+                    errors += 1
+                    self._linear_pulls_unread.add((issue.repo.lower(), issue.key))
+                    holds[candidate.ref] = f"{issue.key} PR was not read"
+                    self.log(f"feeder: cannot read the PR of {issue.repo}#{issue.key}: {safe_ship_error(exc)}")
+                    continue
+            if reason is not None:
+                self._hold_linear_branch(issue, reason)
+                holds[candidate.ref] = reason
+        return holds, errors
+
+    def _open_linear_pull(self, candidate: _Candidate, row: sqlite3.Row) -> int | None:
+        """The open PR a feed would reuse, found without a write. A PR looked up by branch name
+        alone is on that branch, so it is not one."""
+        issue, repo, number = candidate.issue, candidate.project.repo, row["pr_number"]
+        if number is None:
+            if not candidate.project.shared_repo:
+                return self._tracked_open_pull(repo, row["ticket_id"] or issue.key)
+            owned = self._owned(issue)
+            if owned is None or not owned.active:
+                return None
+            number = owned.pr_number
+            if number is None or self.github.pull_state(repo, int(number)) != "open":
+                assert issue.branch is not None
+                return self._ticket_pulls(issue, issue.branch, owned)[2]
+            return int(number)
+        return int(number) if self.github.pull_state(repo, int(number)) == "open" else None
 
     def _sync_linear_branches(
         self, candidates: Sequence[_Candidate], repos: Collection[str], paused: bool, now: float
     ) -> None:
         listed = {(c.ref.repo, c.ref.key) for c in candidates}
         with self.queue.connect() as connection:
-            paused_natural = {
+            unchecked = {
                 (str(repo), str(ticket)): str(detail) for repo, ticket, detail in connection.execute(
                     "SELECT repo, ticket_id, detail FROM needs_attention WHERE reason = ?", (LINEAR_BRANCH_INVALID,)
                 )
-                if paused and (repo, ticket) not in listed
+                if (paused and (repo, ticket) not in listed) or (repo, ticket) in self._linear_pulls_unread
             }
-            flags = paused_natural | self._linear_branch_holds
+            flags = unchecked | self._linear_branch_holds
             attention.sync(
                 connection, (LINEAR_BRANCH_INVALID,), repos,
                 {(*key, LINEAR_BRANCH_INVALID): detail for key, detail in flags.items()}, now,

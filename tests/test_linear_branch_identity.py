@@ -1,5 +1,9 @@
 import copy
+import functools
+import http.server
 import sqlite3
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -7,11 +11,15 @@ from typing import Any
 import pytest
 
 from lib import intake_pause, ownership
+from lib.branch_stack import OpenPull
+from lib.dashboard import collect_snapshot, write_snapshot_pages
 from lib.feeder import FEEDER_TABLE, feeder_items
 from lib.feeder.runner import validate_linear_branch
+from lib.intake_live import OPEN_PULLS_TTL
 from lib.pr_title import SOURCES_TABLE
+from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome
 from tests.test_feeder import headers, rows
-from tests.test_feeder_ownership import Board
+from tests.test_feeder_ownership import Board, GitHub
 
 NATIVE = "Max/TeamA/AUT-7-Fix-Login"
 
@@ -122,7 +130,7 @@ def test_recovery_holds_stale_branch(tmp_path: Path, case: str) -> None:
         board.put(branch=OTHER)
         reason = f"AUT-7 gitBranchName {board.branch!r} is not its recorded ownership branch {OTHER!r}"
     elif case == "missing-id":
-        interrupted(board, "brief")
+        interrupted(board, "pull")
         board.intake(replace(board.ticket, linear_id=None))
         reason = "AUT-7 has no Linear issue id"
     else:
@@ -173,21 +181,124 @@ def test_recovery_keeps_the_hold_of_an_accepted_go(tmp_path: Path) -> None:
     assert board.feed() == [board.key] and flags(board) == {}
 
 
-def test_a_held_note_skips_a_pull_on_another_branch(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("change", "comments_read"), [
+    ({"branch": None}, False), ({"linear_id": None}, True), ({}, False),
+])
+def test_an_unread_go_keeps_its_paths_while_the_branch_is_held(
+    tmp_path: Path, change: dict[str, None], comments_read: bool
+) -> None:
+    board = Board(tmp_path, "linear", shared=False)
+    body = board.ticket.body.replace("Risk: low", "Risk: low\nTouches: lib/x.py")
+    first = replace(board.ticket, body=body)
+    second = replace(first, key="AUT-8", linear_id="uuid-AUT-8", branch="max/aut-8-x", url="https://linear.app/8")
+    post, read = board.linear.post_linear_comment, board.linear.linear_comments
+
+    def lost(issue_id: str, text: str) -> str:
+        posted = post(issue_id, text)
+        if "kind=go" in text:
+            raise TimeoutError("sent, no answer")
+        return posted
+
+    def unreadable(issue_id: str) -> list[Any]:
+        raise RuntimeError("comments not read")
+
+    board.intake(first)
+    board.linear.post_linear_comment = lost  # type: ignore[method-assign]
+    assert board.feed() == []
+    board.linear.post_linear_comment = post  # type: ignore[method-assign]
+    if not comments_read:
+        board.linear.linear_comments = unreadable  # type: ignore[method-assign]
+    if not change:
+        board.github.pulls[(board.repo, 501)]["head"] = OTHER
+    board.intake(replace(first, **change), second)
+
+    assert [board.feed(), board.feed()] == [[], []]
+
+    items = rows(board.queue.path)
+    assert (items["AUT-7"]["state"], items["AUT-8"]["state"]) == ("error", "waiting-blocked")
+    assert "lib/x.py" in items["AUT-8"]["waiting_reason"]
+    assert list(flags(board)) == [board.key] and list(board.github.pulls) == [(board.repo, 501)]
+    board.linear.linear_comments = read  # type: ignore[method-assign]
+    board.github.pulls[(board.repo, 501)]["head"] = board.branch
+    board.intake(first, second)
+    assert board.feed() == ["AUT-7"] and flags(board) == {}
+    assert [item["kind"] for item in headers(board.linear.posted["uuid-AUT-7"])] == ["brief", "go"]
+
+
+@pytest.mark.parametrize("later", ["no-capacity", "refused-harness", "paused"])
+def test_a_wrong_pull_stays_held_before_other_waits(tmp_path: Path, later: str) -> None:
     board = Board(tmp_path, "linear", shared=False)
     interrupted(board, "brief")
-    board.github.pulls[(board.repo, 501)]["head"] = OTHER
-    board.feeder.config = replace(board.feeder.config, refused_harnesses=("claude",))
+    pull = board.github.pulls[(board.repo, 501)]
+    pull["head"] = OTHER
+    recorded = Recorded(board)
+    reason = f"AUT-7 PR #501 is not on its gitBranchName {board.branch!r}"
+    assert board.feed() == []
+    if later == "no-capacity":
+        board.feeder.machines = None
+    elif later == "refused-harness":
+        board.feeder.config = replace(board.feeder.config, refused_harnesses=("claude",))
+    else:
+        with board.queue.connect() as connection:
+            intake_pause.pause(connection, actor="max", now=1.0)
+
+    assert board.feed() == []
+
+    recorded.held(reason)
+    pull["head"] = board.branch
+    assert board.feed() == ([board.key] if later == "paused" else []), "a pause does not stop a feed that began"
+    assert flags(board) == {} and rows(board.queue.path)[board.key]["waiting_reason"] != reason
+
+
+@pytest.mark.parametrize("body", ["No template", "missing target"])
+@pytest.mark.parametrize("recorded_number", [True, False])
+def test_a_wrong_owned_pull_is_held_before_a_refusal(tmp_path: Path, body: str, recorded_number: bool) -> None:
+    board = Board(tmp_path, "linear")
+    number = board.pull(ownership.marker_line("alice"), author="maxharris1")
+    board.github.pulls[(board.repo, number)]["head"] = OTHER
+    board.put(pr_number=str(number) if recorded_number else None)
+    text = body if body == "No template" else board.ticket.body.replace(
+        "Risk: low", "Risk: low\nTarget branch: not-there")
+    board.intake(replace(board.ticket, body=text))
     recorded = Recorded(board)
 
     assert board.feed() == []
 
-    assert "refused_harnesses" in rows(board.queue.path)[board.key]["waiting_reason"]
-    assert list(flags(board)) == [board.key] and recorded.writes() == recorded.before
+    recorded.held(f"AUT-7 PR #{number} is not on its gitBranchName {board.branch!r}")
+    board.github.pulls[(board.repo, number)]["head"] = board.branch
+    assert board.feed() == [] and flags(board) == {}
+    state = rows(board.queue.path)[board.key]["state"]
+    assert state == ("refused-intake" if body == "No template" else "waiting-blocked")
 
 
-@pytest.mark.parametrize("case", ["missing", "malformed", "missing-id", "feeder-branch", "owned-branch", "owned-pull"])
-def test_shared_natural_intake_holds_invalid_branch(tmp_path: Path, case: str) -> None:
+def test_a_failed_pull_read_keeps_the_strict_hold(tmp_path: Path) -> None:
+    board = Board(tmp_path, "linear", shared=False)
+    interrupted(board, "brief")
+    board.github.pulls[(board.repo, 501)]["head"] = OTHER
+    assert board.feed() == []
+    known, recorded = flags(board), Recorded(board)
+    board.github.fail["pull_state"] = 1
+    board.now[0] += 60
+
+    assert board.feeder.feed_once().errors == 1
+
+    assert flags(board) == known and list(known) == [board.key]
+    item = rows(board.queue.path)[board.key]
+    assert item["state"] == "waiting-blocked" and "PR was not read" in item["waiting_reason"]
+    assert recorded.writes() == recorded.before
+
+
+def test_a_failed_first_pull_read_raises_no_flag(tmp_path: Path) -> None:
+    board = Board(tmp_path, "linear", shared=False)
+    interrupted(board, "brief")
+    recorded = Recorded(board)
+    board.github.fail["pull_state"] = 1
+
+    assert board.feed() == [] and flags(board) == {} and recorded.writes() == recorded.before
+    assert board.feed() == [board.key]
+
+
+def triage(tmp_path: Path) -> Board:
     board = Board(tmp_path, "linear")
     (project,) = board.feeder.config.projects
     assert project.intake is not None
@@ -195,6 +306,12 @@ def test_shared_natural_intake_holds_invalid_branch(tmp_path: Path, case: str) -
         replace(project, intake=replace(project.intake, natural_linear_state="Triage")),))
     board.linear.linear_intake = (  # type: ignore[method-assign]
         lambda ids, state, assignees: list(board.linear.issues) if state == "Triage" else [])
+    return board
+
+
+@pytest.mark.parametrize("case", ["missing", "malformed", "missing-id", "feeder-branch", "owned-branch", "owned-pull"])
+def test_shared_natural_intake_holds_invalid_branch(tmp_path: Path, case: str) -> None:
+    board = triage(tmp_path)
     change = {"missing": {"branch": None}, "malformed": {"branch": "max/aut-7..x"}, "missing-id": {"linear_id": None}}
     if case == "feeder-branch":
         with board.queue.connect() as connection:
@@ -230,6 +347,100 @@ def test_shared_natural_intake_holds_invalid_branch(tmp_path: Path, case: str) -
     board.feed()
     assert flags(board) == {} and len(board.github.pulls) == 1
     assert ("intake-clarify", "grok") in recorded.writes()["jobs"]
+
+
+class Cached(GitHub):
+    """Lists open pull requests as GitHubIntakeClient does: from its cache for OPEN_PULLS_TTL seconds."""
+
+    listed: tuple[float, dict[int, OpenPull]] | None = None
+
+    def open_pull_commits(self, repo: str) -> dict[int, OpenPull]:
+        if self.listed is None or self.clock() - self.listed[0] >= OPEN_PULLS_TTL:
+            self.listed = (self.clock(), super().open_pull_commits(repo))
+        return self.listed[1]
+
+
+@pytest.mark.parametrize("natural", [True, False])
+def test_a_found_pull_is_checked_before_it_is_owned(tmp_path: Path, natural: bool) -> None:
+    board = triage(tmp_path) if natural else Board(tmp_path, "linear")
+    board.github.__class__ = Cached
+    board.github.clock = lambda: board.now[0]
+    number = board.pull(ownership.marker_line("alice"), author="maxharris1")
+    board.put()
+    assert board.github.open_pull_commits(board.repo)[number].branch == board.branch
+    board.github.pulls[(board.repo, number)]["head"] = "max/aut-7-old"
+    recorded = Recorded(board)
+    board.now[0] += 10
+
+    for wait in (0, OPEN_PULLS_TTL):  # the cached list, then a fresh one
+        board.now[0] += wait
+        board.feeder.feed_once()
+        assert flags(board) == {board.key: f"AUT-7 PR #{number} is not on its gitBranchName {board.branch!r}"}
+        assert recorded.writes() == recorded.before and board.told() == []
+
+    board.github.pulls[(board.repo, number)]["head"] = board.branch
+    board.feed()
+    owned = board.row()
+    assert owned is not None and owned.pr_number == str(number) and flags(board) == {}
+
+
+def test_a_failed_pull_read_keeps_the_natural_flag(tmp_path: Path) -> None:
+    board = triage(tmp_path)
+    number = board.pull(ownership.marker_line("alice"), author="maxharris1")
+    board.github.pulls[(board.repo, number)]["head"] = OTHER
+    board.put(pr_number=str(number))
+    board.feed()
+    known, read = flags(board), board.github.branch_pulls
+
+    def fails(repo: str, branch: str) -> tuple[int, ...]:
+        raise RuntimeError("pulls not read")
+
+    board.github.branch_pulls = fails  # type: ignore[method-assign]
+    board.now[0] += 60
+    assert board.feeder.feed_once().errors == 1
+    assert flags(board) == known and list(known) == [board.key]
+    board.github.branch_pulls = read  # type: ignore[method-assign]
+    board.github.pulls[(board.repo, number)]["head"] = board.branch
+    board.feed()
+    assert flags(board) == {}
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
+def test_the_driver_inbox_shows_the_hold_until_the_branch_is_fixed(tmp_path: Path) -> None:
+    board, site, log = Board(tmp_path, "linear"), tmp_path / "site", tmp_path / "poller.log"
+    site.mkdir()
+    log.write_text("", encoding="utf-8")
+
+    def publish() -> None:
+        write_snapshot_pages(site, collect_snapshot(board.queue.path, log, now=time.time()))
+
+    board.now[0] = time.time()
+    board.intake(replace(board.ticket, branch="max/aut-7..x"))
+    assert board.feed() == []
+    publish()
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(site)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    chrome = _Chrome(tmp_path / "profile")
+    flag = "document.querySelector('#in-driver [data-cause=\"linear-branch-invalid\"] .in-what')"
+    try:
+        chrome.send("Page.enable", chrome.session)
+        chrome.send("Page.navigate", chrome.session, url=f"http://127.0.0.1:{server.server_port}/inbox.html")
+        chrome.wait_for("!!document.querySelector('#in-owners button[data-owner=\"driver\"]')", "the inbox")
+        chrome.run("document.querySelector('#in-owners button[data-owner=\"driver\"]').click(); true")
+        chrome.wait_for(f"!!{flag}", "the branch flag")
+        shown = chrome.run(f"{flag}.textContent")
+        assert isinstance(shown, str) and board.key in shown
+        assert str(validate_linear_branch("max/aut-7..x", issue_key=board.key)) in shown
+
+        board.intake(board.ticket)
+        assert board.feed() == [board.key]
+        publish()
+        chrome.wait_for(f"!{flag}", "the driver inbox without the flag, with no reload")
+    finally:
+        chrome.close()
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.mark.parametrize("state", ["fed", "done", "closed"])
