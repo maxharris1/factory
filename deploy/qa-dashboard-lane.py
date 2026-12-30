@@ -26,9 +26,14 @@ from lib.dashboard import EVALS, wait_key, write_snapshot_pages  # noqa: E402
 from lib.dashboard_evals import collect_weekly  # noqa: E402
 from lib.device_pool import SLOTS_TABLE, DevicePool  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
+from lib.dispatcher import Dispatcher  # noqa: E402
 from lib.feeder import ensure_tables as ensure_feeder_tables  # noqa: E402
+from lib.github_actions import GhResult  # noqa: E402
 from lib.job_state import RUN_DIED, record_job_event  # noqa: E402
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml  # noqa: E402
+from lib.orch_yml import LinearConfig, OrchConfig, Project  # noqa: E402
+from lib.poll.http import HTTPResult  # noqa: E402
+from lib.poll.source import LivePollSource  # noqa: E402
 from lib.qa_proof_placement import JOB_CAPABILITIES, measure_host_capabilities  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
 from lib.remote import Exchanged  # noqa: E402
@@ -159,6 +164,20 @@ INBOX_BRIEFS_PREFIX = "/inbox-briefs"
 INBOX_CAPABILITY_PREFIX = "/inbox-capability"
 CAPABILITY_DEVICE = Device("qa-host", 2, {"claude": "claude-bot"}, ssh_alias="qa-host")
 CAPABILITY_HELD, CAPABILITY_FREE = "301", "302"
+INBOX_LINEAR_BRANCH_PREFIX = "/inbox-linear-branch"
+LINEAR_BRANCH_TICKET = "FAC-311"
+LINEAR_BRANCH_BROKEN, LINEAR_BRANCH_FIXED = "Max/Team/FAC-311..Fix", "Max/Team/FAC-311-Fix"
+LINEAR_BRANCH_GO = "<!-- orch:v1 kind=go from=grok-bot role=orchestrator state=building risk=low -->\nGo.\n"
+LINEAR_BRANCH_FACTORY = """---
+base_branch: main
+tickets: linear
+builder: {harness: claude}
+reviewer: {harness: codex}
+review: {rounds: {low: 1, high: 3}, verify: none}
+ship: handoff
+skills: []
+---
+"""
 TICKET_QA_PREFIX = "/ticket-qa"
 INBOX_BRIEFS_READY = {
     "201": {
@@ -1873,6 +1892,69 @@ def seed_inbox_capability(db: Path, evals: Path, now: float) -> tuple[dict, dict
     return after_probe(1), after_probe(0)
 
 
+class LinearTracker:
+    """Answers the poller's Linear and GitHub reads for one ticket with a trusted go and no pull request."""
+
+    def __init__(self, branch: str):
+        self.branch = branch
+
+    def linear(self, url, headers, body, timeout):
+        issue = {
+            "id": "qa-linear-issue", "identifier": LINEAR_BRANCH_TICKET, "gitBranchName": self.branch,
+            "url": f"https://linear.app/qa/issue/{LINEAR_BRANCH_TICKET}", "project": {"id": "qa-linear-project"},
+            "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"id": "qa-linear-go", "body": LINEAR_BRANCH_GO, "createdAt": "2026-12-01T12:00:00Z",
+                 "user": {"id": "qa-user"}},
+            ]},
+        }
+        query = json.loads(body)["query"]
+        if query.startswith("query FactoryStates"):
+            state = {"identifier": LINEAR_BRANCH_TICKET, "branchName": self.branch,
+                     "state": {"name": "In Progress", "type": "started"}}
+            data = {"issues": {"nodes": [state]}}
+        elif query.startswith("query FactoryIssue"):
+            data = {"issue": issue}
+        else:
+            data = {"searchIssues": {"nodes": [issue], "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+        return HTTPResult(200, json.dumps({"data": data}))
+
+    def github(self, argv, timeout):
+        factory = {"encoding": "base64", "content": base64.b64encode(LINEAR_BRANCH_FACTORY.encode()).decode()}
+        return GhResult(0, json.dumps(factory if any("/contents/factory.md" in part for part in argv) else []), "")
+
+    def set_state(self, ticket, state: str) -> None:
+        """The dispatcher's state label has no pull request to go on."""
+
+
+def seed_inbox_linear_branch(db: Path, evals: Path, now: float) -> tuple[dict, dict]:
+    """The snapshots before and after Linear's branch name is corrected, each following a real poll."""
+    queue = SQLiteJobQueue(db, clock=lambda: now)
+    tracker = LinearTracker(LINEAR_BRANCH_BROKEN)
+    trusted = {"linear:qa-user": frozenset({"grok-bot"})}
+    dispatcher = Dispatcher(
+        db, queue, trusted_logins={"linear": trusted}, review_actions=tracker, grok_delivery=tracker,
+    )
+    source = LivePollSource(
+        OrchConfig(
+            poll_seconds=60, linear=LinearConfig("QA_LINEAR_KEY"), trusted_linear_users=trusted,
+            projects=(Project(REPO, factory_ref="main", linear_project_ids=frozenset({"qa-linear-project"})),),
+        ),
+        environ={"QA_LINEAR_KEY": "qa-lane"}, gh_runner=tracker.github, linear_transport=tracker.linear,
+        error_sink=dispatcher.record_poll_error,
+    )
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+
+    def after_poll(branch: str) -> dict:
+        tracker.branch = branch
+        dispatcher.poll_once(source)
+        return dashboard_cli.collect(
+            db, now=now, evals_dir=evals, refresh_seconds=config.refresh_seconds,
+            job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+        )
+
+    return after_poll(LINEAR_BRANCH_BROKEN), after_poll(LINEAR_BRANCH_FIXED)
+
+
 def seed_inbox_acts(db: Path, evals: Path, now: float) -> None:
     seed_inbox_briefs(db, evals, now)
     with sqlite3.connect(db) as connection:
@@ -1958,6 +2040,10 @@ def main() -> int:
     )
     held, placed = seed_inbox_capability(run / "inbox-capability.db", evals, now)
     MountedSite(run / "inbox-capability", held, INBOX_CAPABILITY_PREFIX, poll, lambda _s: placed).mount(http, server)
+    broken, fixed = seed_inbox_linear_branch(run / "inbox-linear-branch.db", evals, now)
+    MountedSite(run / "inbox-linear-branch", broken, INBOX_LINEAR_BRANCH_PREFIX, poll, lambda _s: fixed).mount(
+        http, server
+    )
     drawer = SessionDrawer(http, run / "session-drawer", now)
     drawer.mount(server)
     InboxActs(http, run / "inbox-acts", evals, now).mount(server)
@@ -1978,6 +2064,7 @@ def main() -> int:
     print(f"tickets tree empty: http://127.0.0.1:{actual_port}{TREE_EMPTY_PREFIX}/tickets.html", flush=True)
     print(f"inbox briefs: http://127.0.0.1:{actual_port}{INBOX_BRIEFS_PREFIX}/inbox.html", flush=True)
     print(f"inbox capability: http://127.0.0.1:{actual_port}{INBOX_CAPABILITY_PREFIX}/inbox.html", flush=True)
+    print(f"inbox linear branch: http://127.0.0.1:{actual_port}{INBOX_LINEAR_BRANCH_PREFIX}/inbox.html", flush=True)
     print(f"session drawer: http://127.0.0.1:{actual_port}{DRAWER_PREFIX}/", flush=True)
     print(f"inbox acts: http://127.0.0.1:{actual_port}{INBOX_ACTS_PREFIX}/", flush=True)
     print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)

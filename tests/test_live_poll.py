@@ -131,6 +131,7 @@ class FakeGh:
             for part in call
             if part.startswith(("repos/", "search/"))
         )
+        home = {"full_name": "/".join(endpoint.split("/")[1:3])}
         if "/contents/factory.md" in endpoint:
             if self.fail_factory:
                 return GhResult(1, "", "failed (HTTP 404)")
@@ -151,14 +152,14 @@ class FakeGh:
             value = self.label_events
         elif endpoint.endswith("/pulls"):
             branch = next(part for part in call if part.startswith("head=")).partition(":")[2]
-            value = [{"head": {"ref": branch}, **pull} for pull in self.branch_pulls]
+            value = [{"head": {"ref": branch, "repo": home}, **pull} for pull in self.branch_pulls]
         elif endpoint.endswith("/reviews?per_page=100"):
             value = []
         elif "/pulls/" in endpoint:
             value = {
                 "changed_files": len(self.files or ()),
                 **self.pull,
-                "head": {"sha": self.head, **self.pull.get("head", {})},
+                "head": {"sha": self.head, "repo": home, **self.pull.get("head", {})},
             }
         elif endpoint.endswith("/comments?per_page=100"):
             value = self.comments

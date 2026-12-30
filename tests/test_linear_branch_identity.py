@@ -29,6 +29,7 @@ from tests.test_feeder import headers, rows
 from tests.test_feeder_ownership import Board, GitHub
 from tests.test_intake_assignees import OURS as OUR_USER
 from tests.test_ownership_command import Desk, opened
+from tests.test_poll_graphql import _batch_gh, _graphql_calls
 from tests.two_factories import REPO
 
 NATIVE = "Max/TeamA/AUT-7-Fix-Login"
@@ -627,6 +628,17 @@ class Poll:
         assert self.tracker.issue is not None
         self.tracker.issue["gitBranchName"] = branch
 
+    def say(self, body: str, user: str = "user-1", edited: bool = False) -> None:
+        assert self.tracker.issue is not None
+        self.tracker.issue["comments"]["nodes"].append({
+            "id": "said-1", "body": body, "createdAt": "2026-11-11T13:00:00Z", "user": {"id": user},
+            **({"editedAt": "2026-11-11T13:05:00Z"} if edited else {}),
+        })
+
+    def state(self) -> str:
+        with self.queue.connect() as connection:
+            return str(connection.execute("SELECT workflow_state FROM ticket_state").fetchone()[0])
+
     def know_pull(self, number: str, head: dict[str, object]) -> None:
         self.gh.pull = {"state": "open", "head": head}
         with self.queue.connect() as connection:
@@ -637,11 +649,13 @@ class Poll:
                 f"INSERT INTO {SOURCES_TABLE} (repo, ticket_id, source, pr_number) VALUES (?, 'AUT-7', 'AUT-7', ?)",
                 ("acme/widgets", number))
 
-    def once(self) -> dict[str, str]:
-        source = LivePollSource(
+    def open_source(self, **values: Any) -> LivePollSource:
+        return LivePollSource(
             self.tracker.config, environ={"LINEAR_KEY": "key"}, gh_runner=self.gh, linear_transport=self.transport,
-            error_sink=self.dispatcher.record_poll_error)
-        self.dispatcher.poll_once(source)
+            error_sink=self.dispatcher.record_poll_error, **values)
+
+    def once(self, source: LivePollSource | None = None) -> dict[str, str]:
+        self.dispatcher.poll_once(source or self.open_source())
         with self.queue.connect() as connection:
             return dict(connection.execute(
                 "SELECT ticket_id, detail FROM needs_attention WHERE reason = 'linear-branch-held'").fetchall())
@@ -703,10 +717,71 @@ def test_a_go_on_a_known_pull_request_stays_on_its_branch(tmp_path: Path, branch
     assert poll.once() == {} and poll.target() == ("feature/manually-imported", "22")
 
 
-def test_a_pull_request_from_a_fork_gives_no_branch(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("head_repo", "target"), [
+    ({"full_name": "someone/widgets"}, None),
+    (None, None),  # GitHub's answer once the head repository is deleted
+    ({"full_name": "Acme/Widgets"}, ("patch-1", "22")),
+])
+def test_only_a_pull_request_of_this_repo_gives_its_branch(
+    tmp_path: Path, head_repo: dict[str, str] | None, target: tuple[str, str] | None
+) -> None:
+    poll = Poll(tmp_path, "Max/Team/AUT-7..bad")
+    batch, _ = _batch_gh(number=22, changed_files=0)
+    batch.factory, batch.comments, poll.gh = poll.gh.factory, [], batch
+    pull = {**batch.pull, "head": {**batch.pull["head"], "ref": "patch-1", "repo": head_repo}}
+    poll.know_pull("22", pull["head"])
+    batch.pull = pull
+    now = [1000.0]
+    source = poll.open_source(clock=lambda: now[0])
+
+    seen = [list(poll.once(source))]
+    assert not _graphql_calls(batch), "the first read is REST"
+    now[0] = 1200.0
+    seen.append(list(poll.once(source)))
+    assert _graphql_calls(batch), "the second read is a GraphQL snapshot"
+
+    assert seen == ([["AUT-7"]] * 2 if target is None else [[], []])
+    if target is None:
+        assert poll.queue.claim("claude") is None and not poll.handled()
+    else:
+        assert poll.target() == target
+
+
+ABANDONED = "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator state=abandoned -->\nMax dropped it.\n"
+
+
+@pytest.mark.parametrize(("user", "state", "edited", "ends"), [
+    ("user-1", "abandoned", False, True),
+    ("stranger", "abandoned", False, False),
+    ("user-1", "abandoned", True, False),
+    ("user-1", "building", False, False),
+])
+def test_only_a_trusted_abandonment_passes_the_hold(
+    tmp_path: Path, user: str, state: str, edited: bool, ends: bool
+) -> None:
+    poll = Poll(tmp_path, NATIVE)
+    assert poll.once() == {} and len(poll.queue.outstanding()) == 1
+    poll.name("Max/Team/AUT-7..broken")
+    poll.say(ABANDONED.replace("abandoned", state), user, edited)
+
+    held = poll.once()
+
+    assert (bool(held), poll.state()) == ((False, "abandoned") if ends else (True, "building"))
+    assert ("said-1" in poll.handled()) is ends
+    assert poll.once() == held and bool(poll.queue.outstanding()) is not ends
+    if ends:
+        assert poll.queue.claim("claude") is None
+        poll.name(NATIVE)
+        assert poll.once() == {} and poll.queue.claim("claude") is None
+
+
+def test_a_ticket_abandoned_before_it_had_a_branch_never_starts(tmp_path: Path) -> None:
     poll = Poll(tmp_path, None)
-    poll.know_pull("22", {"ref": "patch-1", "repo": {"full_name": "someone/widgets"}})
-    assert list(poll.once()) == ["AUT-7"] and poll.queue.claim("claude") is None
+    assert list(poll.once()) == ["AUT-7"]
+    poll.say(ABANDONED)
+    assert poll.once() == {} and poll.state() == "abandoned"
+    poll.name(NATIVE)
+    assert poll.once() == {} and poll.queue.claim("claude") is None
 
 
 def test_a_fresh_read_keeps_the_pull_request_the_poll_found() -> None:

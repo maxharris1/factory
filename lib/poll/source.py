@@ -160,9 +160,9 @@ from lib.poll.github import (
     _iso_time,
     _json_documents,
     _latest_head,
-    _on_branch,
     _open_then_newest,
     _open_title,
+    _own_branch,
     _pr_base,
     _pr_head,
     _pull_facts,
@@ -3213,9 +3213,7 @@ class LivePollSource:
             if (stack := self._stack(project.repo, identifier, pull)) is not None:
                 factory = replace(factory, base_branch=stack.branch)
             pull_facts = {**_pull_facts(pull, fresh=fresh), "merged": pull.get("merged") is True}
-            pull_head = _pull_branch(pull)
-            if pull_head.branch is not None and (pull_head.repo or project.repo).lower() == project.repo.lower():
-                branch = pull_head.branch
+            branch = _own_branch(pull, project.repo) or branch
             head = _pr_head(pull, project.repo, pr_number)
             if pull_facts["merged"] and tracked:
                 self._linear_merged(
@@ -3506,11 +3504,7 @@ class LivePollSource:
             "GitHub branch pulls",
         )
         return max(
-            (
-                item for item in pulls
-                if isinstance(item, dict) and _on_branch(item, repo, branch)
-                and isinstance(item.get("head"), dict) and item["head"].get("ref") == branch
-            ),
+            (item for item in pulls if isinstance(item, dict) and _own_branch(item, repo) == branch),
             key=_open_then_newest,
             default=None,
         )

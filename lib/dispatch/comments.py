@@ -812,7 +812,8 @@ class CommentsMixin:
 
     def _held_without_branch(self, ticket: TrackedTicket) -> bool:
         """True while a Linear ticket has no branch to work on. Its comments stay
-        unhandled, so a go is acted on once Linear gives a usable name."""
+        unhandled, so a go is acted on once Linear gives a usable name. Only a trusted
+        abandonment is acted on now."""
         fault = None if ticket.merged or ticket.closed else ticket.branch_fault
         key = (ticket.repo, ticket.ticket_id, attention.LINEAR_BRANCH_HELD)
         with self._connect() as connection:
@@ -824,9 +825,31 @@ class CommentsMixin:
             if raised is not None:
                 self.clear_attention(*key)
             return False
+        if self._abandoned_while_held(ticket):
+            return True
         if raised is None or raised["detail"] != fault[:SHIP_ERROR_LIMIT]:
             self.flag_attention(*key, fault)
         return True
+
+    def _abandoned_while_held(self, ticket: TrackedTicket) -> bool:
+        """A trusted abandonment starts nothing, so it is the one comment a hold lets
+        through. One that is refused stays unhandled, like the others."""
+        if self._finished_identity(ticket.repo, ticket.ticket_id):
+            return self._is_abandoned(ticket.repo, ticket.ticket_id)
+        for comment in sorted(ticket.comments, key=_comment_order):
+            if comment.edited_at is not None or self._is_handled(ticket, comment.id):
+                continue
+            try:
+                fields = parse_comment(comment.body).as_dict()
+            except HandoffError:
+                continue
+            if fields["kind"] != "answers" or fields.get("state") != "abandoned":
+                continue
+            outcome = self._t5_abandoned(ticket, comment, fields)
+            if outcome == "abandoned":
+                self._mark_handled(ticket, comment.id, outcome)
+                return True
+        return False
 
     def _process(self, ticket: TrackedTicket) -> None:
         self._silent_ci_waits.pop((ticket.repo.lower(), ticket.ticket_id), None)
