@@ -16,13 +16,19 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from lib.dashboard_config import is_approver
 from lib.dispatch.constants import HANDED_OFF_EXTERNALLY, NOT_STARTED, TERMINAL_STATES
 from lib.handoff import STATES as WORKFLOW_STATES
+from lib.pr_title import read_sources
 from lib.queue import SLOTS_TABLE
+
+if TYPE_CHECKING:
+    from lib.orch_yml import Approvals
 
 Why = Literal[
     "awaiting-ok",
@@ -229,19 +235,88 @@ def ticket_wait_of(
     ))
 
 
-def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
+ActionChannel = Literal["pre-pr-linear", "pr-backed", "github-issue"]
+_LINEAR_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}")
+_ISSUE_NUMBER = re.compile(r"[1-9][0-9]{0,9}")
+_ASKED_HEAD = {"awaiting-ok": "hold_head", "visual-qa-review": "hold_head", "qa-parked": "paused_head"}
+
+
+@dataclass(frozen=True)
+class TicketActionContext:
+    repo: str
+    ticket_id: str
+    tracker: str
+    pr_number: str | None
+    channel: ActionChannel
+    head: str | None
+    ticket_wait: TicketWait
+
+
+def is_authorized_actor(actor: str, *, approver: str | None, approvals: Approvals | None = None) -> bool:
+    return (
+        approver is not None and is_approver(actor, approver)
+        and (approvals is None or not approvals.listed or approvals.may_approve(actor))
+    )
+
+
+def _action_channel(tracker: str, ticket_id: str, source: str, pr: str | None) -> ActionChannel | None:
+    if tracker not in ("github", "linear"):
+        return None
+    if pr is not None:
+        return "pr-backed" if _ISSUE_NUMBER.fullmatch(pr) else None
+    if source.startswith("#"):
+        return "github-issue" if tracker == "github" and _ISSUE_NUMBER.fullmatch(source[1:]) else None
+    if tracker == "linear" and _LINEAR_KEY.fullmatch(ticket_id):
+        return "pre-pr-linear"
+    return None
+
+
+@contextmanager
+def _read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
     if connection.in_transaction:
-        return _ticket_wait(connection, repo, ticket_id)
+        yield
+        return
     connection.execute("BEGIN")
     try:
-        return _ticket_wait(connection, repo, ticket_id)
+        yield
     finally:
         connection.execute("ROLLBACK")
 
 
-def _ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
+def ticket_action_context(
+    connection: sqlite3.Connection, repo: str, ticket_id: str,
+) -> TicketActionContext | None:
+    from lib.write_gate import recorded_refusal
+
     key = (repo.casefold(), str(ticket_id))
-    return _ticket_waits(connection, {key}).get(key)
+    try:
+        with _read_snapshot(connection):
+            rows = connection.execute(
+                "SELECT tracker FROM tracked_tickets WHERE repo = ? COLLATE NOCASE AND ticket_id = ?", key,
+            ).fetchall()
+            if len(rows) != 1 or recorded_refusal(connection, *key) is not None:
+                return None
+            tracker = rows[0][0]
+            source, pr = read_sources(connection).get(key, ("", None))
+            channel = _action_channel(tracker, key[1], source, pr)
+            if channel is None:
+                return None
+            facts = wait_facts(connection)
+            found = _ticket_waits(connection, {key}, facts).get(key)
+    except sqlite3.Error:
+        return None
+    if found is None:
+        return None
+    head_field = _ASKED_HEAD.get(found.wait.why) if found.wait else None
+    head = facts.get(key, {}).get(head_field) if head_field else None
+    if channel == "pre-pr-linear" or not re.fullmatch(r"[0-9a-f]{40}", head or ""):
+        head = None
+    return TicketActionContext(*key, tracker, pr, channel, head, found)
+
+
+def ticket_wait(connection: sqlite3.Connection, repo: str, ticket_id: str) -> TicketWait | None:
+    key = (repo.casefold(), str(ticket_id))
+    return ticket_waits(connection, [key]).get(key)
 
 
 def ticket_waits(
@@ -250,17 +325,13 @@ def ticket_waits(
     wanted = {(repo.casefold(), str(ticket_id)) for repo, ticket_id in keys}
     if not wanted:
         return {}
-    if connection.in_transaction:
+    with _read_snapshot(connection):
         return _ticket_waits(connection, wanted)
-    connection.execute("BEGIN")
-    try:
-        return _ticket_waits(connection, wanted)
-    finally:
-        connection.execute("ROLLBACK")
 
 
 def _ticket_waits(
-    connection: sqlite3.Connection, wanted: set[tuple[str, str]]
+    connection: sqlite3.Connection, wanted: set[tuple[str, str]],
+    all_facts: dict[tuple[str, str], dict[str, str | None]] | None = None,
 ) -> dict[tuple[str, str], TicketWait]:
     from lib.dashboard import stuck_detail
 
@@ -282,7 +353,8 @@ def _ticket_waits(
     ]
     if not matched:
         return {}
-    all_facts = wait_facts(connection)
+    if all_facts is None:
+        all_facts = wait_facts(connection)
     return {
         key: ticket_wait_of(str(state), bool(stuck), stuck_detail(reason), paused_action, all_facts.get(key, {}))
         for key, state, stuck, reason, paused_action in matched
