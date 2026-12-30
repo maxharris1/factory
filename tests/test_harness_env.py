@@ -590,6 +590,7 @@ def test_a_mac_leaves_a_cache_with_a_locked_subdirectory(
     tmp_path: Path, lock_as_another_account, run, locked: str
 ) -> None:
     environ = _usable(tmp_path)
+    assert run(environ) == (_under(environ), "")
     lock_as_another_account(Path(environ[SHARED_CACHE_ENV]) / "npm" / locked)
     env, log = run(environ)
     assert env == _under(environ, ("npm_config_cache",))
