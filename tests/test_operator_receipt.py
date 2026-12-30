@@ -6,10 +6,12 @@ import stat
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 
 import pytest
 
-from lib import max_actions, ownership
+from lib import linear_act, max_actions, ownership
+from lib.linear_upload import FakeLinear, LinearError
 from lib.orch_yml import Approvals, load_approvals
 from lib.settings_apply import AuditEntry, append_audit
 from tests.test_dashboard import add_job, add_ticket, make_db
@@ -1218,3 +1220,178 @@ def test_guarded_never_writes_orch_db(db, tmp_path, store, binding):
     before = hashlib.sha256(path.read_bytes()).digest()
     assert submit(binding, store, path, Transport((201, "456"))).submitted == "submitted"
     assert hashlib.sha256(path.read_bytes()).digest() == before
+
+
+class UuidLinear(FakeLinear):
+    def __init__(self):
+        super().__init__(issues={"ENG-7": "issue"})
+        self.lookups = []
+        self.markers = []
+        self.posts = []
+        self.timeout = None
+
+    def issue_id(self, identifier):
+        self.lookups.append(identifier)
+        return super().issue_id(identifier)
+
+    def find_comment(self, issue_id, marker):
+        self.markers.append(marker)
+        return super().find_comment(issue_id, marker)
+
+    def comment(self, issue_id, body):
+        self.posts.append((issue_id, body))
+        if self.timeout != "before":
+            self.comments.setdefault(issue_id, []).append((UUID, body))
+        if self.timeout:
+            raise LinearError("commentCreate: TimeoutError")
+        return UUID
+
+
+@pytest.fixture
+def plan_request(db):
+    park_plan_size(db)
+    return linear_act.LinearActRequest(
+        "request_12345678", "alice", "2026-01-01T00:00:00Z", REPO, "ENG-7", "approve-plan",
+        "waiting-max", "plan-size", "123", body("approve-plan", ticket_id="ENG-7", plan_comment_id="123"),
+    )
+
+
+@pytest.fixture
+def client():
+    return UuidLinear()
+
+
+@pytest.fixture
+def apply_plan(tmp_path, root, client):
+    return partial(
+        linear_act.apply, approver="alice", db=tmp_path / "orch.db", clock=lambda: 10, linear=client,
+        approvals=Approvals(logins=frozenset({"alice"})), receipt_dir=root,
+    )
+
+
+def test_linear_act_approve_plan_posts_once_on_pre_pr_linear(db, plan_request, apply_plan, client, store):
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.error, entry.new) == ("applied", None, UUID)
+    marker = f"<!-- dashboard-act {plan_request.id} -->"
+    assert client.posts == [("issue", plan_request.body.rstrip("\n") + "\n\n" + marker)]
+    binding = max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "ENG-7"), "approve-plan")
+    receipt = store.read(binding.binding_key)
+    assert (receipt.actor, receipt.request_id, receipt.submission_state, receipt.comment_id) == (
+        "alice", plan_request.id, "submitted", UUID)
+
+
+@pytest.mark.parametrize("source,pr", [("ENG-7", "42"), ("#7", None)])
+@pytest.mark.parametrize("guarded", [False, True])
+def test_linear_act_refuses_pr_backed_and_non_linear_channels(
+    db, tmp_path, plan_request, client, root, source, pr, guarded,
+):
+    source_row(db, "ENG-7", source, pr)
+    db.commit()
+    options = dict(receipt_dir=root, approvals=Approvals()) if guarded else {}
+    entry = linear_act.apply(
+        plan_request, approver="alice", db=tmp_path / "orch.db", clock=lambda: 10, linear=client, **options,
+    )
+    assert (entry.result, entry.error) == ("refused", "not-pre-pr-linear")
+    assert not (client.lookups or client.markers or client.posts or root.exists())
+
+
+def test_linear_act_without_receipt_dir_is_unchanged(tmp_path, plan_request, client, root):
+    entry = linear_act.apply(plan_request, approver="alice", db=tmp_path / "orch.db", clock=lambda: 10, linear=client)
+    assert (entry.result, entry.new, len(client.posts)) == ("applied", UUID, 1)
+    assert not root.exists()
+
+
+def test_linear_act_adopts_existing_marker_without_a_receipt(plan_request, apply_plan, client):
+    client.comments["issue"] = [(UUID, f"<!-- dashboard-act {plan_request.id} -->")]
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.new) == ("applied", UUID)
+    assert client.posts == []
+
+
+def test_linear_act_timeout_after_commit_is_found_and_never_reposted(plan_request, apply_plan, client):
+    client.timeout = "after"
+    for _ in range(2):
+        entry = apply_plan(plan_request)
+        assert (entry.result, entry.error, entry.new) == ("applied", None, UUID)
+    repeat = apply_plan(replace(plan_request, id="request_87654321"))
+    assert (repeat.result, repeat.error, repeat.new) == ("refused", "already-posted", UUID)
+    assert client.markers[-1] == f"<!-- dashboard-act {plan_request.id} -->"
+    assert len(client.posts) == 1
+
+
+def test_linear_act_timeout_before_commit_suppresses_ambiguous_retry(plan_request, apply_plan, client):
+    client.timeout = "before"
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.error) == ("failed", "linear-uncertain")
+    repeat = apply_plan(replace(plan_request, id="request_87654321"))
+    assert (repeat.result, repeat.error, repeat.new) == ("refused", "receipt-ambiguous", None)
+    assert len(client.posts) == 1
+
+
+def test_linear_act_repeated_clicks_with_new_request_ids_post_once(plan_request, apply_plan, client):
+    assert apply_plan(plan_request).result == "applied"
+    for request_id in ("request_87654321", "request_00000000"):
+        entry = apply_plan(replace(plan_request, id=request_id))
+        assert (entry.result, entry.error, entry.new) == ("refused", "already-posted", UUID)
+    assert len(client.posts) == 1
+
+
+def test_linear_act_stale_wait_refuses_without_posting(db, plan_request, apply_plan, client, spooled):
+    entry = apply_plan(replace(plan_request, expect_why="question"))
+    assert (entry.result, entry.error) == ("refused", "changed")
+    db.execute("UPDATE ticket_state SET paused_question_id = '124'")
+    db.execute("UPDATE plan_events SET comment_id = '124'")
+    db.commit()
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.error) == ("refused", "already-answered")
+    assert not (client.lookups or client.markers or client.posts)
+    current = max_actions.binding_for(max_actions.ticket_action_context(db, REPO, "ENG-7"), "approve-plan")
+    assert current.binding_key != spooled.binding.binding_key
+
+
+def test_linear_act_pr_attached_during_issue_lookup_stops_submission(db, plan_request, apply_plan, client, monkeypatch):
+    def attach_pr(ticket):
+        source_row(db, ticket, ticket, "42")
+        db.commit()
+        return "issue"
+
+    monkeypatch.setattr(client, "issue_id", attach_pr)
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.error) == ("refused", "changed")
+    assert not (client.markers or client.posts)
+
+
+@pytest.mark.parametrize("actor,approvals", [
+    ("bob", Approvals()), ("alice", None), ("alice", Approvals(logins=frozenset({"bob"}))),
+])
+def test_linear_act_unauthorized_actor_touches_nothing(plan_request, apply_plan, client, root, actor, approvals):
+    entry = apply_plan(replace(plan_request, actor=actor), approvals=approvals)
+    assert (entry.result, entry.error) == ("refused", "not-approver")
+    assert not (client.lookups or client.markers or client.posts or root.exists())
+
+
+def test_linear_act_unsafe_receipt_store_never_posts(plan_request, apply_plan, client, root):
+    root.mkdir()
+    root.chmod(0o755)
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.error) == ("refused", "receipt-ambiguous")
+    assert client.posts == []
+
+
+def test_linear_act_invalid_receipt_id_never_posts(plan_request, apply_plan, client, root):
+    entry = apply_plan(replace(plan_request, id="short"))
+    assert (entry.result, entry.error) == ("refused", "bad-receipt-id")
+    assert not (client.lookups or client.posts or root.exists())
+
+
+def test_linear_act_issue_lookup_failure_leaves_no_receipt(plan_request, apply_plan, client, root):
+    client.issues.clear()
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.error) == ("failed", "issue: KeyError")
+    assert not (client.posts or root.exists())
+
+
+def test_linear_act_unconfirmed_comment_id_is_ambiguous(plan_request, apply_plan, client, monkeypatch):
+    monkeypatch.setattr(client, "comment", lambda issue, body: "invalid")
+    entry = apply_plan(plan_request)
+    assert (entry.result, entry.error, entry.new) == ("refused", "receipt-ambiguous", None)

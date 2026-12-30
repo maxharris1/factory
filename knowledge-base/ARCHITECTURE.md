@@ -393,6 +393,13 @@ The [private receipt store](../lib/max_actions.py) keeps one receipt per key in 
 for a missing receipt. The [store tests](../tests/test_operator_receipt.py) cover
 symlinks, foreign owners, loose modes and mismatched content, which it refuses.
 
+[Linear action application](../lib/linear_act.py) accepts only pre-PR Linear
+tickets. Passing `receipt_dir` to `apply` requires explicit `approvals`. A repeat
+click checks the original request's receipt and, when needed, its Linear comment
+marker. A confirmed or uncertain post blocks another write for the same binding
+([retry tests](../tests/test_operator_receipt.py)). The [settings worker](../lib/settings_apply.py)
+omits `receipt_dir` and still checks the incoming request's marker.
+
 ## Two routing questions
 
 Which harness was assigned to build or review? Which cloud runner actually executed
