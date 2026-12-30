@@ -710,3 +710,37 @@ def test_release_preview_cli_matches_statuses_to_canonical_tickets(release_cli):
     lower = replace(related, receipt=replace(related.receipt, blocked_by=(("team-8", "started"),)))
     release_cli.write(linear=lower, statuses={**STATUSES, relation: still_open})
     assert release_cli() == (2, "", UNREADABLE)
+
+
+@pytest.mark.parametrize("related", ["linear", "github"])
+@pytest.mark.parametrize("filed", [BLOCKER.repo, LINEAR_REPO, GITHUB_REPO])
+def test_release_preview_cli_relation_on_one_side_never_changes_the_other(release_cli, related, filed):
+    blocker = replace(BLOCKER, repo=filed)
+    policy = replace(POLICY, dependency=blocker)
+    pinned = {"linear": replace(CLI_LINEAR, policy=policy), "github": replace(GITHUB, policy=policy)}
+    own = pinned[related]
+    named = {**pinned, related: replace(own, receipt=replace(own.receipt, blocked_by=((BLOCKER.key, "started"),)))}
+    for statuses, shown in (
+        (STATUSES, "ready"),
+        ({BLOCKER: RefStatus(Progress.UNFINISHED)}, "waits (blocker-closed)"),
+        ({}, "waits (blocker-unreadable)"),
+    ):
+        for sides in (pinned, named):
+            release_cli.write(**sides, blocker=asdict(blocker), statuses=statuses)
+            code, out, err = release_cli()
+            assert (code, err) == (0, "")
+            assert out.splitlines()[1:3] == [f"- linear: {shown}", f"- github: {shown}"]
+
+    def relation(side, **changes):
+        return replace(side, receipt=replace(side.receipt, blocked_by=(("TEAM-8", "started"),), **changes))
+
+    misfiled = relation(own, repo=(GITHUB_REPO if related == "linear" else LINEAR_REPO))
+    lines = []
+    for across in (pinned, {tracker: relation(side) for tracker, side in pinned.items()}):
+        release_cli.write(**{**across, related: misfiled}, blocker=asdict(blocker), statuses={
+            **STATUSES, Ref("linear", OTHER_REPO, "TEAM-8"): RefStatus(Progress.OPEN),
+        })
+        code, out, err = release_cli()
+        assert (code, err) == (0, "")
+        lines.append(out.splitlines()[1 if related == "linear" else 2])
+    assert lines == [f"- {related}: waits (blocker-open, repo-mismatch)"] * 2

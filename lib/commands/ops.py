@@ -56,6 +56,7 @@ from lib.eval_report import (
     render_qa,
 )
 from lib.config_overlay import overlay_path
+from lib.feeder.gates import gate_lines
 from lib.feeder.template import IntakeIssue
 from lib.feeder_gates import Ref, RefStatus
 from lib.orch_yml import Approvals, OrchConfig, approvals as config_approvals, load_orch_yml, parse_bind
@@ -1002,11 +1003,13 @@ def _release_fixtures(
             raise ValueError("a side has no configured project")
         receipt = _decode(IntakeIssue, _read_object(receipts / f"{tracker}.json"))
         for key, _ in receipt.blocked_by:
-            related = _canonical_ref(Ref("linear", consumer.repo, key))
-            if key in linear:
-                statuses[related] = linear[key]
+            _canonical_ref(Ref("linear", consumer.repo, key))
         sides[tracker] = _decode(ReleaseSide, side, project=project, config=config, receipt=receipt)
-    return _decode(ReleasePair, pair, **sides), statuses
+    release = _decode(ReleasePair, pair, **sides)
+    # Every ref either side looks up, so no side's status depends on what the other side's receipt names.
+    looked_up = {release.blocker}.union(*(gate_lines(side.receipt).blocked_by for side in sides.values()))
+    statuses.update({ref: linear[ref.key] for ref in looked_up if ref.key in linear})
+    return release, statuses
 
 
 def _canonical_ref(ref: Ref) -> Ref:
