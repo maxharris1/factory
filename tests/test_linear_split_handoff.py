@@ -7,9 +7,10 @@ import pytest
 
 from lib.dispatch import plan
 from lib.dispatch.constants import SIZE_APPROVAL_STALE
+from lib.queue import JobRequest, SQLiteJobQueue, ensure_ticket_state_table
 from tests.test_approver_credential import MAX
 from tests.test_dispatcher import GO, job_count
-from tests.test_plan_size import APPROVALS, SplitFlow, estimated, size_wakes
+from tests.test_plan_size import APPROVALS, SplitFlow, estimated, plan_header, size_wakes
 
 FINGERPRINT = "a" * 64
 OTHER = "b" * 64
@@ -80,6 +81,36 @@ def test_github_size_hold_is_not_a_linear_plan(tmp_path: Path) -> None:
     with flow.queue.connect() as connection:
         assert plan.parked_linear_plan(connection, flow.snapshot()) is None
     assert claim(flow) == "not-parked"
+
+
+def test_stopped_plan_is_not_a_live_size_hold(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path, tickets="linear")
+    job = flow.claim("plan")
+    assert flow.say("500", plan_header("ac=met") + estimated(760), "claude-login") == "waiting-max-size"
+    assert flow.queue.stop(job.id, actor=MAX).outcome == "stopped"
+    with flow.queue.connect() as connection:
+        hold = plan.parked_linear_plan(connection, flow.snapshot())
+    assert (hold, claim(flow)) == (None, "not-parked")
+    assert decisions(flow) == []
+
+
+@pytest.mark.parametrize("with_state", [False, True], ids=["queue-only", "no-plan-events"])
+@pytest.mark.parametrize("operation", ["read", "claim"])
+def test_queue_without_dispatch_state_has_no_hold(tmp_path: Path, with_state: bool, operation: str) -> None:
+    ticket = SplitFlow(tmp_path, tickets="linear").snapshot()
+    queue = SQLiteJobQueue(tmp_path / "fresh.db", clock=lambda: 1000)
+    with queue.connect() as connection:
+        if with_state:
+            ensure_ticket_state_table(connection)
+        if operation == "read":
+            assert plan.parked_linear_plan(connection, ticket) is None
+        else:
+            assert plan.claim_linear_split_decision(
+                connection, ticket, plan_comment_id="500", fingerprint=FINGERPRINT,
+                decided_by=MAX, decision_id="first", now=1000,
+            ) == "not-parked"
+        assert not connection.in_transaction
+        assert not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'linear_split_decisions'").fetchone()
 
 
 def test_decision_for_another_plan_does_not_block_resume(tmp_path: Path) -> None:
@@ -155,6 +186,29 @@ def test_active_harness_work_blocks_claim(tmp_path: Path, state: str) -> None:
         connection.execute("UPDATE jobs SET state = ? WHERE action = 'plan'", (state,))
     assert claim(flow) == "active-work"
     assert decisions(flow) == []
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+@pytest.mark.parametrize(
+    "work",
+    [
+        JobRequest("Owner/Repo", "42", "qa", "qa", "200", 600),
+        JobRequest(
+            "Owner/Repo", "42", "review", "codex", "200", 600, detail='{"source":"qa-evidence","qa_gate":"report"}',
+        ),
+    ],
+    ids=["qa", "report-review"],
+)
+def test_qa_and_report_reviews_block_claim_until_done(tmp_path: Path, work: JobRequest, state: str) -> None:
+    flow = parked(tmp_path)
+    job = flow.queue.enqueue(work, dedupe_key="earlier-ready")
+    if state == "running":
+        assert flow.queue.claim(work.recipient) is not None
+    assert claim(flow) == "active-work"
+    assert decisions(flow) == []
+    if state == "running":
+        flow.queue.finish(job.id, owner=work.recipient, handoff_comment_id="501")
+        assert claim(flow) == "claimed"
 
 
 def test_only_the_newest_parked_size_plan_can_be_claimed(tmp_path: Path) -> None:

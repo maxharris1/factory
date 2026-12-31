@@ -450,6 +450,8 @@ class ParkedLinearPlan(NamedTuple):
 def parked_linear_plan(connection: sqlite3.Connection, ticket: TrackedTicket) -> ParkedLinearPlan | None:
     if ticket.factory.tickets != "linear":
         return None
+    if not _table_exists(connection, "ticket_state") or not _table_exists(connection, "plan_events"):
+        return None
     row = connection.execute(
         """
         SELECT paused_question_id, paused_plan_text, paused_generation
@@ -458,7 +460,7 @@ def parked_linear_plan(connection: sqlite3.Connection, ticket: TrackedTicket) ->
           ON event.repo = state.repo AND event.ticket_id = state.ticket_id
          AND event.comment_id = state.paused_question_id
         WHERE state.repo = ? AND state.ticket_id = ? AND state.workflow_state = 'waiting-max'
-          AND event.outcome = 'waiting-max-size'
+          AND COALESCE(state.stuck, 0) = 0 AND event.outcome = 'waiting-max-size'
           AND paused_plan_text IS NOT NULL AND paused_generation IS NOT NULL
         """,
         (ticket.repo.lower(), ticket.ticket_id),
@@ -503,7 +505,7 @@ def claim_linear_split_decision(
     decision_id: str,
     now: float,
 ) -> DecisionClaim:
-    from lib.dispatch.retry import _harness_job_active
+    from lib.dispatch.retry import _cancelled_slot_held
     from lib.wait_brief import immediate
 
     if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
@@ -524,7 +526,16 @@ def claim_linear_split_decision(
         ).fetchone()
         if newest[0] != plan_comment_id:
             return "superseded"
-        if _harness_job_active(connection, key):
+        active = connection.execute(
+            """
+            SELECT 1 FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND recipient != 'grok'
+              AND state IN ('queued', 'running')
+            LIMIT 1
+            """,
+            key,
+        ).fetchone()
+        if active is not None or _cancelled_slot_held(connection, key, harness_only=True):
             return "active-work"
         prior = _split_decision_fingerprint(connection, plan_key)
         if prior is not None:

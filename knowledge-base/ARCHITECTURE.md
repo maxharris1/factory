@@ -107,8 +107,10 @@ An ordinary size approval never grants consent to split. The
 [dispatcher](../lib/dispatch/plan.py) records one split fingerprint per repository,
 ticket and plan comment in `linear_split_decisions`. The claim takes the same
 SQLite write lock as an as-is resume and requires the newest plan to remain
-parked with no active harness job. A matching retry returns `partial`. A different
-fingerprint leaves the decision unchanged. Once claimed, an as-is approval for
+parked. A stuck ticket has no live size hold. Queued or running jobs on the
+ticket block the claim, including QA jobs and evidence reviews. Grok wakes
+are exempt. A matching retry returns `partial`. A different fingerprint leaves
+the decision unchanged. Once claimed, an as-is approval for
 that plan records `size-approval-stale` without requesting another size review
 ([decision and replay tests](../tests/test_linear_split_handoff.py)).
 
