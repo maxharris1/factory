@@ -7,7 +7,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 
@@ -24,6 +24,7 @@ from lib.intake_live import (
     LINEAR_ISSUE_RELATION_CREATE_MUTATION,
     LINEAR_RELATIONS_PAGE,
     LINEAR_RELATIONS_QUERY,
+    LINEAR_SPLIT_CHILDREN_QUERY,
     LINEAR_SPLIT_ISSUE_QUERY,
     LINEAR_SPLIT_SOURCE_QUERY,
     LINEAR_TEAM_SCOPE_QUERY,
@@ -53,7 +54,7 @@ from tests.test_linear_split_create import (
     _relation,
     _SharedLinearSplitStore,
 )
-from tests.test_plan_size import APPROVALS, SplitFlow, estimated, plan_header, size_wakes
+from tests.test_plan_size import APPROVALS, SplitFlow, estimated, plan_header, post, size_wakes
 
 FINGERPRINT = "a" * 64
 OTHER = "b" * 64
@@ -102,11 +103,13 @@ PLAN = (
 )
 
 
-def orch_yml(approver: str = "owner") -> str:
+def orch_yml(approver: str = "owner", *others: str) -> str:
+    users = (approver, *others)
+    trusted = "".join(f"  {user}: [codex-bot]\n" for user in users)
     return (
         "poll_seconds: 60\nlinear:\n  api_key_env: LINEAR_API_KEY\n"
         "projects:\n  - repo: Owner/Repo\n    factory_ref: main\n    linear_project_ids: [project-uuid-1]\n"
-        f"trusted_linear_users:\n  {approver}: [codex-bot]\napprover_linear_users: [{approver}]\n"
+        f"trusted_linear_users:\n{trusted}approver_linear_users: [{', '.join(users)}]\n"
         "dashboard:\n  settings:\n    spool: /srv/spool\n    spool_owner: dash\n    approver: alice\n"
     )
 
@@ -180,6 +183,8 @@ class PreviewDesk:
                 desk.events.append(document["query"])
                 query, key = document["query"], document["variables"].get("issue")
                 desk.on_request(query)
+                if desk.status != 200:
+                    return HTTPResult(desk.status, "{}")
                 if query == LINEAR_SPLIT_ISSUE_QUERY:
                     reply = {"data": {"issue": desk.reply["issue"]}}
                 elif query == LINEAR_RELATIONS_QUERY:
@@ -241,8 +246,33 @@ class PreviewDesk:
             "--orch", str(self.orch), "--db", str(self.db), *flags,
         ])
 
-    def accept(self, fingerprint: str, state: str = "Todo") -> int:
-        return self.run("--child-state", state, "--fingerprint", fingerprint, command="accept")
+    def accept(self, fingerprint: str, state: str = "Todo", *, actor: str = "linear:owner") -> int:
+        return self.run("--child-state", state, "--fingerprint", fingerprint, command="accept", actor=actor)
+
+    def mutations(self) -> list[str]:
+        return [q for q in self.events if q in (LINEAR_ISSUE_CREATE_MUTATION, LINEAR_ISSUE_RELATION_CREATE_MUTATION)]
+
+    def during(self, query: str, change: Callable[[], None]) -> None:
+        def on_request(sent: str) -> None:
+            if sent == query:
+                change()
+
+        self.on_request = on_request
+
+    def interrupt_second_create(self, fingerprint: str, capsys) -> None:
+        def fail_second(query: str) -> None:
+            self.status = 500 if query == LINEAR_ISSUE_CREATE_MUTATION and len(self.issues) == 1 else 200
+
+        self.on_request = fail_second
+        assert self.accept(fingerprint) == 7
+        self.on_request = lambda query: None
+        out, err = capsys.readouterr()
+        assert "write-unconfirmed" in err
+        assert out == "part-1 AUT-11 created\n"
+        assert self.events[-1] == LINEAR_SPLIT_CHILDREN_QUERY
+        assert self.mutations() == [LINEAR_ISSUE_CREATE_MUTATION] * 2
+        assert (len(self.issues), self.relations) == (1, [])
+        self.events.clear()
 
     def previewed(self, capsys, state: str = "Todo") -> str:
         assert self.run("--child-state", state, "--json") == 0
@@ -455,6 +485,227 @@ def test_accept_requires_the_exact_previewed_fingerprint(desk: PreviewDesk, caps
         (fingerprint, "part-1"), (fingerprint, "part-2"),
     ]
     assert desk.relations == [[issue["id"] for issue in desk.issues]]
+
+
+@pytest.mark.parametrize("desk", ["github", "linear"], indirect=True)
+@pytest.mark.parametrize("change", ["description", "labels", "plan", "after-claim"])
+def test_accept_rereads_live_parent_and_refuses_drift(desk: PreviewDesk, capsys, change: str) -> None:
+    fingerprint = desk.previewed(capsys)
+
+    def edit_parent() -> None:
+        desk.reply = _changed(desk.reply, "issue.description", SOURCE_BODY.replace("Goal\nG", "Goal\nChanged"))
+
+    if change == "description":
+        edit_parent()
+    elif change == "labels":
+        desk.reply = _changed(desk.reply, "issue.labels", _page({"name": "risk: high"}))
+    elif change == "plan":
+        if desk.home == "github":
+            desk.pull_comment["updated_at"] = "2026-12-29T13:00:00Z"
+        else:
+            desk.reply["comment"]["editedAt"] = "2026-12-29T13:00:00Z"
+    else:
+        desk.during(LINEAR_SPLIT_CHILDREN_QUERY, edit_parent)
+
+    code = desk.accept(fingerprint)
+    out, err = capsys.readouterr()
+    if change == "after-claim":
+        assert code == 7 and "stale-proposal" in err
+        assert [row[0] for row in decisions(desk.flow)] == [fingerprint]
+    else:
+        if change == "plan":
+            assert code == 4 and "plan-edited" in out
+        else:
+            assert code == 5 and "fingerprint-mismatch" in err
+        assert decisions(desk.flow) == []
+    assert desk.mutations() == []
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_accept_refuses_active_work(desk: PreviewDesk, capsys, state: str) -> None:
+    fingerprint = desk.previewed(capsys)
+    queue = desk.flow.queue
+    queue.enqueue(JobRequest("Owner/Repo", TICKET, "build", "claude", "501", 600), dedupe_key="active-build")
+    if state == "running":
+        assert queue.claim("claude") is not None
+
+    assert desk.accept(fingerprint) == 6
+    assert "active-work: nothing was created" in capsys.readouterr().err
+    assert (decisions(desk.flow), desk.mutations()) == ([], [])
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_accept_refuses_superseded_plan(desk: PreviewDesk, capsys, parked: bool) -> None:
+    fingerprint = desk.previewed(capsys)
+    desk.database(
+        "INSERT INTO plan_events VALUES ('owner/repo', ?, '501', ?)", TICKET,
+        "waiting-max-size" if parked else "queued-plan-build",
+    )
+    if parked:
+        desk.database("UPDATE ticket_state SET paused_question_id = '501' WHERE ticket_id = ?", TICKET)
+        desk.pull_comment["id"] = 501
+
+    assert desk.accept(fingerprint) == (5 if parked else 6)
+    assert ("fingerprint-mismatch" if parked else "superseded: nothing was created") in capsys.readouterr().err
+    assert (decisions(desk.flow), desk.mutations()) == ([], [])
+
+
+@pytest.mark.parametrize("when", ["before", "reading", "after-claim", "budget-wait", "blocker"])
+def test_accept_refuses_stale_authority(desk: PreviewDesk, capsys, when: str) -> None:
+    if when == "budget-wait":
+        desk.page_relations(13)
+    fingerprint = desk.previewed(capsys)
+    desk.events.clear()
+    desk.gh_calls.clear()
+
+    def revoke() -> None:
+        desk.orch.write_text(orch_yml("other"), encoding="utf-8")
+
+    if when == "before":
+        revoke()
+    elif when == "budget-wait":
+        desk.on_sleep = revoke
+    else:
+        trigger = {
+            "reading": LINEAR_SPLIT_ISSUE_QUERY, "after-claim": LINEAR_SPLIT_CHILDREN_QUERY,
+            "blocker": LINEAR_BLOCKS_QUERY,
+        }[when]
+        desk.during(trigger, revoke)
+
+    if when in ("before", "reading"):
+        before = desk.stored()
+        assert desk.accept(fingerprint) == 1
+        assert capsys.readouterr() == ("", "linear-split accept: unauthorized\n")
+        assert desk.stored() == before
+        assert decisions(desk.flow) == []
+        if when == "before":
+            assert (desk.events, desk.gh_calls) == ([], [])
+    else:
+        assert desk.accept(fingerprint) == 7
+        assert "write-refused" in capsys.readouterr().err
+        assert [row[0] for row in decisions(desk.flow)] == [fingerprint]
+    assert desk.mutations() == ([LINEAR_ISSUE_CREATE_MUTATION] * 2 if when == "blocker" else [])
+
+
+@pytest.mark.parametrize("when", ["before", "reading", "decider-removed", "actor-removed", "invalid-config"])
+def test_accept_refuses_stale_authority_on_replay(desk: PreviewDesk, capsys, when: str) -> None:
+    fingerprint = desk.previewed(capsys)
+    desk.interrupt_second_create(fingerprint, capsys)
+
+    def revoke() -> None:
+        remaining = "owner" if when == "actor-removed" else "other"
+        desk.orch.write_text("[" if when == "invalid-config" else orch_yml(remaining), encoding="utf-8")
+
+    if when == "before":
+        revoke()
+    else:
+        desk.orch.write_text(orch_yml("owner", "other"), encoding="utf-8")
+        desk.during(LINEAR_SPLIT_ISSUE_QUERY if when == "reading" else LINEAR_SPLIT_CHILDREN_QUERY, revoke)
+
+    assert desk.accept(fingerprint, actor="linear:other") == 7
+    expected = "untrusted-decision-author" if when in ("before", "reading") else "write-refused"
+    assert expected in capsys.readouterr().err
+    assert desk.mutations() == []
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_competing_decisions_refused(desk: PreviewDesk, capsys, monkeypatch, concurrent: bool) -> None:
+    states = ["Todo", "In Progress"]
+    fingerprints = [desk.previewed(capsys, state) for state in states]
+    if concurrent:
+        start = Barrier(2, timeout=10)
+
+        def compete(*args, **kwargs):
+            start.wait()
+            return plan.claim_linear_split_decision(*args, **kwargs)
+
+        monkeypatch.setattr(ops, "claim_linear_split_decision", compete)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(desk.accept, fingerprints, states))
+        assert sorted(results) == [0, 6]
+        winner = fingerprints[results.index(0)]
+    else:
+        winner = fingerprints[0]
+        assert desk.accept(winner) == 0
+        before = decisions(desk.flow)
+        assert desk.accept(fingerprints[1], states[1]) == 6
+        assert decisions(desk.flow) == before
+
+    assert "competing-decision: nothing was created" in capsys.readouterr().err
+    assert [row[0] for row in decisions(desk.flow)] == [winner]
+    assert desk.mutations() == [LINEAR_ISSUE_CREATE_MUTATION] * 2 + [LINEAR_ISSUE_RELATION_CREATE_MUTATION]
+    assert desk.relations == [["child-11", "child-12"]]
+    markers = [marker for issue in desk.issues for marker in find_child_markers(issue["description"])[0]]
+    assert [(marker.fingerprint, marker.part_id) for marker in markers] == [(winner, "part-1"), (winner, "part-2")]
+
+
+@pytest.mark.parametrize("first", ["go", "accept"])
+def test_competing_decisions_refused_with_go(desk: PreviewDesk, capsys, monkeypatch, first: str) -> None:
+    fingerprint = desk.previewed(capsys)
+    flow = desk.flow
+    desk.database("UPDATE handled_comments SET ticket_id = ? WHERE ticket_id = '42'", TICKET)
+    desk.database("UPDATE jobs SET ticket_id = ? WHERE ticket_id = '42'", TICKET)
+    desk.database(
+        "UPDATE jobs SET detail = json_set(detail, '$.size_inputs.ticket_id', ?) WHERE action = 'clarify'", TICKET,
+    )
+    flow.now[0] += 10
+    post(flow, "501", GO.format(state="building"), MAX, flow.now[0])
+    both_read = Barrier(2, timeout=10)
+    committed = Event()
+
+    def ordered(name, decide):
+        def compete(*args, **kwargs):
+            both_read.wait()
+            if name != first:
+                assert committed.wait(10)
+            result = decide(*args, **kwargs)
+            committed.set()
+            return result
+
+        return compete
+
+    monkeypatch.setattr(ops, "claim_linear_split_decision", ordered("accept", plan.claim_linear_split_decision))
+    monkeypatch.setattr(flow.dispatcher, "_resume_paused", ordered("go", flow.dispatcher._resume_paused))
+    ticket = replace(flow.snapshot(), ticket_id=TICKET)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        accept = worker.submit(desk.accept, fingerprint)
+        flow.dispatcher.process(ticket)
+        code = accept.result()
+
+    outcome = flow.dispatcher._handled_outcome(ticket, "501")
+    with flow.queue.connect() as connection:
+        builds = connection.execute("SELECT count(*) FROM jobs WHERE action = 'build'").fetchone()[0]
+    if first == "go":
+        assert (outcome, desk.state(), builds) == ("resumed-build", "building", 1)
+        assert code == 3 and "not-parked" in capsys.readouterr().err
+        assert (decisions(flow), desk.mutations()) == ([], [])
+    else:
+        assert (outcome, desk.state(), builds) == (SIZE_APPROVAL_STALE, "waiting-max", 0)
+        assert code == 0
+        assert [row[0] for row in decisions(flow)] == [fingerprint]
+        assert desk.relations == [["child-11", "child-12"]]
+
+
+def test_partial_creation_resumes_through_reconciler(desk: PreviewDesk, capsys) -> None:
+    fingerprint = desk.previewed(capsys)
+    desk.interrupt_second_create(fingerprint, capsys)
+    [(stored, decision_id, state, created_at, _)] = decisions(desk.flow)
+    assert (stored, state) == (fingerprint, "claimed")
+    desk.orch.write_text(orch_yml("owner", "other"), encoding="utf-8")
+
+    assert desk.accept(fingerprint, actor="linear:other") == 0
+    assert capsys.readouterr().out == "part-1 AUT-11 adopted\npart-2 AUT-12 created\n"
+    assert desk.mutations() == [LINEAR_ISSUE_CREATE_MUTATION, LINEAR_ISSUE_RELATION_CREATE_MUTATION]
+    assert desk.relations == [["child-11", "child-12"]]
+    assert [row[:4] for row in decisions(desk.flow)] == [(fingerprint, decision_id, "partial", created_at)]
+    with desk.flow.queue.connect() as connection:
+        [(decided_by,)] = connection.execute("SELECT decided_by FROM linear_split_decisions")
+    assert decided_by == "linear:owner"
+
+    desk.events.clear()
+    assert desk.accept(fingerprint) == 0
+    assert capsys.readouterr().out == "part-1 AUT-11 adopted\npart-2 AUT-12 adopted\n"
+    assert (desk.mutations(), len(desk.issues), desk.relations) == ([], 2, [["child-11", "child-12"]])
 
 
 @pytest.mark.parametrize(
