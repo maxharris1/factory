@@ -1130,6 +1130,152 @@ def test_ac3_a_pin_that_expires_takes_its_partner_with_it(tmp_path):
     }
 
 
+def rebuilt_unpaired(run):
+    run.intake.diff = None
+    run.feeder.verified_pins = run.intake.gated_pins(pairings=[])
+
+
+@pytest.mark.parametrize("stage,check", [
+    ("recheck", PairedConsumer.poll), ("claim", PairedConsumer.claimed), ("handoff", PairedConsumer.gate),
+])
+def test_ac3_a_recorded_pair_needs_a_reader_that_still_pairs_it(tmp_path, stage, check):
+    run = PairedConsumer(tmp_path)
+    run.poll()
+    run.restart()
+    rebuilt_unpaired(run)
+    check(run), check(run)
+    assert run.intake.history() == both("stale", FED, REFRESHED, (stage, "stale", "unauthorized-mode"))
+    assert run.claimed() is None
+
+
+@pytest.mark.parametrize("elapsed,claimed", [(-20, "TEAM-10"), (1, None)])
+def test_ac3_a_claim_records_that_a_pair_expired(tmp_path, elapsed, claimed):
+    run = PairedConsumer(tmp_path)
+    run.poll()
+    run.intake.now[0] += lifecycle.POLICY.max_read_age_seconds + elapsed
+    run.restart()
+    if claimed:
+        assert run.claimed() == claimed
+        return
+    run.intake.changes = {LINEAR_B: lifecycle.without_approval}
+    assert run.claimed() is run.claimed() is None
+    expired = both("stale", FED, REFRESHED, ("claim", "stale", "stale-read"))
+    assert run.intake.history() == expired
+    run.intake.changes = {}
+    run.poll()
+    assert run.claimed() is None and run.intake.history() == expired
+
+
+def test_ac3_a_poll_never_extends_a_pair_that_expired(tmp_path):
+    run = PairedConsumer(tmp_path)
+    run.intake.now[0] += lifecycle.POLICY.max_read_age_seconds + 1
+    assert run.intake.queue.claim("claude") is None
+    run.poll()
+    assert run.intake.history() == both("stale", FED, ("recheck", "stale", "stale-read"))
+
+
+@pytest.mark.parametrize("polled", [False, True])
+def test_ac3_a_new_decision_on_a_replaced_correction_ends_the_old_partner(tmp_path, polled):
+    run = PairedConsumer(tmp_path)
+    run.poll()
+    run.intake.now[0] += 10
+    replace_correction(run)
+    stamp(run.intake, "TEAM-9", 77, MOVED, DIGEST)
+    run.restart()
+    if polled:
+        run.poll()
+    assert run.claimed() is None
+    assert run.intake.history()["TEAM-7"] == ("stale", [FED, REFRESHED, ("intake", "stale", PARTNER)])
+    stamp(run.intake, "TEAM-7", 42, PR.head_sha, lifecycle.DIGEST)
+    assert run.claimed() == "TEAM-10"
+
+
+@pytest.mark.parametrize("check", [PairedConsumer.poll, PairedConsumer.claimed, PairedConsumer.gate])
+@pytest.mark.parametrize("open_blocker", ["TEAM-7", "TEAM-9"])
+def test_ac3_a_pair_with_one_completed_side_still_records_both_decisions(tmp_path, monkeypatch, open_blocker, check):
+    relations = tuple((key, "started" if key == open_blocker else "completed") for key in ("TEAM-7", "TEAM-9"))
+    made = lifecycle.consumer
+    monkeypatch.setattr(lifecycle, "consumer", lambda key, *blockers: replace(made(key, *blockers), blocked_by=relations))
+    run = PairedConsumer(tmp_path / "replaced")
+    assert run.intake.history() == both("fresh", FED)
+    replace_correction(run)
+    check(run)
+    assert {state for state, _ in run.intake.history().values()} == {"stale"}
+    assert run.claimed() is None
+    assert PairedConsumer(tmp_path / "unchanged").claimed() == "TEAM-10"
+
+
+def test_ac3_a_retried_feed_renews_both_decisions_of_a_replaced_correction(tmp_path, monkeypatch):
+    intake = PairedIntake(tmp_path, lifecycle.consumer("TEAM-10", "TEAM-7", "TEAM-9"))
+    with monkeypatch.context() as patch:
+        patch.setattr(intake.linear, "post_linear_comment", raising)
+        assert intake.poll(intake.gated_pins()) == []
+    assert intake.history() == both("fresh", FED)
+    intake.changes, intake.diff = {LINEAR_B: lifecycle.approved_at(MOVED)}, replace(DIFF, head_sha=MOVED)
+    assert intake.poll(intake.gated_pins(**REPLACED)) == ["TEAM-10"]
+    assert intake.history() == {
+        "TEAM-7": ("fresh", [FED, ("intake", "stale", PARTNER), FED]),
+        "TEAM-9": ("fresh", [FED, ("intake", "stale", "replaced-decision"), FED]),
+    }
+
+
+def test_ac3_a_pair_with_an_unrecorded_side_is_refused(tmp_path):
+    run = PairedConsumer(tmp_path)
+    with run.intake.queue.connect() as db:
+        db.execute("DELETE FROM verified_pins WHERE blocker = 'TEAM-9'")
+    assert run.claimed() is None
+    assert run.intake.history() == {"TEAM-7": ("stale", [FED, ("claim", "stale", "unauthorized-mode")])}
+
+
+def test_ac3_one_new_decision_before_the_pairing_does_not_cover_the_pair(tmp_path, monkeypatch):
+    monkeypatch.setattr(PairedIntake, "gated_pins", lambda self: VerifiedPins(PIN_POLICIES, self.read))
+    run = PairedConsumer(tmp_path)
+    monkeypatch.undo()
+    stamp(run.intake, "TEAM-9", 77, MOVED, DIGEST)
+    replace_correction(run)
+    assert run.claimed() is None
+    assert {state for state, _ in run.intake.history().values()} == {"stale"}
+    stamp(run.intake, "TEAM-7", 42, PR.head_sha, lifecycle.DIGEST)
+    stamp(run.intake, "TEAM-9", 77, MOVED, DIGEST)
+    assert run.claimed() == "TEAM-10"
+
+
+@pytest.mark.parametrize("tick", [0, 1])
+@pytest.mark.parametrize("head", [HEAD, MOVED])
+@pytest.mark.parametrize("check", [PairedConsumer.poll, PairedConsumer.claimed, PairedConsumer.gate])
+def test_ac3_a_check_covers_only_the_decision_it_read(tmp_path, check, head, tick):
+    run = PairedConsumer(tmp_path, reviewed=check is PairedConsumer.gate)
+    intake, native, stamped = run.intake, run.intake.native, []
+
+    def stamping():
+        if not stamped:
+            intake.now[0] += tick
+            stamp(intake, "TEAM-9", 77, head, DIGEST)
+            stamped.append(intake.history()["TEAM-9"])
+        return native()
+
+    intake.native = stamping
+    run.feeder.verified_pins = intake.gated_pins()
+    outcome = check(run)
+    assert stamped and intake.history()["TEAM-9"] == stamped[0]
+    if check is not PairedConsumer.poll:
+        assert outcome == (None if check is PairedConsumer.claimed else lifecycle.REFUSED)
+
+
+def test_ac3_a_stamp_between_the_check_and_the_claim_refuses_it(tmp_path, monkeypatch):
+    run = PairedConsumer(tmp_path)
+    claim = SQLiteJobQueue.claim
+
+    def stamped_first(queue, *args, **kwargs):
+        monkeypatch.undo()
+        stamp(run.intake, "TEAM-9", 77, HEAD, DIGEST)
+        return claim(queue, *args, **kwargs)
+
+    monkeypatch.setattr(SQLiteJobQueue, "claim", stamped_first)
+    assert run.claimed() is None
+    assert run.claimed() == "TEAM-10"
+
+
 @pytest.mark.parametrize("fed,pins", [
     (["TEAM-10"], {}), (["TEAM-10"], {"pairings": [replace(PIN_PAIR, authorized=False)], "enabled": False}),
     ([], {"pairings": [replace(PIN_PAIR, authorized=False)]}),
@@ -1198,8 +1344,9 @@ def test_ac3_restart_requires_new_decision(tmp_path):
         run.feeder = intake.feeder(intake.gated_pins(*args, **kwargs))
         run.poll()
 
+    refused = both("stale", FED, ("claim", "stale", "stale-read"))
+    assert intake.history() == refused
     polled()
-    refused = both("stale", FED, ("recheck", "stale", STALE_READ))
 
     def assert_still_refused():
         with intake.queue.connect() as db:

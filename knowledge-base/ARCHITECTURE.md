@@ -232,9 +232,12 @@ and preserves the earlier events
 ([lifecycle tests](../tests/test_verified_dependency_lifecycle.py)).
 The `paired_pins` table records pins that go stale together. `claim_order` skips a ticket
 that has any unless the caller names each pin decision it has just checked, so a plain or
-device claim never takes that work, even after a restart. `claim_checked` in the
+device claim never takes that work, even after a restart. A decision is named by the id of
+the event that stamped it, so a check never covers a later stamp. `claim_checked` in the
 [ship gate module](../lib/dispatch/holds.py) reads the proof, records a failure at the
-`claim` stage before any work starts, then claims
+`claim` stage before any work starts, then claims. A recorded pair fails at recheck, claim
+and handoff once it expires, when the current pins no longer pair it, or when one side has
+no pin. No recheck extends an expired pair
 ([paired claim tests](../tests/test_correction_gate.py)).
 
 The [feeder](../lib/feeder/runner.py) takes an optional `VerifiedPins` port: the
@@ -307,9 +310,12 @@ reconcile them first ([gate tests](../tests/test_correction_gate.py)).
 both again, plus every other enrolled consumer's read of the original, whose review history
 can show that an approval was the original's. If one of those reads fails, both edges are
 refused. When a recheck, claim or handoff finds either pin stale, expired or different from
-its recorded decision, both go stale and both need a new decision. Intake also asks the port
-about a consumer that no blocker holds, so an invalid pairing still holds it after native
-completion ([pin stage tests](../tests/test_correction_gate.py)).
+its recorded decision, both go stale and both need a new decision. Stamping other work on
+one side also ends the other side's decision, and pins stamped before their pairing was
+recorded go stale. Intake pins both sides when a pair releases an open blocker, even if the
+other blocker completed. It also asks the port about a consumer that no blocker holds, so an
+invalid pairing still holds it after native completion
+([pin stage tests](../tests/test_correction_gate.py)).
 
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or
