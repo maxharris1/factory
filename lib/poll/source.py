@@ -844,9 +844,7 @@ class LivePollSource:
         self._discovery_reserve = 0
         if self._linear_due:
             self._cycles_until_linear = self._linear_every
-            self._linear_requests = 0
-            self._linear_complexity = 0
-            self._linear_discovery_spent = 0
+            self._open_linear_window()
         self._cycles_until_linear -= 1
         self._cycle_errors = []
         self._cycle_deferrals = {}
@@ -859,6 +857,22 @@ class LivePollSource:
                 # Linear cycle, untouched and unacked.
                 self._dirty = {}
                 self._dirty_fetched = {}
+
+    def _open_linear_window(self) -> None:
+        self._linear_requests = 0
+        self._linear_complexity = 0
+        self._linear_discovery_spent = 0
+
+    def wait_for_linear(self, requests: int = 1) -> bool:
+        """For a command outside the poll cycle: unless the budget window has room for this many more
+        requests, sleep a whole window out and open the next. True when it slept, so what was read
+        before is old. A rate-limit backoff is not slept out: the next request reports it."""
+        if self._linear_backoff_active() or self._linear_request_available(None, reserve=requests - 1):
+            return False
+        self.warn(f"Linear budget used up; waiting {self._linear_window_seconds}s for the next window")
+        self.sleep(self._linear_window_seconds)
+        self._open_linear_window()
+        return True
 
     def _begin_webhook_cycle(self) -> None:
         """Snapshot the dirty queue and the tickets with active jobs.

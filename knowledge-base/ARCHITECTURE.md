@@ -129,6 +129,10 @@ It repeats the preview's checks and live reads and refuses any other fingerprint
 without writing. Only then does it claim the decision and create the children in
 Linear, reading the source again before each write. The claimed plan stays parked
 ([accept and resume tests](../tests/test_linear_split_handoff.py)).
+In a shared repo, a ticket that is not this Factory's is refused before the claim, and
+the [write gate](../lib/write_gate.py) checks its ownership again at every write. A split
+that needs more Linear requests than one budget window allows waits for the next window
+and rereads the source before it writes again.
 
 The [private Linear split receipt](../lib/max_actions.py) groups children and
 blocker relations by repository, parent issue, plan comment and fingerprint.

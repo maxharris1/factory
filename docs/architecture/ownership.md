@@ -103,7 +103,9 @@ With no pull request, they also refuse a name that differs from the recorded bra
 
 Every GitHub and Linear write of the poller passes [one gate](../../lib/write_gate.py),
 as do the QA, cloud build, settings and `orch retry` writes. The
-[gate tests](../../tests/test_write_gate.py) cover each of them. These are not checked:
+[gate tests](../../tests/test_write_gate.py) cover each of them. The writes of
+`linear-split accept` pass it too
+([tests](../../tests/test_linear_split_handoff.py)). These are not checked:
 
 - an agent's own `gh` and `git` calls. No job starts for a ticket that is not yours,
   but an agent is not stopped from touching another pull request;

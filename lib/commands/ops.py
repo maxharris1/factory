@@ -59,12 +59,12 @@ from lib.eval_report import (
 )
 from lib.config_overlay import overlay_path
 from lib.dispatch.plan import claim_linear_split_decision, parked_linear_plan
-from lib.dispatch.types import TrackedTicket
+from lib.dispatch.types import ForeignTicketError, TrackedTicket
 from lib.factory_md import FactoryConfig, FactoryContext, min_version_fault, parse_factory_md
 from lib.feeder.gates import gate_lines
 from lib.feeder.template import IntakeIssue
 from lib.feeder_gates import Ref, RefStatus
-from lib.intake_live import LinearIntakeClient
+from lib.intake_live import LinearIntakeClient, LinearWriteRefused, LinearWriteUnconfirmed
 from lib.linear_split import (
     LINEAR_ISSUE_ID_QUERY,
     LinearIssueSnapshot,
@@ -87,6 +87,7 @@ from lib.release_coordination import ReleasePair, ReleaseSide, preview_release, 
 from lib.remote import SshTransport
 from lib.state_backup import BackupError
 from lib.wait import WaitError
+from lib.write_gate import WriteGate
 from lib.commands.common import (
     DB_ENV,
     ROOT,
@@ -909,10 +910,15 @@ def _operator_config(path: Path) -> tuple[OrchConfig | None, str | None, Approva
     return config, settings.approver, config_approvals(config)
 
 
+def _open_read_only(db: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    connection.execute("PRAGMA query_only = ON")
+    return connection
+
+
 @contextlib.contextmanager
 def _read_only_db(db: Path) -> Iterator[sqlite3.Connection]:
-    with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as connection:
-        connection.execute("PRAGMA query_only = ON")
+    with contextlib.closing(_open_read_only(db)) as connection:
         yield connection
 
 
@@ -1123,7 +1129,7 @@ def _linear_split(argv: list[str]) -> int:
     """Preview the split of one parked Linear plan without writing, or accept its exact previewed fingerprint.
 
     Exit codes: 0 proposal or accepted, 1 unauthorized, 2 usage or refused input, 3 no parked plan, 4 preview with
-    defects only, 5 fingerprint mismatch, 6 claim refused, 7 creation stopped.
+    defects only, 5 fingerprint mismatch, 6 not this Factory's ticket or claim refused, 7 creation stopped.
     """
     parser = _Parser(prog="python3 -m lib.commands.ops linear-split", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1163,7 +1169,7 @@ def _linear_split(argv: list[str]) -> int:
         if project is None or not project.linear_project_ids:
             return fail(f"{repo} has no Linear project in orch.yml", 2)
         db = _db_path(args.db)
-        with _linear_split_reader(config) as (client, factory_for):
+        with _linear_split_reader(config, db) as (client, factory_for, gate):
             factory = factory_for(project).config
             if factory.tickets != "linear":
                 return fail(f"{repo} factory.md does not take Linear tickets", 2)
@@ -1187,12 +1193,16 @@ def _linear_split(argv: list[str]) -> int:
             if args.command == "accept" and result.proposal is not None:
                 if result.proposal.fingerprint != args.fingerprint:
                     return fail("fingerprint-mismatch: the live split is not the one named; preview it again", 5)
+                try:
+                    gate.ticket(project.repo, args.ticket)
+                except ForeignTicketError:
+                    return fail("not-owned: nothing was created", 6)
                 decision = _claim_split(db, ticket, source.issue_id, parked.plan_comment_id, args.fingerprint, args.actor)
                 if isinstance(decision, str):
                     return fail(f"{decision}: nothing was created", 3 if decision == "not-parked" else 6)
                 created = create_linear_split_children(
-                    result.proposal, decision, client=_PlanBoundClient(client, plan_pr), target=target,
-                    approvals=approvals, activate=True,
+                    result.proposal, decision, client=_SplitWriter(client, plan_pr, project.repo, args.ticket),
+                    target=target, approvals=approvals, activate=True,
                 )
                 for child in created.children:
                     print(f"{child.part_id} {child.identifier} {'adopted' if child.adopted else 'created'}")
@@ -1238,26 +1248,61 @@ def _claim_split(
     return LinearSplitDecision(issue_id, plan_comment_id, fingerprint, decided_by, decision_id, decided_at)
 
 
-class _PlanBoundClient(LinearIntakeClient):
-    """Reads the plan from its own pull request on every recheck, which names only the comment."""
+class _SplitWriter(LinearIntakeClient):
+    """Creates the children of one parent, for as many Linear budget windows as that takes.
 
-    def __init__(self, client: LinearIntakeClient, plan_pr: str | None) -> None:
+    Every write is checked as the parent's by the write gate. A read may wait for the next window; a
+    write never does, and is refused when a wait came after the source recheck that allowed it."""
+
+    def __init__(self, client: LinearIntakeClient, plan_pr: str | None, repo: str, ticket: str) -> None:
         super().__init__(client.source, client.repo_for_project)
         self._plan_pr = plan_pr
+        self._parent = (repo, ticket)
+        self._rechecked = False
+        # The preview's reads were the issue's id, its source and its team. A recheck, the reads after it and
+        # the write take one request more, and one is spare for a second page of children or blockers.
+        self._recheck_and_write = client.source._linear_requests + 2
+
+    def _wait(self, requests: int) -> None:
+        if self.source.wait_for_linear(requests):
+            self._rechecked = False
+
+    def _request(self, query: str, variables: dict[str, object]) -> dict[str, Any]:
+        self._wait(1)
+        return super()._request(query, variables)
+
+    def _mutate(
+        self, name: str, query: str, variables: dict[str, object],
+    ) -> dict[str, Any] | LinearWriteUnconfirmed | LinearWriteRefused:
+        if not self._rechecked:
+            return LinearWriteRefused(name, "the Linear budget ran out after the source was reread; accept again")
+        # ours: a blocker is a child just created or an outside issue, which no owned row names.
+        with self.source.write_scope(*self._parent, ours=True):
+            return super()._mutate(name, query, variables)
+
+    def linear_issue_id(self, key: str) -> Any:
+        return self._request(LINEAR_ISSUE_ID_QUERY, {"issue": key}).get("issue")
 
     def linear_split_source(
         self, issue_id: str, plan_comment_id: str, *, plan_pr: str | None = None,
     ) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot]:
+        self._wait(self._recheck_and_write)
+        self._rechecked = True
         return super().linear_split_source(issue_id, plan_comment_id, plan_pr=plan_pr or self._plan_pr)
 
 
 @contextlib.contextmanager
 def _linear_split_reader(
-    config: OrchConfig,
-) -> Iterator[tuple[LinearIntakeClient, Callable[[Project], FactoryContext]]]:
+    config: OrchConfig, db: Path,
+) -> Iterator[tuple[LinearIntakeClient, Callable[[Project], FactoryContext], WriteGate]]:
+    def log(line: str) -> None:
+        print(f"linear-split: {line}", file=sys.stderr, flush=True)
+
     repos = {project_id: project.repo for project in config.projects for project_id in project.linear_project_ids}
     with LivePollSource(config) as source:
-        yield LinearIntakeClient(source, repos), source.factory_context
+        gate = WriteGate(lambda: _open_read_only(db), config, log, pull_body=source.github.pull_body)
+        source.write_gate, source.warning_sink = gate, log
+        yield LinearIntakeClient(source, repos), source.factory_context, gate
 
 
 def _linear_split_inputs(
