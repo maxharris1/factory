@@ -470,7 +470,7 @@ def parked_linear_plan(connection: sqlite3.Connection, ticket: TrackedTicket) ->
 
 SplitBasisRefusal = Literal["not-parked", "superseded", "active-work"]
 DecisionClaim = Literal["claimed", "partial", "competing-decision"] | SplitBasisRefusal
-DecisionCompletion = Literal["done", "not-claimed", "not-owned"] | SplitBasisRefusal
+DecisionCompletion = Literal["done", "not-claimed", "not-owned", "unauthorized"] | SplitBasisRefusal
 
 
 class CompletedLinearSplit(NamedTuple):
@@ -592,27 +592,37 @@ def _advance_split_decision(
     fingerprint: str,
     state: Literal["partial", "done"],
     now: float,
+    *,
+    decision_id: str | None = None,
 ) -> bool:
     if not _table_exists(connection, "linear_split_decisions"):
         return False
-    return connection.execute(
-        """
+    query = """
         UPDATE linear_split_decisions SET state = ?, updated_at = ?
         WHERE repo = ? AND ticket_id = ? AND plan_comment_id = ? AND fingerprint = ?
           AND state IN ('claimed', 'partial')
-        """,
-        (state, now, *key, fingerprint),
-    ).rowcount == 1
+    """
+    params: list[object] = [state, now, *key, fingerprint]
+    if decision_id is not None:
+        query += " AND decision_id = ?"
+        params.append(decision_id)
+    return connection.execute(query, params).rowcount == 1
 
 
 def mark_linear_split_partial(
-    connection: sqlite3.Connection, ticket: TrackedTicket, *, plan_comment_id: str, fingerprint: str, now: float,
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    *,
+    plan_comment_id: str,
+    fingerprint: str,
+    now: float,
+    decision_id: str | None = None,
 ) -> bool:
     from lib.wait_brief import immediate
 
     plan_key = (ticket.repo.lower(), ticket.ticket_id, plan_comment_id)
     with immediate(connection):
-        return _advance_split_decision(connection, plan_key, fingerprint, "partial", now)
+        return _advance_split_decision(connection, plan_key, fingerprint, "partial", now, decision_id=decision_id)
 
 
 def _close_queued_jobs(connection: sqlite3.Connection, key: tuple[str, str], now: float) -> None:
@@ -642,6 +652,8 @@ def complete_linear_split_decision(
     now: float,
     shared_repo: bool = False,
     shared_owner: str | None = None,
+    decision_id: str | None = None,
+    check_authority: Callable[[sqlite3.Connection, str], Literal["unauthorized", "not-owned"] | None] | None = None,
 ) -> DecisionCompletion:
     from lib.wait_brief import immediate
 
@@ -652,12 +664,31 @@ def complete_linear_split_decision(
         with immediate(connection):
             if (refusal := _split_basis_refusal(connection, ticket, plan_comment_id)) is not None:
                 return refusal
-            if shared_repo:
+            if check_authority is not None:
+                row = None
+                if _table_exists(connection, "linear_split_decisions"):
+                    query = """
+                        SELECT decided_by FROM linear_split_decisions
+                        WHERE repo = ? AND ticket_id = ? AND plan_comment_id = ? AND fingerprint = ?
+                          AND state IN ('claimed', 'partial')
+                    """
+                    params: list[object] = [*key, plan_comment_id, fingerprint]
+                    if decision_id is not None:
+                        query += " AND decision_id = ?"
+                        params.append(decision_id)
+                    row = connection.execute(query, params).fetchone()
+                if row is None:
+                    return "not-claimed"
+                if (auth_refusal := check_authority(connection, str(row[0]))) is not None:
+                    return auth_refusal
+            elif shared_repo:
                 from lib.write_gate import WriteScope, refusal as ownership_refusal
 
                 if ownership_refusal(connection, shared_owner, WriteScope(ticket.repo, ticket.ticket_id)) is not None:
                     return "not-owned"
-            if not _advance_split_decision(connection, (*key, plan_comment_id), fingerprint, "done", now):
+            if not _advance_split_decision(
+                connection, (*key, plan_comment_id), fingerprint, "done", now, decision_id=decision_id,
+            ):
                 return "not-claimed"
             if not write_workflow_state(
                 connection, *key, "abandoned", source="plan-linear-split", at=now,

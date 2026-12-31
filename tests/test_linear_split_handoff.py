@@ -3,12 +3,13 @@ import json
 import os
 import stat
 import sqlite3
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 
 import pytest
 
@@ -2049,3 +2050,236 @@ def test_concurrent_accepts_of_same_decision_preserve_completed_replay(
     assert desk.accept(fp, receipt_dir=dir1) == 0
     replay_out, replay_err = capsys.readouterr()
     assert (replay_out, replay_err, desk.events, desk.mutations()) == (r1.render(), "", [], [])
+
+
+def _fail_final_blocker_read_once(desk: PreviewDesk, fp: str, capsys) -> actions.LinearSplitReceipt:
+    block_reads = 0
+
+    def fail_third(query: str) -> None:
+        nonlocal block_reads
+        if query == LINEAR_BLOCKS_QUERY:
+            block_reads += 1
+            desk.status = 503 if block_reads >= 3 else 200
+        else:
+            desk.status = 200
+
+    desk.on_request = fail_third
+    assert desk.accept(fp) == 7
+    desk.on_request = lambda query: None
+    desk.status = 200
+    capsys.readouterr()
+    stored = desk.receipt(fp)
+    assert stored is not None and stored.stopped is not None
+    assert stored.blockers == (actions.LinearSplitBlockerReceipt("part-1", "part-2", "added", ("relation-1",)),)
+    return stored
+
+
+@pytest.mark.parametrize("case", ["part-1-removed", "part-2-replaced", "part-1-replaced", "both-unchanged"])
+def test_partial_receipt_reuses_prior_blocker_only_when_both_endpoints_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, case: str,
+) -> None:
+    desk = PreviewDesk(tmp_path, monkeypatch, "linear")
+    fp = desk.previewed(capsys)
+    _fail_final_blocker_read_once(desk, fp, capsys)
+
+    if case == "part-1-removed":
+        desk.issues[:] = [issue for issue in desk.issues if issue["identifier"] != "AUT-11"]
+        desk.relations.clear()
+
+        def fail_create(query: str) -> None:
+            desk.status = 500 if query == LINEAR_ISSUE_CREATE_MUTATION else 200
+
+        desk.on_request = fail_create
+    elif case == "part-2-replaced":
+        for issue in desk.issues:
+            if issue["identifier"] == "AUT-12":
+                issue["id"] = "child-13"
+                issue["identifier"] = "AUT-13"
+                issue["gitBranchName"] = "Max/AUT-13-part-2"
+        desk.relations.clear()
+        desk.on_request = lambda query: setattr(desk, "status", 503 if query == LINEAR_BLOCKS_QUERY else 200)
+    elif case == "part-1-replaced":
+        for issue in desk.issues:
+            if issue["identifier"] == "AUT-11":
+                issue["id"] = "child-14"
+                issue["identifier"] = "AUT-14"
+                issue["gitBranchName"] = "Max/AUT-14-part-1"
+        desk.relations.clear()
+        desk.on_request = lambda query: setattr(desk, "status", 503 if query == LINEAR_BLOCKS_QUERY else 200)
+    else:
+        desk.on_request = lambda query: setattr(desk, "status", 503 if query == LINEAR_BLOCKS_QUERY else 200)
+
+    assert desk.accept(fp) == 7
+    desk.on_request = lambda query: None
+    desk.status = 200
+    out, _ = capsys.readouterr()
+    stored = desk.receipt(fp)
+    assert stored is not None and stored.stopped is not None
+    assert out == stored.render()
+    if case == "both-unchanged":
+        assert "blocks-read-failed" in stored.stopped
+        assert [(c.part_id, c.issue_key) for c in stored.children] == [("part-1", "AUT-11"), ("part-2", "AUT-12")]
+        assert stored.blockers == (actions.LinearSplitBlockerReceipt("part-1", "part-2", "added", ("relation-1",)),)
+    else:
+        assert stored.blockers == (actions.LinearSplitBlockerReceipt("part-1", "part-2", "missing"),)
+        assert "relation-1" not in out
+        assert "status=added" not in out
+        if case == "part-1-removed":
+            assert "write-unconfirmed" in stored.stopped
+            assert [(c.part_id, c.issue_key) for c in stored.children] == [("part-2", "AUT-12")]
+        elif case == "part-2-replaced":
+            assert "blocks-read-failed" in stored.stopped
+            assert [(c.part_id, c.issue_key) for c in stored.children] == [("part-1", "AUT-11"), ("part-2", "AUT-13")]
+        else:
+            assert "blocks-read-failed" in stored.stopped
+            assert [(c.part_id, c.issue_key) for c in stored.children] == [("part-1", "AUT-14"), ("part-2", "AUT-12")]
+
+
+@pytest.mark.parametrize("case", ["actor-revoked", "decider-revoked", "ownership-lost", "control-retained"])
+def test_completion_rechecks_authority_after_acquiring_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, case: str,
+) -> None:
+    desk = PreviewDesk(tmp_path, monkeypatch, "linear")
+    if case == "ownership-lost":
+        desk.share()
+    elif case == "decider-revoked":
+        desk.orch.write_text(orch_yml("owner", "other"), encoding="utf-8")
+    fp = desk.previewed(capsys)
+    if case == "decider-revoked":
+        _fail_final_blocker_read_once(desk, fp, capsys)
+
+    lock_acquired = Event()
+    holder_errors: list[BaseException] = []
+
+    def hold_write_lock() -> None:
+        conn = sqlite3.connect(desk.db, timeout=10, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            lock_acquired.set()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                stored = desk.receipt(fp)
+                if stored is not None and stored.stopped is None:
+                    break
+                time.sleep(0.01)
+            else:
+                raise TimeoutError("receipt did not appear before deadline")
+            if case == "actor-revoked":
+                desk.orch.write_text(orch_yml("other"), encoding="utf-8")
+                conn.execute("ROLLBACK")
+            elif case == "decider-revoked":
+                desk.orch.write_text(orch_yml("other"), encoding="utf-8")
+                conn.execute("ROLLBACK")
+            elif case == "ownership-lost":
+                conn.execute(f"UPDATE {ownership.TABLE} SET state = ?", (ownership.HANDING_OFF,))
+                conn.execute("COMMIT")
+            else:
+                conn.execute("ROLLBACK")
+        except BaseException as exc:
+            holder_errors.append(exc)
+            lock_acquired.set()
+        finally:
+            conn.close()
+
+    holder: Thread | None = None
+    block_reads = 0
+    target_block_read = 2 if case == "decider-revoked" else 3
+
+    def trigger_lock(query: str) -> None:
+        nonlocal block_reads, holder
+        if query == LINEAR_BLOCKS_QUERY:
+            block_reads += 1
+            if block_reads == target_block_read and holder is None:
+                holder = Thread(target=hold_write_lock, daemon=True)
+                holder.start()
+                assert lock_acquired.wait(10)
+
+    desk.on_request = trigger_lock
+    actor = "linear:other" if case == "decider-revoked" else "linear:owner"
+    code = desk.accept(fp, actor=actor)
+    desk.on_request = lambda query: None
+    assert holder is not None
+    holder.join(timeout=10)
+    assert not holder_errors
+    out, err = capsys.readouterr()
+
+    if case == "control-retained":
+        assert (code, err) == (0, "")
+        assert [(row[0], row[2]) for row in decisions(desk.flow)] == [(fp, "done")]
+        assert desk.state() == "abandoned"
+    else:
+        assert code == 7
+        expected_reason = "not-owned" if case == "ownership-lost" else "unauthorized"
+        assert expected_reason in err
+        assert [(row[0], row[2]) for row in decisions(desk.flow)] == [(fp, "partial")]
+        assert desk.state() == "waiting-max"
+        stored = desk.receipt(fp)
+        assert stored is not None and stored.stopped is not None and expected_reason in stored.stopped
+        assert out == stored.render()
+
+
+def _copy_sqlite(src: Path, dst: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        target = Path(f"{dst}{suffix}")
+        if target.exists():
+            target.unlink()
+    with closing(sqlite3.connect(src)) as src_conn, closing(sqlite3.connect(dst)) as dst_conn:
+        src_conn.backup(dst_conn)
+
+
+def test_retry_and_replay_ignore_receipt_from_another_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    desk = PreviewDesk(tmp_path, monkeypatch, "linear")
+    fp = desk.previewed(capsys)
+    backup = tmp_path / "parked-backup.db"
+    _copy_sqlite(desk.db, backup)
+    dir_a = tmp_path / "receipts-a"
+    dir_b = tmp_path / "receipts-b"
+
+    assert desk.accept(fp, receipt_dir=dir_a) == 0
+    capsys.readouterr()
+    receipt_a = desk.receipt(fp, receipt_dir=dir_a)
+    assert receipt_a is not None and receipt_a.stopped is None
+    assert [c.status for c in receipt_a.children] == ["created", "created"]
+
+    _copy_sqlite(backup, desk.db)
+    assert desk.accept(fp, receipt_dir=dir_b) == 0
+    out_b, err_b = capsys.readouterr()
+    receipt_b = desk.receipt(fp, receipt_dir=dir_b)
+    assert receipt_b is not None and receipt_b.stopped is None
+    assert receipt_b.decision_id != receipt_a.decision_id
+    assert [c.status for c in receipt_b.children] == ["adopted", "adopted"]
+    assert (out_b, err_b) == (receipt_b.render(), "")
+
+    desk.events.clear()
+    assert desk.accept(fp, receipt_dir=dir_b) == 0
+    assert capsys.readouterr() == (receipt_b.render(), "")
+    assert desk.events == []
+
+    # Replaying from A against B's completed database must fail instead of returning A's old decision receipt.
+    desk.events.clear()
+    assert desk.accept(fp, receipt_dir=dir_a) == 2
+    replay_a_out, replay_a_err = capsys.readouterr()
+    assert replay_a_out == ""
+    assert "receipt-dir:" in replay_a_err
+    assert desk.events == []
+
+    # On a fresh restore, a 503 on LINEAR_SPLIT_CHILDREN_QUERY must not copy A's old children or relation.
+    _copy_sqlite(backup, desk.db)
+    desk.on_request = lambda query: setattr(desk, "status", 503 if query == LINEAR_SPLIT_CHILDREN_QUERY else 200)
+    assert desk.accept(fp, receipt_dir=dir_a) == 7
+    desk.on_request = lambda query: None
+    desk.status = 200
+    retry_out, retry_err = capsys.readouterr()
+    assert "reconcile-read-failed" in retry_err
+    [(stored_fp, new_decision_id, stored_state, _, _)] = decisions(desk.flow)
+    assert (stored_fp, stored_state) == (fp, "partial")
+    assert new_decision_id not in (receipt_a.decision_id, receipt_b.decision_id)
+    stored_a = desk.receipt(fp, receipt_dir=dir_a)
+    assert stored_a is not None and stored_a.stopped is not None
+    assert stored_a.decision_id == new_decision_id
+    assert stored_a.children == ()
+    assert stored_a.blockers == (actions.LinearSplitBlockerReceipt("part-1", "part-2", "missing"),)
+    assert retry_out == stored_a.render()
+    assert "AUT-11" not in retry_out and "relation-1" not in retry_out
