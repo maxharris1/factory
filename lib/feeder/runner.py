@@ -2910,7 +2910,9 @@ class Feeder:
                 and (marker := self._confirm_closed_source(ref, pull)) is not None
             ):
                 closed[ref] = (pull, marker)
-        ended = {*released, *labelled, *closed}
+        ended = {*released, *labelled}
+        if self._end_holds(released, labelled, closed):
+            ended |= closed.keys()
         recovery = self._in_flight_go(rows, ended, candidates)
         holders = {
             ref: row
@@ -2933,7 +2935,6 @@ class Feeder:
                 holds.take(ref, (), GateLines(), "status unreadable")
             elif status.is_pull and status.progress is Progress.OPEN:
                 holds.take(ref, (), GateLines())
-        self._end_holds(released, labelled, closed)
         self._flip_capped(flips)
         shared = {repo: policy.shared for repo, policy in holds.policies.items()}
         blocks = _dependents_by_blocker(candidates, gated, pull_of)
@@ -3216,12 +3217,13 @@ class Feeder:
 
     def _end_holds(
         self, released: Sequence[Ref], labelled: Sequence[Ref], closed: Mapping[Ref, tuple[Ref, str]]
-    ) -> None:
+    ) -> bool:
         """A holder whose PR merged or closed stops holding, for good; a fed or
         done row whose PR carries orch:state/abandoned is abandoned too. So is any
-        row whose issue closed under its open PR, with one wake to close that PR."""
+        row whose issue closed under its open PR, with one wake to close that PR.
+        False when a locked orch.db deferred the write; a closed row then still holds."""
         if not released and not labelled and not closed:
-            return
+            return True
         retired: list[tuple[Ref, str]] = []
 
         def work(connection: sqlite3.Connection) -> None:
@@ -3252,9 +3254,10 @@ class Feeder:
 
         if not bookkeeping_write(self.queue.connect, work, site="_end_holds", ledger=self.ledger):
             self.log("feeder: ended holds not recorded, orch.db is locked; retrying next poll")
-            return
+            return False
         for ref, reason in retired:
             self.log(f"feeder: retired {ref.repo}#{ref.key}: {reason}")
+        return True
 
     def _sync_attention(
         self,

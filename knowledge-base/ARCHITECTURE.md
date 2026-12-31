@@ -241,7 +241,8 @@ When a fed GitHub issue closes while its pull request is open and unmerged, the
 [feeder](../lib/feeder/runner.py) retires the row to `abandoned`, releases its paths and
 queues one driver wake naming the issue and the PR. It never closes the PR, and reopening
 the issue does not feed it again. A split parent closed as completed is left alone. If the
-issue, its PR or the repository's intake cannot be read, the row keeps its paths
+issue, its PR or the repository's intake cannot be read, or a locked `orch.db` defers
+the retirement, the row keeps its paths
 ([retirement tests](../tests/test_feeder_retire.py),
 [split-parent test](../tests/test_split_parent_close.py)).
 

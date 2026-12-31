@@ -379,25 +379,53 @@ def test_an_unconfirmed_closed_issue_keeps_its_hold(tmp_path: Path, unconfirmed)
     assert closed_issue_wakes(tmp_path) == []
 
 
+def _defer_first_end_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    locked = [True]
+
+    def write(connect, work, *, site, **kwargs):
+        if site == "_end_holds" and locked:
+            locked.clear()
+            return False
+        return bookkeeping_write(connect, work, site=site, **kwargs)
+
+    monkeypatch.setattr(feeder_module, "bookkeeping_write", write)
+
+
 def test_a_closed_issue_retirement_lost_to_a_lock_wakes_once_on_the_next_poll(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     feeder, _, github = _fed_holder(tmp_path)
     _close_source(github, "not_planned")
-    locked = [True]
+    _defer_first_end_holds(monkeypatch)
 
-    def write(connect, work, *, site, **kwargs):
-        if site == "_end_holds" and locked.pop():
-            locked.append(False)
-            return False
-        return bookkeeping_write(connect, work, site=site, **kwargs)
+    assert feeder.feed_once().fed == ()
 
-    monkeypatch.setattr(feeder_module, "bookkeeping_write", write)
-    feeder.feed_once()
-    assert rows(tmp_path / "orch.db")["1"]["state"] == "done"
+    found = rows(tmp_path / "orch.db")
+    assert (found["1"]["state"], found["1"]["released"]) == ("done", 0)
+    assert found["2"]["state"] == "waiting-blocked"
     assert closed_issue_wakes(tmp_path) == []
 
-    feeder.feed_once()
+    assert [item.ticket_id for item in feeder.feed_once().fed] == ["502"]
 
     assert rows(tmp_path / "orch.db")["1"]["state"] == "abandoned"
     assert len(closed_issue_wakes(tmp_path)) == 1
+
+
+def test_an_issue_reopened_after_its_retirement_was_lost_to_a_lock_is_the_only_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeder, _, github = _fed_holder(tmp_path)
+    listed = github.issues[HOME][0]
+    _close_source(github, "not_planned")
+    _defer_first_end_holds(monkeypatch)
+    feeder.feed_once()
+    github.issues[HOME].append(listed)
+    github.filed[(HOME, 1)].update(state="open", reason=None)
+    github.statuses[ref(1)] = RefStatus(Progress.OPEN)
+
+    assert feeder.feed_once().fed == ()
+
+    found = rows(tmp_path / "orch.db")
+    assert (found["1"]["state"], found["1"]["released"]) == ("done", 0)
+    assert found["2"]["state"] == "waiting-blocked"
+    assert closed_issue_wakes(tmp_path) == []
