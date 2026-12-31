@@ -3239,16 +3239,16 @@ class Feeder:
                 )
                 if cursor.rowcount:
                     retired.append((ref, "PR labelled orch:state/abandoned"))
-            for ref, (pull, marker) in closed.items():
+            for ref, (pull, reason) in closed.items():
                 cursor = connection.execute(
                     f"UPDATE {FEEDER_TABLE} SET state = 'abandoned', waiting_reason = ?, "
                     "released = 1, error = NULL "
                     f"WHERE repo = ? AND issue = ? AND state IN ({','.join('?' * len(HOLDING))})",
-                    (marker, ref.repo, ref.key, *HOLDING),
+                    (reason, ref.repo, ref.key, *HOLDING),
                 )
                 if cursor.rowcount:
-                    self._wake_closed_source(connection, ref, pull, marker)
-                    retired.append((ref, marker))
+                    self._wake_closed_source(connection, ref, pull, reason)
+                    retired.append((ref, reason))
 
         if not bookkeeping_write(self.queue.connect, work, site="_end_holds", ledger=self.ledger):
             self.log("feeder: ended holds not recorded, orch.db is locked; retrying next poll")
