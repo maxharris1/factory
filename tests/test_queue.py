@@ -539,7 +539,7 @@ def test_claim_refuses_a_row_that_is_no_longer_queued(
     assert running is not None
 
     def stale_order(
-        connection: sqlite3.Connection, recipient: str, *, now: float
+        connection: sqlite3.Connection, recipient: str, *, now: float, checked_pins: object
     ) -> list[queue_module.Candidate]:
         return [
             queue_module.Candidate(

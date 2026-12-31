@@ -21,7 +21,7 @@ from lib.device_pool import account_loads, free_slots, harness_placeable, placem
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, locked_write, must_write
 from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS, TERMINAL_STATES
-from lib.dispatch.holds import check_pin, pin_key, pin_stands
+from lib.dispatch.holds import check_pin, mark_failed_pins, pin_key
 from lib.dispatch.plan import (
     CYCLE_DEPTH,
     IssueAncestry,
@@ -158,12 +158,14 @@ from lib.pr_title import read_sources
 from lib.schema import AUT0_REPO
 from lib import routing_settings
 from lib.queue import (
+    PINS,
     RECIPIENTS,
     JobRequest,
     SQLiteJobQueue,
     VerifiedPin,
     _has_table,
-    mark_pin_stale,
+    end_replaced_pin,
+    pair_pin,
     pinned_blocked,
     rank,
     refresh_pin,
@@ -585,14 +587,24 @@ def _no_verified_evidence(
     return VerifiedDependencyEvidence()
 
 
+def _never(*args: object) -> bool:
+    return False
+
+
 @dataclass(frozen=True)
 class VerifiedPins:
-    """The (consumer, blocker) edges enrolled in verified dependencies, and their evidence reader."""
+    """The (consumer, blocker) edges enrolled in verified dependencies, and their evidence reader.
+
+    The pins of a consumer's `paired` edges go stale together, and only `claim_checked` claims its work. `refuses`
+    holds a consumer at intake when no blocker does, as when they all completed natively.
+    """
 
     policies: Mapping[tuple[Ref, Ref], VerifiedDependencyPolicy] = MappingProxyType({})
     read_evidence: Callable[
         [tuple[Ref, Ref], VerifiedDependencyPolicy], VerifiedDependencyEvidence
     ] = _no_verified_evidence
+    paired: Callable[[tuple[Ref, Ref]], bool] = _never
+    refuses: Callable[[Ref, GateLines], bool] = _never
 
 
 class _PinDecision(NamedTuple):
@@ -616,7 +628,7 @@ def _live_fresh_pins(connection: sqlite3.Connection) -> list[sqlite3.Row]:
         ended = ", ".join(repr(state) for state in sorted(TERMINAL_STATES))
         open_work = f"({open_work} OR EXISTS ({tracked})) AND NOT EXISTS ({tracked} AND workflow_state IN ({ended}))"
     return connection.execute(
-        f"""SELECT * FROM verified_pins AS pin WHERE state = 'fresh' AND ({open_work} OR EXISTS (
+        f"""SELECT * FROM {PINS} AS pin WHERE state = 'fresh' AND ({open_work} OR EXISTS (
             SELECT 1 FROM jobs WHERE lower(repo) = pin.repo AND ticket_id = pin.ticket_id
               AND state IN ('queued', 'running') AND recipient != 'grok'
         ))"""
@@ -2847,7 +2859,13 @@ class Feeder:
                 statuses[blocker] = statuses[pull]
         proven, pins = self._verified_edges(gated, statuses)
         waiting = blocker_waits(gated, statuses, verified_review_heads=proven)
-        if late := set(unless_waiting) - set(refused) - waiting.keys():
+        pair_waits = {
+            c.ref: Wait("waiting on its paired correction") for c in candidates
+            if states[c.ref] in (*UNSTARTED, *IN_FLIGHT)
+            and c.ref not in refused and c.ref not in waiting and c.ref not in pins
+            and self.verified_pins.refuses(c.ref, lines_of.get(c.ref, c.lines))
+        }
+        if late := set(unless_waiting) - set(refused) - waiting.keys() - pair_waits.keys():
             unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
             external = {ref for ref in conflicts if ref not in known}
         lineage = self._split_lineage({*rows, *(c.ref for c in candidates)})
@@ -2917,25 +2935,34 @@ class Feeder:
             critical[(blocker.repo, blocker.key, ATTENTION_CRITICAL_PATH)] = (
                 f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
             )
-        waits = blocker_waits(gated, statuses, verified_review_heads=proven)
+        waits = {**pair_waits, **blocker_waits(gated, statuses, verified_review_heads=proven)}
         return waits, critical, holds, recovery, ok, unblocks, tiers, pins
 
     def _verified_edges(
         self, gated: Mapping[Ref, GateLines], statuses: Mapping[Ref, RefStatus]
     ) -> tuple[dict[tuple[Ref, Ref], VerifiedDependencyResult], dict[Ref, list[_PinDecision]]]:
+        """The proof of each enrolled edge whose blocker is open, and the pins to stamp for it.
+
+        A pair releases an open blocker only on proof of both its sides, and both get a pin, even when the other
+        blocker already completed."""
         now = self.queue.now()
-        active = {
+        usable = {
             (consumer, blocker): policy
             for (consumer, blocker), policy in self.verified_pins.policies.items()
             if consumer in gated and blocker in gated[consumer].blocked_by
-            and _progress(statuses, blocker) is Progress.OPEN
             and policy.dependency == blocker
             and now < now + policy.max_read_age_seconds < inf
         }
+        active = {pair for pair in usable if _progress(statuses, pair[1]) is Progress.OPEN}
         if not active:
             return {}, {}
+        pairs: dict[Ref, list[tuple[Ref, Ref]]] = {
+            consumer: [pair for pair in usable if pair[0] == consumer and self.verified_pins.paired(pair)]
+            for consumer, _ in filter(self.verified_pins.paired, active)
+        }
+        needed = {pair: usable[pair] for pair in usable if pair in active or pair in pairs.get(pair[0], ())}
         evidence: dict[tuple[Ref, Ref], VerifiedDependencyEvidence] = {}
-        for pair, policy in active.items():
+        for pair, policy in needed.items():
             try:
                 evidence[pair] = self.verified_pins.read_evidence(pair, policy)
             except Exception as exc:
@@ -2945,12 +2972,16 @@ class Feeder:
                     f"on {blocker.label(consumer.repo)}: {safe_ship_error(exc)}"
                 )
         at = self.queue.now()
-        _, results = evaluate_blocker_waits(gated, statuses, active, evidence, now=at)
+        _, results = evaluate_blocker_waits(gated, statuses, needed, evidence, now=at)
+        for sides in pairs.values():
+            if len(sides) < 2 or not all(results[side].satisfied for side in sides):
+                for side in sides:
+                    del results[side]
         pins: dict[Ref, list[_PinDecision]] = {}
         for (consumer, blocker), result in results.items():
             if result.satisfied:
                 pins.setdefault(consumer, []).append(
-                    _PinDecision(blocker, active[consumer, blocker], result, at)
+                    _PinDecision(blocker, needed[consumer, blocker], result, at)
                 )
         return results, pins
 
@@ -2962,16 +2993,10 @@ class Feeder:
         checks = [(pin, check_pin(pin, self.verified_pins, clock=self.queue.now, log=self.log)) for pin in pins]
 
         def work(connection: sqlite3.Connection) -> None:
-            for pin, check in checks:
-                if not pin_stands(connection, pin):
-                    continue
-                if check.reason_code is None and check.fresh_until > self.queue.now():
-                    refresh_pin(connection, *pin_key(pin), checked_at=check.at, fresh_until=check.fresh_until)
-                else:
-                    mark_pin_stale(
-                        connection, *pin_key(pin), at=check.at, stage="recheck",
-                        reason_code=check.reason_code or "stale-read",
-                    )
+            for pin, check in mark_failed_pins(
+                connection, checks, self.verified_pins, stage="recheck", now=self.queue.now(),
+            ):
+                refresh_pin(connection, *pin_key(pin), checked_at=check.at, fresh_until=check.fresh_until)
 
         if bookkeeping_write(self.queue.connect, work, site="_recheck_pins", ledger=self.ledger):
             return 0
@@ -3864,8 +3889,7 @@ class Feeder:
                 unblocks=candidate.unblocks, at=now,
             )
             _check_proof_fresh(pins, self.queue.now(), repo, number)
-            for pin in pins:
-                self._stamp(connection, pin, repo, ticket_id, candidate.ref)
+            self._stamp(connection, pins, repo, ticket_id, candidate.ref)
         linear = issue.tracker == "linear"
         if linear:
             if self.linear is None or issue.linear_id is None:
@@ -3960,23 +3984,27 @@ class Feeder:
             raise _Held(Wait("a recorded verified pin expired or went stale"), number)
 
     def _stamp(
-        self, connection: sqlite3.Connection, pin: _PinDecision, repo: str, ticket_id: str, consumer: Ref
+        self, connection: sqlite3.Connection, pins: Sequence[_PinDecision], repo: str, ticket_id: str, consumer: Ref
     ) -> None:
-        policy, result = pin.policy, pin.result
-        assert policy.expected_pr_repo and result.pr_number is not None
-        assert result.source_sha and result.base_sha and result.artifact_digest
-        stamp_pin(
-            connection,
-            VerifiedPin(
-                repo=repo.lower(), ticket_id=ticket_id,
-                blocker=pin.blocker.label(repo), consumer=consumer.label(repo),
+        decided: list[VerifiedPin] = []
+        for pin in pins:
+            policy, result = pin.policy, pin.result
+            assert policy.expected_pr_repo and result.pr_number is not None
+            assert result.source_sha and result.base_sha and result.artifact_digest
+            blocker = pin.blocker.label(repo)
+            decided.append(VerifiedPin(
+                repo=repo.lower(), ticket_id=ticket_id, blocker=blocker, consumer=consumer.label(repo),
                 pr_repo=policy.expected_pr_repo.lower(), pr_number=result.pr_number,
                 source_sha=result.source_sha, base_sha=result.base_sha,
                 artifact_digest=result.artifact_digest,
                 decided_at=pin.at, checked_at=pin.at, fresh_until=pin.fresh_until,
-            ),
-            at=pin.at,
-        )
+            ))
+            if self.verified_pins.paired((consumer, pin.blocker)):
+                pair_pin(connection, repo, ticket_id, blocker)
+        for decision in decided:
+            end_replaced_pin(connection, decision, at=decision.decided_at)
+        for decision in decided:
+            stamp_pin(connection, decision, at=decision.decided_at)
 
     def _stack_parent(
         self, row: sqlite3.Row, repo: str, base: str, tips: dict[str, str]
