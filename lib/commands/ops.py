@@ -1133,6 +1133,15 @@ def _decode(kind: Any, value: Any, **trusted: object) -> Any:
     raise ValueError("fixture value does not match its type")
 
 
+def _split_authority(path: Path, actor: str, decided_by: str | None = None) -> tuple[OrchConfig, Approvals] | None:
+    config, _, approvals = _operator_config(path)
+    if config is None or approvals is None or not approvals.may_approve_linear(actor):
+        return None
+    if decided_by is not None and not approvals.may_approve_linear(decided_by):
+        return None
+    return config, approvals
+
+
 def _linear_split(argv: list[str]) -> int:
     """Preview the split of one parked Linear plan without writing, or accept its exact previewed fingerprint.
 
@@ -1166,9 +1175,11 @@ def _linear_split(argv: list[str]) -> int:
         print(f"linear-split {args.command}: {message}", file=sys.stderr)
         return code
 
-    config, _, approvals = _operator_config(config_home.orch_yml(args.orch, root=ROOT))
-    if config is None or approvals is None or not approvals.may_approve_linear(args.actor):
+    orch_path = config_home.orch_yml(args.orch, root=ROOT)
+    authority = _split_authority(orch_path, args.actor)
+    if authority is None:
         return fail("unauthorized", 1)
+    config, _ = authority
     if args.command == "accept" and not re.fullmatch(r"[0-9a-f]{64}", args.fingerprint):
         return fail("--fingerprint must be the 64-character lowercase hex value the preview printed", 2)
     try:
@@ -1200,6 +1211,8 @@ def _linear_split(argv: list[str]) -> int:
             result = _linear_split_result(
                 source, plan, target, source_reads, client.source.linear_window_requests(),
             )
+            if args.command == "accept" and _split_authority(orch_path, args.actor) is None:
+                return fail("unauthorized", 1)
             if args.command == "accept" and result.proposal is not None:
                 if result.proposal.fingerprint != args.fingerprint:
                     return fail("fingerprint-mismatch: the live split is not the one named; preview it again", 5)
@@ -1207,11 +1220,17 @@ def _linear_split(argv: list[str]) -> int:
                     gate.ticket(project.repo, args.ticket)
                 except ForeignTicketError:
                     return fail("not-owned: nothing was created", 6)
+                # The ownership check can fetch the linked PR body while approvers change.
+                authority = _split_authority(orch_path, args.actor)
+                if authority is None:
+                    return fail("unauthorized", 1)
+                _, approvals = authority
                 decision = _claim_split(db, ticket, source.issue_id, parked.plan_comment_id, args.fingerprint, args.actor)
                 if isinstance(decision, str):
                     return fail(f"{decision}: nothing was created", 3 if decision == "not-parked" else 6)
                 writer = _SplitWriter(
                     client, plan_pr, project.repo, args.ticket, _requests_per_write(result.proposal, source_reads),
+                    orch_path=orch_path, actor=args.actor, decided_by=decision.decided_by,
                 )
                 created = create_linear_split_children(
                     result.proposal, decision, client=writer, target=target, approvals=approvals, activate=True,
@@ -1269,8 +1288,12 @@ class _SplitWriter(LinearIntakeClient):
 
     def __init__(
         self, client: LinearIntakeClient, plan_pr: str | None, repo: str, ticket: str, requests_per_write: int,
+        *, orch_path: Path, actor: str, decided_by: str,
     ) -> None:
         super().__init__(client.source, client.repo_for_project)
+        self._orch_path = orch_path
+        self._actor = actor
+        self._decided_by = decided_by
         self._plan_pr = plan_pr
         self._parent = (repo, ticket)
         self._rechecked = False
@@ -1290,6 +1313,8 @@ class _SplitWriter(LinearIntakeClient):
     ) -> dict[str, Any] | LinearWriteUnconfirmed | LinearWriteRefused:
         if not self._rechecked or not self.source._linear_request_available(query):
             return LinearWriteRefused(name, "the Linear budget ran out after the source was reread; accept again")
+        if _split_authority(self._orch_path, self._actor, self._decided_by) is None:
+            return LinearWriteRefused(name, "authority is no longer trusted")
         # ours: a blocker is a child just created or an outside issue, which no owned row names.
         with self.source.write_scope(*self._parent, ours=True):
             return super()._mutate(name, query, variables)
