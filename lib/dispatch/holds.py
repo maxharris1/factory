@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from math import inf
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
@@ -48,7 +48,9 @@ from lib.factory_md import DEFAULT_HOLD_APPROVER, DEFAULT_HOLD_LABEL, HoldConfig
 from lib.handoff import parse_comment
 from lib.hold import VISUAL_QA_REASON, HoldDecision, decide, ok_carries
 from lib.orch_yml import Approvals
-from lib.queue import Job, JobRequest, SQLiteJobQueue, cancel_queued, mark_pin_stale
+from lib.queue import (
+    PINS, Job, JobRequest, SQLiteJobQueue, cancel_queued, mark_partners_stale, mark_pin_stale, pair_pin,
+)
 from lib.rule_engine import (
     Escalate,
     HeadProbe,
@@ -65,6 +67,7 @@ from lib.verified_dependency import evaluate_verified_dependency
 
 if TYPE_CHECKING:
     from lib.feeder.runner import Feeder, VerifiedPins
+    from lib.feeder_gates import Ref
 
 _HELD_BASE_UPDATE = "held-base-update"
 ALWAYS_HELD = ("supabase/migrations/**", ".github/**", "factory.md")
@@ -74,11 +77,105 @@ def pin_key(pin: sqlite3.Row) -> tuple[str, str, str]:
     return pin["repo"], pin["ticket_id"], pin["blocker"]
 
 
-def pin_stands(connection: sqlite3.Connection, pin: sqlite3.Row) -> bool:
-    return connection.execute(
-        "SELECT 1 FROM verified_pins WHERE repo = ? AND ticket_id = ? AND blocker = ? AND decided_at = ?",
-        (*pin_key(pin), pin["decided_at"]),
-    ).fetchone() is not None
+def _enrolled(pin: sqlite3.Row, pins: VerifiedPins) -> list[tuple[Ref, Ref]]:
+    repo = pin["repo"]
+    return [
+        (consumer, blocker) for consumer, blocker in pins.policies
+        if consumer.repo == repo and consumer.label(repo) == pin["consumer"] and blocker.label(repo) == pin["blocker"]
+    ]
+
+
+def _pair_of(pin: sqlite3.Row, pins: VerifiedPins) -> set[str]:
+    """The blockers these pins pair for this pin's consumer, or none when its own is not among them."""
+    repo = pin["repo"]
+    pair = {
+        edge[1].label(repo) for edge in pins.policies
+        if edge[0].repo == repo and edge[0].label(repo) == pin["consumer"] and pins.paired(edge)
+    }
+    return pair if pin["blocker"] in pair else set()
+
+
+def record_pairs(
+    connection: sqlite3.Connection, pinned: Iterable[sqlite3.Row], pins: VerifiedPins, *, stage: str, at: float,
+) -> None:
+    """Record each pair these pins belong to now. Pins stamped before that were never decided as a pair, so
+    they go stale."""
+    for pin in pinned:
+        repo, ticket_id, _ = pin_key(pin)
+        added = [pair_pin(connection, repo, ticket_id, blocker) for blocker in _pair_of(pin, pins)]
+        if any(added):
+            mark_partners_stale(connection, *pin_key(pin), at=at, stage=stage)
+
+
+def _pair_problem(connection: sqlite3.Connection, pin: sqlite3.Row, pins: VerifiedPins, now: float) -> str | None:
+    """Why a pin recorded as paired fails whatever its own proof says: it expired, the pins no longer pair it, or
+    its partner has no recorded decision."""
+    if not pin["paired"]:
+        return None
+    if pin["fresh_until"] <= now:
+        return "stale-read"
+    recorded = {row[0] for row in connection.execute(
+        "SELECT blocker FROM verified_pins WHERE repo = ? AND ticket_id = ?", pin_key(pin)[:2],
+    )}
+    return None if {pin["blocker"]} < _pair_of(pin, pins) <= recorded else "unauthorized-mode"
+
+
+def mark_failed_pins(
+    connection: sqlite3.Connection, checks: Iterable[tuple[sqlite3.Row, PinCheck]], pins: VerifiedPins,
+    *, stage: str, now: float,
+) -> list[tuple[sqlite3.Row, PinCheck]]:
+    """Mark each pin that failed its check stale, then the pins paired with it. Returns the checks that passed.
+
+    A check counts only for the exact decision it read.
+    """
+    checks = list(checks)
+    record_pairs(connection, [pin for pin, _ in checks], pins, stage=stage, at=now)
+    passed: list[tuple[sqlite3.Row, PinCheck]] = []
+    failed: list[tuple[sqlite3.Row, PinCheck]] = []
+    for read, check in checks:
+        pin = connection.execute(
+            f"SELECT * FROM {PINS} WHERE repo = ? AND ticket_id = ? AND blocker = ? AND decision = ?"
+            " AND state = 'fresh'", (*pin_key(read), read["decision"]),
+        ).fetchone()
+        if pin is None:
+            continue
+        reason = _pair_problem(connection, pin, pins, now) or check.reason_code
+        if reason is None and check.fresh_until > now:
+            passed.append((pin, check))
+            continue
+        failed.append((pin, check))
+        mark_pin_stale(connection, *pin_key(pin), at=check.at, stage=stage, reason_code=reason or "stale-read")
+    for pin, check in failed:
+        mark_partners_stale(connection, *pin_key(pin), at=check.at, stage=stage)
+    return passed
+
+
+def claim_checked(
+    queue: SQLiteJobQueue, pins: VerifiedPins, recipient: str, *, log: Callable[[str], None] | None = None,
+) -> Job | None:
+    """Claim a job after checking the current proof of every pinned ticket that has one queued.
+
+    Paired tickets can be claimed only this way. A proof that fails, or a pair that expired, is recorded before any
+    work starts. A proof that passes never extends its pin, and a pin stamped during the reads waits for the next
+    claim.
+    """
+    with queue.connect() as connection:
+        pinned = connection.execute(
+            f"""SELECT * FROM {PINS} AS pin WHERE state = 'fresh' AND EXISTS (
+                SELECT 1 FROM jobs WHERE lower(repo) = pin.repo AND ticket_id = pin.ticket_id
+                    AND state = 'queued' AND recipient = ?
+            )""", (recipient,),
+        ).fetchall()
+    now = queue.now()
+    checks = [
+        (pin, check_pin(pin, pins, clock=queue.now, log=log)) for pin in pinned
+        if pin["fresh_until"] > now or pin["paired"] or _pair_of(pin, pins)
+    ]
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        passed = mark_failed_pins(connection, checks, pins, stage="claim", now=queue.now())
+        connection.commit()
+    return queue.claim(recipient, checked_pins={pin["decision"] for pin, _ in passed})
 
 
 def check_pin(
@@ -91,10 +188,7 @@ def check_pin(
         return PinCheck(reason_code, at, at)
 
     repo = pin["repo"]
-    enrolled = [
-        (consumer, blocker) for consumer, blocker in pins.policies
-        if consumer.repo == repo and consumer.label(repo) == pin["consumer"] and blocker.label(repo) == pin["blocker"]
-    ]
+    enrolled = _enrolled(pin, pins)
     if not enrolled:
         return failed("unauthorized-mode")
     pair = enrolled[0]
@@ -306,16 +400,20 @@ class HoldCoordinator:
         if not pins and claim is None:
             return False
         checks = {
-            (pin["blocker"], pin["decided_at"]): self._check_pin(pin)
+            pin["decision"]: self._check_pin(pin)
             for pin in pins if pin["state"] == "fresh" and pin["fresh_until"] > self.queue.now()
         }
         refused = False
+        lapsed: list[sqlite3.Row] = []
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             now = self.queue.now()
+            verified = self.port.feeder and self.port.feeder.verified_pins
+            if verified:
+                record_pairs(connection, pins, verified, stage="handoff", at=now)
             for pin in self._pins(connection, ticket):
                 last = self._last_pin_event(connection, pin)
-                check = checks.get((pin["blocker"], pin["decided_at"]))
+                check = checks.get(pin["decision"])
                 if pin["state"] == "stale":
                     reason = last[1] or "stale-evidence"
                 elif pin["fresh_until"] <= now:
@@ -323,11 +421,14 @@ class HoldCoordinator:
                 elif check is None:
                     refused = True  # Stamped since the first read: the next poll checks it.
                     continue
-                elif check.reason_code is None and check.fresh_until > now:
-                    continue
                 else:
-                    reason = check.reason_code or "stale-read"
+                    problem = (verified and _pair_problem(connection, pin, verified, now)) or check.reason_code
+                    if problem is None and check.fresh_until > now:
+                        continue
+                    reason = problem or "stale-read"
                 refused = True
+                if pin["state"] == "fresh":
+                    lapsed.append(pin)
                 if last == ("handoff", reason):
                     continue
                 mark_pin_stale(connection, *pin_key(pin), at=now, stage="handoff", reason_code=reason)
@@ -335,6 +436,8 @@ class HoldCoordinator:
                     self.log(
                         f"ship refused: {ticket.repo}#{ticket.ticket_id} verified pin on {pin['blocker']}: {reason}"
                     )
+            for pin in lapsed:
+                mark_partners_stale(connection, *pin_key(pin), at=now, stage="handoff")
             if claim is not None and not refused:
                 claim(connection)
             connection.commit()
@@ -360,7 +463,7 @@ class HoldCoordinator:
     @staticmethod
     def _pins(connection: sqlite3.Connection, ticket: TrackedTicket) -> list[sqlite3.Row]:
         return connection.execute(
-            "SELECT * FROM verified_pins WHERE repo = ? AND ticket_id = ?",
+            f"SELECT * FROM {PINS} WHERE repo = ? AND ticket_id = ?",
             (ticket.repo.lower(), ticket.ticket_id),
         ).fetchall()
 

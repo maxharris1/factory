@@ -633,6 +633,7 @@ class SQLiteJobQueue:
         excluded_job_ids: Collection[str] = (),
         token_hash: str | None = None,
         venue: Literal["local", "cloud"] | None = None,
+        checked_pins: Collection[int] = (),
     ) -> Job | None:
         if recipient not in RECIPIENTS:
             raise QueueError(f"unknown recipient {recipient!r}")
@@ -643,9 +644,9 @@ class SQLiteJobQueue:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             candidates = (
-                claim_order(connection, recipient, now=now)
+                claim_order(connection, recipient, now=now, checked_pins=checked_pins)
                 if venue is None
-                else claim_order(connection, recipient, now=now, venue=venue)
+                else claim_order(connection, recipient, now=now, venue=venue, checked_pins=checked_pins)
             )
             if recipient in HARNESSES:
                 from lib.qa_proof_placement import unplaced_candidates
@@ -1292,6 +1293,15 @@ class VerifiedPin:
 
 _PIN_STAGES = ("intake", "recheck", "claim", "handoff")
 _BLOCKING_PIN = "state = 'stale' OR fresh_until <= ?"
+_PIN_EDGE = "repo = stored.repo AND ticket_id = stored.ticket_id AND blocker = stored.blocker"
+# Each pin, whether it is paired, and the id of the event that stamped it. Every stamp writes a new event, so
+# `decision` tells two decisions apart even when they were stamped in the same instant.
+PINS = f"""(
+    SELECT *,
+        (SELECT MAX(id) FROM verified_pin_events WHERE {_PIN_EDGE} AND outcome = 'fresh') AS decision,
+        EXISTS (SELECT 1 FROM paired_pins WHERE {_PIN_EDGE}) AS paired
+    FROM verified_pins AS stored
+)"""
 
 
 def ensure_verified_pin_tables(connection: sqlite3.Connection) -> None:
@@ -1314,6 +1324,12 @@ def ensure_verified_pin_tables(connection: sqlite3.Connection) -> None:
             reason_code TEXT
         )"""
     )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS paired_pins (
+            repo TEXT NOT NULL, ticket_id TEXT NOT NULL, blocker TEXT NOT NULL,
+            PRIMARY KEY (repo, ticket_id, blocker)
+        )"""
+    )
 
 
 def _check_pin_times(*times: float) -> None:
@@ -1327,9 +1343,24 @@ def _check_pin_window(checked_at: float, fresh_until: float) -> None:
         raise QueueError("fresh_until must be after checked_at")
 
 
+def end_replaced_pin(connection: sqlite3.Connection, pin: VerifiedPin, *, at: float) -> None:
+    """Mark a fresh paired pin and its partners stale when this decision is about other work than the recorded one."""
+    key = (pin.repo.lower(), pin.ticket_id, pin.blocker)
+    if connection.execute(
+        f"""SELECT 1 FROM {PINS} WHERE repo = ? AND ticket_id = ? AND blocker = ? AND paired AND state = 'fresh'
+            AND (consumer, pr_repo, pr_number, source_sha, base_sha, artifact_digest) != (?, ?, ?, ?, ?, ?)""",
+        (*key, pin.consumer, pin.pr_repo, pin.pr_number, pin.source_sha, pin.base_sha, pin.artifact_digest),
+    ).fetchone():
+        mark_pin_stale(connection, *key, at=at, stage="intake", reason_code="replaced-decision")
+        mark_partners_stale(connection, *key, at=at, stage="intake")
+
+
 def stamp_pin(connection: sqlite3.Connection, pin: VerifiedPin, *, at: float) -> None:
+    """Record a new decision. One that replaces a paired pin's work ends its partners' decisions, so stamp the
+    partners after it, or call `end_replaced_pin` for every pin before stamping them together."""
     _check_pin_times(pin.decided_at, at)
     _check_pin_window(pin.checked_at, pin.fresh_until)
+    end_replaced_pin(connection, pin, at=at)
     key = (pin.repo.lower(), pin.ticket_id, pin.blocker)
     connection.execute(
         """INSERT INTO verified_pins (
@@ -1387,6 +1418,45 @@ def mark_pin_stale(
             """INSERT INTO verified_pin_events (repo, ticket_id, blocker, at, stage, outcome, reason_code)
                VALUES (?, ?, ?, ?, ?, 'stale', ?)""", (*key, at, stage, reason_code),
         )
+
+
+def pair_pin(connection: sqlite3.Connection, repo: str, ticket_id: str, blocker: str) -> bool:
+    """Record for good that this pin goes stale with the ticket's other paired pins, and that only a claim
+    which checked them again may take the ticket's work. Returns whether it was not recorded before."""
+    return bool(connection.execute(
+        "INSERT OR IGNORE INTO paired_pins (repo, ticket_id, blocker) VALUES (?, ?, ?)",
+        (repo.lower(), ticket_id, blocker),
+    ).rowcount)
+
+
+def mark_partners_stale(
+    connection: sqlite3.Connection, repo: str, ticket_id: str, blocker: str, *, at: float, stage: str,
+) -> None:
+    """Mark stale each fresh pin that is paired with this one, which just went stale."""
+    key = (repo.lower(), ticket_id, blocker)
+    paired = {row[0] for row in connection.execute(
+        "SELECT blocker FROM paired_pins WHERE repo = ? AND ticket_id = ?", key[:2],
+    )}
+    if blocker not in paired:
+        return
+    for (partner,) in connection.execute(
+        "SELECT blocker FROM verified_pins WHERE repo = ? AND ticket_id = ? AND state = 'fresh'", key[:2],
+    ).fetchall():
+        if partner in paired:
+            mark_pin_stale(connection, *key[:2], partner, at=at, stage=stage, reason_code="paired-pin-stale")
+
+
+def unchecked_pairs(connection: sqlite3.Connection, checked: Collection[int]) -> frozenset[tuple[str, str]]:
+    """The tickets with paired pins of which some pin's current decision is not in `checked`."""
+    if not (_has_table(connection, "paired_pins") and _has_table(connection, "verified_pins")):
+        return frozenset()
+    return frozenset(
+        (repo, ticket_id) for repo, ticket_id, decision in connection.execute(
+            f"""SELECT repo, ticket_id, decision FROM {PINS} AS pin WHERE EXISTS (
+                SELECT 1 FROM paired_pins WHERE repo = pin.repo AND ticket_id = pin.ticket_id
+            )"""
+        ) if decision not in checked
+    )
 
 
 def pinned_blocked(connection: sqlite3.Connection, now: float) -> frozenset[tuple[str, str]]:
@@ -1667,6 +1737,7 @@ def claim_order(
     now: float,
     serving: frozenset[str] | None = None,
     venue: Literal["local", "cloud"] | None = None,
+    checked_pins: Collection[int] = (),
 ) -> list[Candidate]:
     """Queued jobs for recipient in claim order (see the module doc); none
     while recipient's lane is paused by usage limits (#367): every account
@@ -1675,6 +1746,9 @@ def claim_order(
     When `venue` is set ('local' or 'cloud'), only queued jobs routed to that
     venue and not marked held are returned. Unstamped legacy jobs default to
     'local'.
+
+    A ticket with paired pins is skipped unless `checked_pins` holds the
+    current decision of each of its pins (lib/dispatch/holds.py claim_checked).
     """
     if venue not in (None, "local", "cloud"):
         raise QueueError(f"unknown venue {venue!r}")
@@ -1694,7 +1768,9 @@ def claim_order(
     )
     held = held_repos(connection)
     blocked = ownership.Blocked(connection)
-    blocked_by_pins = frozenset() if recipient == "grok" else pinned_blocked(connection, now)
+    blocked_by_pins = frozenset() if recipient == "grok" else (
+        pinned_blocked(connection, now) | unchecked_pairs(connection, checked_pins)
+    )
     candidates = [
         Candidate(
             str(job_id), str(repo), str(ticket_id), str(action), float(created_at), is_resume(detail)
