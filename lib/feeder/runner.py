@@ -21,7 +21,7 @@ from lib.device_pool import account_loads, free_slots, harness_placeable, placem
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, locked_write, must_write
 from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS, TERMINAL_STATES
-from lib.dispatch.holds import check_pin, pin_key, pin_stands
+from lib.dispatch.holds import check_pin, mark_failed_pins, pin_key, record_pairs
 from lib.dispatch.plan import (
     CYCLE_DEPTH,
     IssueAncestry,
@@ -163,7 +163,7 @@ from lib.queue import (
     SQLiteJobQueue,
     VerifiedPin,
     _has_table,
-    mark_pin_stale,
+    pair_pin,
     pinned_blocked,
     rank,
     refresh_pin,
@@ -585,14 +585,24 @@ def _no_verified_evidence(
     return VerifiedDependencyEvidence()
 
 
+def _never(*args: object) -> bool:
+    return False
+
+
 @dataclass(frozen=True)
 class VerifiedPins:
-    """The (consumer, blocker) edges enrolled in verified dependencies, and their evidence reader."""
+    """The (consumer, blocker) edges enrolled in verified dependencies, and their evidence reader.
+
+    The pins of a consumer's `paired` edges go stale together, and only `claim_checked` claims its work. `refuses`
+    holds a consumer at intake when no blocker does, as when they all completed natively.
+    """
 
     policies: Mapping[tuple[Ref, Ref], VerifiedDependencyPolicy] = MappingProxyType({})
     read_evidence: Callable[
         [tuple[Ref, Ref], VerifiedDependencyPolicy], VerifiedDependencyEvidence
     ] = _no_verified_evidence
+    paired: Callable[[tuple[Ref, Ref]], bool] = _never
+    refuses: Callable[[Ref, GateLines], bool] = _never
 
 
 class _PinDecision(NamedTuple):
@@ -2847,7 +2857,13 @@ class Feeder:
                 statuses[blocker] = statuses[pull]
         proven, pins = self._verified_edges(gated, statuses)
         waiting = blocker_waits(gated, statuses, verified_review_heads=proven)
-        if late := set(unless_waiting) - set(refused) - waiting.keys():
+        pair_waits = {
+            c.ref: Wait("waiting on its paired correction") for c in candidates
+            if states[c.ref] in (*UNSTARTED, *IN_FLIGHT)
+            and c.ref not in refused and c.ref not in waiting and c.ref not in pins
+            and self.verified_pins.refuses(c.ref, lines_of.get(c.ref, c.lines))
+        }
+        if late := set(unless_waiting) - set(refused) - waiting.keys() - pair_waits.keys():
             unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
             external = {ref for ref in conflicts if ref not in known}
         lineage = self._split_lineage({*rows, *(c.ref for c in candidates)})
@@ -2917,7 +2933,7 @@ class Feeder:
             critical[(blocker.repo, blocker.key, ATTENTION_CRITICAL_PATH)] = (
                 f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
             )
-        waits = blocker_waits(gated, statuses, verified_review_heads=proven)
+        waits = {**pair_waits, **blocker_waits(gated, statuses, verified_review_heads=proven)}
         return waits, critical, holds, recovery, ok, unblocks, tiers, pins
 
     def _verified_edges(
@@ -2962,16 +2978,9 @@ class Feeder:
         checks = [(pin, check_pin(pin, self.verified_pins, clock=self.queue.now, log=self.log)) for pin in pins]
 
         def work(connection: sqlite3.Connection) -> None:
-            for pin, check in checks:
-                if not pin_stands(connection, pin):
-                    continue
-                if check.reason_code is None and check.fresh_until > self.queue.now():
-                    refresh_pin(connection, *pin_key(pin), checked_at=check.at, fresh_until=check.fresh_until)
-                else:
-                    mark_pin_stale(
-                        connection, *pin_key(pin), at=check.at, stage="recheck",
-                        reason_code=check.reason_code or "stale-read",
-                    )
+            record_pairs(connection, pins, self.verified_pins)
+            for pin, check in mark_failed_pins(connection, checks, stage="recheck", now=self.queue.now()):
+                refresh_pin(connection, *pin_key(pin), checked_at=check.at, fresh_until=check.fresh_until)
 
         if bookkeeping_write(self.queue.connect, work, site="_recheck_pins", ledger=self.ledger):
             return 0
@@ -3977,6 +3986,8 @@ class Feeder:
             ),
             at=pin.at,
         )
+        if self.verified_pins.paired((consumer, pin.blocker)):
+            pair_pin(connection, repo, ticket_id, pin.blocker.label(repo))
 
     def _stack_parent(
         self, row: sqlite3.Row, repo: str, base: str, tips: dict[str, str]

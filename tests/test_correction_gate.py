@@ -15,6 +15,7 @@ from lib.contract_packet import (
     PacketRefused, bind_private_record, check_binding, export_packet, generate_synthetic_example,
 )
 from lib.correction_input import AllowedFile, BaseTree, SourceManifest, plan_correction_files
+from lib.dispatch.holds import claim_checked
 from lib.dispatcher import Dispatcher
 from lib.feeder.runner import VerifiedPins
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits
@@ -856,7 +857,7 @@ PIN_PAIR = pair(
     TEN, prepared=replace(PREPARED, source_artifact_digest=lifecycle.DIGEST),
     correction=LINEAR_B, branch="factory/team-9-fix",
 )
-STALE_READ = "provider-unavailable"
+STALE_READ, PARTNER = "provider-unavailable", "paired-pin-stale"
 SECRETS = (
     PR.head_sha, PR.base_sha, HEAD, MOVED, lifecycle.OTHER, DIGEST, lifecycle.DIGEST, "src/one.py", "secret-operator",
 )
@@ -935,9 +936,27 @@ class PairedConsumer(lifecycle.PinnedConsumer):
     def gate_of(self, key):
         return self.dispatcher.holds.gate(self.ticket_of(key, self.approve), self.approve, lifecycle.CONSUMER_HEAD)
 
+    def claim(self, recipient="claude"):
+        return claim_checked(self.intake.queue, self.feeder.verified_pins, recipient, log=self.intake.logs.append)
+
     def claimed(self):
-        job = self.intake.queue.claim("claude")
+        job = self.claim()
         return job and job.request.ticket_id
+
+    def finish(self, recipient, handoff):
+        self.intake.queue.finish(self.claim(recipient).id, owner=recipient, handoff_comment_id=handoff)
+
+    def restart(self):
+        self.intake.queue = SQLiteJobQueue(self.intake.db, clock=lambda: self.intake.now[0])
+
+
+def stamp(intake, blocker, number, head, digest):
+    at = intake.now[0]
+    with intake.queue.connect() as db:
+        stamp_pin(db, VerifiedPin(
+            "org/repo", "TEAM-10", blocker, "TEAM-10", "org/repo", number, head, PR.base_sha, digest,
+            at, at, at + lifecycle.POLICY.max_read_age_seconds,
+        ), at=at)
 
 
 def both(state, *events):
@@ -990,6 +1009,13 @@ def test_ac3_pin_stages_fail_closed_on_either_side_change(tmp_path, change):
     assert queued.claimed() is None
     assert queued.intake.history() == both("stale", FED, ("recheck", *stale))
 
+    rechecked = PairedConsumer(tmp_path / "rechecked")
+    rechecked.poll()
+    apply(rechecked.intake)
+    rechecked.restart()
+    assert rechecked.claimed() is rechecked.claimed() is None
+    assert rechecked.intake.history() == both("stale", FED, REFRESHED, ("claim", *stale))
+
     running = PairedConsumer(tmp_path / "running")
     running.poll()
     assert running.claimed() == "TEAM-10"
@@ -1003,7 +1029,7 @@ def test_ac3_pin_stages_fail_closed_on_either_side_change(tmp_path, change):
     reviewed.assert_refused()
     assert reviewed.intake.history() == both("stale", FED, ("handoff", *stale))
 
-    for seen in (intake, queued.intake, running.intake, reviewed.intake):
+    for seen in (intake, queued.intake, rechecked.intake, running.intake, reviewed.intake):
         text = "\n".join([*seen.logs, seen.published()])
         assert "CorrectionRefused: correction-" in text
         assert not any(secret in text for secret in (*SECRETS, "provider down"))
@@ -1022,11 +1048,142 @@ def test_ac3_change_between_the_two_rechecks_refuses_the_claim(tmp_path):
     run.intake.changes = {A: lifecycle.failed_ci}
     run.intake.reads_before_changes = len(run.intake.reads) + 2
     run.poll()
-    assert sorted(state for state, _ in run.intake.history().values()) == ["fresh", "stale"]
+    assert sorted(events[-1] for state, events in run.intake.history().values() if state == "stale") == [
+        ("recheck", "stale", PARTNER), ("recheck", "stale", STALE_READ),
+    ]
     assert run.claimed() is None
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_ac3_a_paired_claim_needs_its_own_check_of_the_proof(tmp_path, restarted):
+    run = PairedConsumer(tmp_path)
     run.poll()
-    assert {state for state, _ in run.intake.history().values()} == {"stale"}
+    if restarted:
+        run.restart()
+    assert run.intake.queue.claim("claude") is None
+    assert run.intake.history() == both("fresh", FED, REFRESHED)
+    assert run.claimed() == "TEAM-10"
+    assert run.intake.history() == both("fresh", FED, REFRESHED)
+
+
+def test_ac3_a_pin_stamped_while_the_claim_reads_waits_for_the_next_claim(tmp_path):
+    run = PairedConsumer(tmp_path)
+    reads = len(run.intake.reads)
+
+    def stamping(proof):
+        if len(run.intake.reads) == reads + 1:
+            stamp(run.intake, "TEAM-7", 42, PR.head_sha, lifecycle.DIGEST)
+        return proof
+
+    run.intake.changes = {A: stamping}
     assert run.claimed() is None
+    assert {state for state, _ in run.intake.history().values()} == {"fresh"}
+    assert run.claimed() == "TEAM-10"
+
+
+REPLACED = {
+    "policies": PIN_POLICIES | {(TEN, LINEAR_B): replace(PIN_B, expected_source_sha=MOVED)},
+    "pairings": [replace(PIN_PAIR, correction_head_sha=MOVED)],
+}
+
+
+def replace_correction(run):
+    run.intake.changes, run.intake.diff = {LINEAR_B: lifecycle.approved_at(MOVED)}, replace(DIFF, head_sha=MOVED)
+    run.feeder.verified_pins = run.intake.gated_pins(**REPLACED)
+
+
+@pytest.mark.parametrize("stage,check", [
+    ("recheck", PairedConsumer.poll), ("claim", PairedConsumer.claimed), ("handoff", PairedConsumer.gate),
+])
+def test_ac3_a_replaced_correction_invalidates_both_recorded_pins(tmp_path, stage, check):
+    run = PairedConsumer(tmp_path)
+    replace_correction(run)
+    check(run), check(run)
+    assert run.intake.history() == {
+        "TEAM-7": ("stale", [FED, (stage, "stale", PARTNER)]), "TEAM-9": ("stale", [FED, (stage, "stale", "moved-head")]),
+    }
+    stamp(run.intake, "TEAM-9", 77, MOVED, DIGEST)
+    run.poll()
+    assert run.claimed() is None
+    stamp(run.intake, "TEAM-7", 42, PR.head_sha, lifecycle.DIGEST)
+    assert run.claimed() == "TEAM-10"
+
+
+@pytest.mark.parametrize("check", [PairedConsumer.poll, PairedConsumer.claimed, PairedConsumer.gate])
+def test_ac3_pins_recorded_before_the_pairing_go_stale_together(tmp_path, monkeypatch, check):
+    monkeypatch.setattr(PairedIntake, "gated_pins", lambda self: VerifiedPins(PIN_POLICIES, self.read))
+    run = PairedConsumer(tmp_path)
+    monkeypatch.undo()
+    replace_correction(run)
+    check(run)
+    assert {state for state, _ in run.intake.history().values()} == {"stale"}
+
+
+def test_ac3_a_pin_that_expires_takes_its_partner_with_it(tmp_path):
+    run = PairedConsumer(tmp_path, reviewed=True)
+    with run.intake.queue.connect() as db:
+        db.execute("UPDATE verified_pins SET fresh_until = ? WHERE blocker = 'TEAM-7'", (run.intake.now[0],))
+    assert run.gate() == run.gate() == lifecycle.REFUSED
+    assert run.intake.history() == {
+        "TEAM-7": ("stale", [FED, ("handoff", "stale", "stale-read")]),
+        "TEAM-9": ("stale", [FED, ("handoff", "stale", PARTNER)]),
+    }
+
+
+@pytest.mark.parametrize("fed,pins", [
+    (["TEAM-10"], {}), (["TEAM-10"], {"pairings": [replace(PIN_PAIR, authorized=False)], "enabled": False}),
+    ([], {"pairings": [replace(PIN_PAIR, authorized=False)]}),
+    ([], {"pairings": (), "known_corrections": [LINEAR_B]}),
+    ([], {"pairings": [PIN_PAIR, replace(PIN_PAIR, operator="someone-else")]}),
+])
+def test_ac3_intake_holds_an_invalid_pairing_after_native_completion(tmp_path, fed, pins):
+    relations = (("TEAM-7", "started"), ("TEAM-9", "started"))
+    ordinary = lifecycle.consumer("TEAM-13", "TEAM-7")
+    intake = PairedIntake(tmp_path, lifecycle.consumer("TEAM-10", "TEAM-7", "TEAM-9"), ordinary)
+    intake.changes = {A: lifecycle.unreadable}
+    port = intake.gated_pins(**pins)
+    assert intake.poll(port) == []
+    done = tuple((key, "completed") for key, _ in relations)
+    intake.linear.issues = [replace(intake.linear.issues[0], blocked_by=done), replace(ordinary, blocked_by=done[:1])]
+    assert intake.poll(port) == [*fed, "TEAM-13"] and intake.pins() == ([], [])
+    if not fed:
+        assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on its paired correction")
+        assert intake.poll(port) == [] and "uuid-TEAM-10" not in intake.linear.posted
+
+
+@pytest.mark.parametrize("blocked_by", [(), (("TEAM-7", "completed"),)])
+def test_ac3_intake_holds_a_paired_consumer_that_lost_a_blocker_relation(tmp_path, blocked_by):
+    intake = PairedIntake(tmp_path, replace(lifecycle.consumer("TEAM-10"), blocked_by=blocked_by))
+    assert intake.poll(intake.gated_pins()) == []
+    assert intake.state("TEAM-10") == ("waiting-blocked", "waiting on its paired correction")
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_ac3_one_consumers_history_exposes_an_inherited_approval_to_another(tmp_path, completed):
+    def replayed(proof):
+        (on_b,) = proof.reviews.reviews
+        return replace(proof, reviews=replace(proof.reviews, reviews=(replace(on_b, reviewer="earlier"),)))
+
+    class SharedHistory(PairedIntake):
+        def read(self, edge, policy):
+            proof = super().read(edge, policy)
+            if edge != (ELEVEN, A):
+                return proof
+            earlier = replace(proof.reviews.reviews[0], reviewer="earlier", head_sha=HEAD)
+            return replace(proof, reviews=replace(proof.reviews, reviews=(earlier, *proof.reviews.reviews)))
+
+    state = "completed" if completed else "started"
+    intake = SharedHistory(tmp_path, *(
+        replace(lifecycle.consumer(key), blocked_by=(("TEAM-7", state), ("TEAM-9", state))) for key in ("TEAM-10", "TEAM-11")
+    ))
+    intake.changes = {LINEAR_B: replayed}
+    port = intake.gated_pins(
+        policies={(ref, blocker): policy for ref in (TEN, ELEVEN) for (_, blocker), policy in PIN_POLICIES.items()},
+        pairings=[PIN_PAIR, replace(PIN_PAIR, consumer=ELEVEN)],
+    )
+    assert intake.poll(port) == [] and intake.pins() == ([], [])
+    intake.changes = {}
+    assert intake.poll(port) == ["TEAM-10", "TEAM-11"]
 
 
 def test_ac3_restart_requires_new_decision(tmp_path):
@@ -1034,26 +1191,18 @@ def test_ac3_restart_requires_new_decision(tmp_path):
     intake = run.intake
     intake.changes = {LINEAR_B: lifecycle.approved_at(MOVED)}
     intake.now[0] += lifecycle.POLICY.max_read_age_seconds + 1
-    restarted = intake.queue = SQLiteJobQueue(intake.db, clock=lambda: intake.now[0])
+    run.restart()
     assert run.claimed() is None
 
     def polled(*args, **kwargs):
         run.feeder = intake.feeder(intake.gated_pins(*args, **kwargs))
         run.poll()
 
-    def stamp(blocker, number, head, digest):
-        at = intake.now[0]
-        with restarted.connect() as db:
-            stamp_pin(db, VerifiedPin(
-                "org/repo", "TEAM-10", blocker, "TEAM-10", "org/repo", number, head, PR.base_sha, digest,
-                at, at, at + lifecycle.POLICY.max_read_age_seconds,
-            ), at=at)
-
     polled()
     refused = both("stale", FED, ("recheck", "stale", STALE_READ))
 
     def assert_still_refused():
-        with restarted.connect() as db:
+        with intake.queue.connect() as db:
             assert not any(refresh_pin(
                 db, "org/repo", "TEAM-10", blocker, checked_at=intake.now[0], fresh_until=intake.now[0] + 300,
             ) for blocker in refused)
@@ -1065,20 +1214,16 @@ def test_ac3_restart_requires_new_decision(tmp_path):
     assert_still_refused()
 
     intake.changes, intake.diff = changed, replace(DIFF, head_sha=MOVED)
-    current = {
-        "policies": PIN_POLICIES | {(TEN, LINEAR_B): replace(PIN_B, expected_source_sha=MOVED)},
-        "pairings": [replace(PIN_PAIR, correction_head_sha=MOVED)],
-    }
-    polled(**current)
+    polled(**REPLACED)
     assert_still_refused()
 
-    stamp("TEAM-7", 42, PR.head_sha, lifecycle.DIGEST)
-    polled(**current)
+    stamp(intake, "TEAM-7", 42, PR.head_sha, lifecycle.DIGEST)
+    polled(**REPLACED)
     assert intake.history() == {**refused, "TEAM-7": ("fresh", [*refused["TEAM-7"][1], FED, REFRESHED])}
     assert run.claimed() is None
 
-    stamp("TEAM-9", 77, MOVED, DIGEST)
-    polled(**current)
+    stamp(intake, "TEAM-9", 77, MOVED, DIGEST)
+    polled(**REPLACED)
     assert intake.history() == {
         "TEAM-7": ("fresh", [*refused["TEAM-7"][1], FED, REFRESHED, REFRESHED]),
         "TEAM-9": ("fresh", [*refused["TEAM-9"][1], FED, REFRESHED]),
@@ -1191,6 +1336,22 @@ def test_ac3_reader_refuses_both_edges_without_current_proof_of_each(reason, cha
         with pytest.raises(CorrectionRefused, match=f"^{reason}$"):
             pins.read_evidence((C, blocker), POLICIES[C, blocker])
     assert pins.read_evidence((D, A), POLICY) is GOOD
+
+
+@pytest.mark.parametrize("reason,on_a", [
+    (INHERITED, replace(GOOD, reviews=replace(GOOD.reviews, reviews=(EARLIER, ON_A)))),
+    ("correction-unverified", replace(GOOD, reviews=None)),
+    ("correction-unverified", replace(GOOD, reviews=replace(GOOD.reviews, read=replace(GOOD.reviews.read, complete=False)))),
+    ("correction-unverified", None),
+])
+def test_ac3_reader_needs_every_enrolled_read_of_the_sources_reviews(reason, on_a):
+    replayed = reviewed((ON_A,), (EARLIER,))
+    evidence = replayed | {(D, A): on_a}
+    pins = reader(evidence=evidence)
+    for blocker in (A, B):
+        with pytest.raises(CorrectionRefused, match=f"^{reason}$"):
+            pins.read_evidence((C, blocker), POLICIES[C, blocker])
+    assert pins.read_evidence((D, A), POLICY) is on_a
 
 
 def test_ac3_reader_refuses_a_policy_it_was_not_given():

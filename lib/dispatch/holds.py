@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from math import inf
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
@@ -48,7 +48,9 @@ from lib.factory_md import DEFAULT_HOLD_APPROVER, DEFAULT_HOLD_LABEL, HoldConfig
 from lib.handoff import parse_comment
 from lib.hold import VISUAL_QA_REASON, HoldDecision, decide, ok_carries
 from lib.orch_yml import Approvals
-from lib.queue import Job, JobRequest, SQLiteJobQueue, cancel_queued, mark_pin_stale
+from lib.queue import (
+    Job, JobRequest, SQLiteJobQueue, cancel_queued, mark_partners_stale, mark_pin_stale, pair_pin,
+)
 from lib.rule_engine import (
     Escalate,
     HeadProbe,
@@ -65,6 +67,7 @@ from lib.verified_dependency import evaluate_verified_dependency
 
 if TYPE_CHECKING:
     from lib.feeder.runner import Feeder, VerifiedPins
+    from lib.feeder_gates import Ref
 
 _HELD_BASE_UPDATE = "held-base-update"
 ALWAYS_HELD = ("supabase/migrations/**", ".github/**", "factory.md")
@@ -81,6 +84,63 @@ def pin_stands(connection: sqlite3.Connection, pin: sqlite3.Row) -> bool:
     ).fetchone() is not None
 
 
+def _enrolled(pin: sqlite3.Row, pins: VerifiedPins) -> list[tuple[Ref, Ref]]:
+    repo = pin["repo"]
+    return [
+        (consumer, blocker) for consumer, blocker in pins.policies
+        if consumer.repo == repo and consumer.label(repo) == pin["consumer"] and blocker.label(repo) == pin["blocker"]
+    ]
+
+
+def record_pairs(connection: sqlite3.Connection, pinned: Iterable[sqlite3.Row], pins: VerifiedPins) -> None:
+    """Record each pin whose edge is paired now, so one enrolled before its pairing is covered too."""
+    for pin in pinned:
+        if any(pins.paired(edge) for edge in _enrolled(pin, pins)):
+            pair_pin(connection, *pin_key(pin))
+
+
+def mark_failed_pins(
+    connection: sqlite3.Connection, checks: Iterable[tuple[sqlite3.Row, PinCheck]], *, stage: str, now: float,
+) -> list[tuple[sqlite3.Row, PinCheck]]:
+    """Mark each pin that failed its check stale, then the pins paired with it. Returns the checks that passed."""
+    passed: list[tuple[sqlite3.Row, PinCheck]] = []
+    failed: list[tuple[sqlite3.Row, PinCheck]] = []
+    for pin, check in checks:
+        if pin_stands(connection, pin):
+            (passed if check.reason_code is None and check.fresh_until > now else failed).append((pin, check))
+    for pin, check in failed:
+        mark_pin_stale(
+            connection, *pin_key(pin), at=check.at, stage=stage, reason_code=check.reason_code or "stale-read",
+        )
+    for pin, check in failed:
+        mark_partners_stale(connection, *pin_key(pin), at=check.at, stage=stage)
+    return passed
+
+
+def claim_checked(
+    queue: SQLiteJobQueue, pins: VerifiedPins, recipient: str, *, log: Callable[[str], None] | None = None,
+) -> Job | None:
+    """Claim a job after checking the current proof of every pinned ticket that has one queued.
+
+    Paired tickets can be claimed only this way. A proof that fails is recorded before any work starts, one that
+    passes never extends its pin, and a pin stamped during the reads waits for the next claim.
+    """
+    with queue.connect() as connection:
+        pinned = connection.execute(
+            """SELECT * FROM verified_pins AS pin WHERE state = 'fresh' AND fresh_until > ? AND EXISTS (
+                SELECT 1 FROM jobs WHERE lower(repo) = pin.repo AND ticket_id = pin.ticket_id
+                    AND state = 'queued' AND recipient = ?
+            )""", (queue.now(), recipient),
+        ).fetchall()
+    checks = [(pin, check_pin(pin, pins, clock=queue.now, log=log)) for pin in pinned]
+    with queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        record_pairs(connection, pinned, pins)
+        passed = mark_failed_pins(connection, checks, stage="claim", now=queue.now())
+        connection.commit()
+    return queue.claim(recipient, checked_pins={(*pin_key(pin), pin["decided_at"]) for pin, _ in passed})
+
+
 def check_pin(
     pin: sqlite3.Row, pins: VerifiedPins, *, clock: Callable[[], float], log: Callable[[str], None] | None
 ) -> PinCheck:
@@ -91,10 +151,7 @@ def check_pin(
         return PinCheck(reason_code, at, at)
 
     repo = pin["repo"]
-    enrolled = [
-        (consumer, blocker) for consumer, blocker in pins.policies
-        if consumer.repo == repo and consumer.label(repo) == pin["consumer"] and blocker.label(repo) == pin["blocker"]
-    ]
+    enrolled = _enrolled(pin, pins)
     if not enrolled:
         return failed("unauthorized-mode")
     pair = enrolled[0]
@@ -310,8 +367,11 @@ class HoldCoordinator:
             for pin in pins if pin["state"] == "fresh" and pin["fresh_until"] > self.queue.now()
         }
         refused = False
+        lapsed: list[sqlite3.Row] = []
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if self.port.feeder is not None:
+                record_pairs(connection, pins, self.port.feeder.verified_pins)
             now = self.queue.now()
             for pin in self._pins(connection, ticket):
                 last = self._last_pin_event(connection, pin)
@@ -328,6 +388,8 @@ class HoldCoordinator:
                 else:
                     reason = check.reason_code or "stale-read"
                 refused = True
+                if pin["state"] == "fresh":
+                    lapsed.append(pin)
                 if last == ("handoff", reason):
                     continue
                 mark_pin_stale(connection, *pin_key(pin), at=now, stage="handoff", reason_code=reason)
@@ -335,6 +397,8 @@ class HoldCoordinator:
                     self.log(
                         f"ship refused: {ticket.repo}#{ticket.ticket_id} verified pin on {pin['blocker']}: {reason}"
                     )
+            for pin in lapsed:
+                mark_partners_stale(connection, *pin_key(pin), at=now, stage="handoff")
             if claim is not None and not refused:
                 claim(connection)
             connection.commit()

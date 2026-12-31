@@ -611,6 +611,12 @@ class _PinPort(Protocol):
     @property
     def read_evidence(self) -> Callable[[Edge, VerifiedDependencyPolicy], VerifiedDependencyEvidence]: ...
 
+    @property
+    def paired(self) -> Callable[[Edge], bool]: ...
+
+    @property
+    def refuses(self) -> Callable[[Ref, GateLines], bool]: ...
+
 
 _Pins = TypeVar("_Pins", bound=_PinPort)
 
@@ -636,10 +642,12 @@ def correction_pins(
 ) -> _Pins:
     """The same pins, whose reader refuses either edge of a paired consumer unless the gate passes both.
 
-    Each read of such an edge reads all of that consumer's edges again, so a change on one side refuses the other
-    side too. A consumer that waits on a known correction without a pairing is refused, and every other consumer
-    keeps the original reader. `native` and `correction_diffs` are fixed here when given as mappings and read again
-    each time when given as callables.
+    Each read of such an edge reads all of that consumer's edges again, and every other enrolled read of the source
+    for its review history, so a change on one side refuses the other side too. The two pins go stale together. A
+    consumer that waits on a known correction without a pairing is refused, and every other consumer keeps the
+    original reader. `refuses` holds a consumer whose blockers all completed, as `correction_blocker_waits` does.
+    `native` and `correction_diffs` are fixed here when given as mappings and read again each time when given as
+    callables.
     """
     if not (
         is_dataclass(pins) and isinstance(pins.policies, Mapping)
@@ -672,34 +680,38 @@ def correction_pins(
         except Exception:
             return {}
 
-    def read(pair: Edge, policy: VerifiedDependencyPolicy) -> VerifiedDependencyEvidence:
-        gated = read_native()
-        consumer, blocker = _canon_edge(pair)
-        held = {edge: item for edge, item in policies.items() if _same_repo_and_key(_canon_edge(edge)[0], consumer)}
-        blockers = {blocker} | {_canon_edge(edge)[1] for edge in held} | {
-            _canon_ref(item) or item
-            for ref, lines in gated.items() if (_canon_ref(ref) or ref) == consumer for item in lines.blocked_by
-        }
-        paired = any(_same_repo_and_key(pairing.consumer, consumer) for pairing in canonical)
-        if not paired and not blockers & known:
-            return raw_read(pair, policy)
-        if enabled is not True:
-            raise CorrectionRefused("correction-disabled")
-        if held.get(pair) != policy:
-            raise CorrectionRefused("correction-unverified")
-        report = check_relationships(canonical, gated, known_corrections=known, enabled=True)
-        _require_clear(report.decisions, consumer)
-
-        evidence: dict[Edge, VerifiedDependencyEvidence] = {}
-        for edge, item in held.items():
+    def read_edges(edges: Mapping[Edge, VerifiedDependencyPolicy]) -> dict[Edge, VerifiedDependencyEvidence]:
+        found: dict[Edge, VerifiedDependencyEvidence] = {}
+        for edge, item in edges.items():
             try:
                 proof = raw_read(edge, item)
             except Exception:
                 continue
             if isinstance(proof, VerifiedDependencyEvidence):
-                evidence[edge] = proof
-        prepared = next(pairing.prepared for pairing in canonical if pairing.consumer == consumer)
-        diffs = read_diffs(prepared.correction)
+                found[edge] = proof
+        return found
+
+    def is_gated(consumer: Ref, blockers: Collection[Ref]) -> bool:
+        return any(_same_repo_and_key(pairing.consumer, consumer) for pairing in canonical) or not known.isdisjoint(
+            _canon_ref(item) or item for item in blockers
+        )
+
+    def edges_of(consumer: Ref) -> dict[Edge, VerifiedDependencyPolicy]:
+        return {edge: item for edge, item in policies.items() if _same_repo_and_key(_canon_edge(edge)[0], consumer)}
+
+    def gate(consumer: Ref, gated: Mapping[Ref, GateLines]) -> tuple[
+        CorrectionPairing, Mapping[Edge, VerifiedDependencyEvidence], Mapping[Edge, VerifiedDependencyResult],
+    ]:
+        report = check_relationships(canonical, gated, known_corrections=known, enabled=True)
+        _require_clear(report.decisions, consumer)
+        pairing = next(pairing for pairing in canonical if pairing.consumer == consumer)
+        held = edges_of(consumer)
+        history = {
+            edge: item for edge, item in policies.items()
+            if edge not in held and _canon_edge(edge)[1] == pairing.prepared.source
+        }
+        evidence = read_edges({**held, **history})
+        diffs = read_diffs(pairing.prepared.correction)
         now = clock()
         if type(now) not in (int, float) or not isfinite(now):
             raise CorrectionRefused("correction-stale")
@@ -711,9 +723,48 @@ def correction_pins(
             now=now, known_corrections=known, correction_diffs=diffs, enabled=True,
         )
         _require_clear(decisions, consumer)
-        side = blocker in (prepared.source, prepared.correction)
+        if not all(
+            edge in evidence and (reviews := evidence[edge].reviews) is not None and reviews.read.complete is True
+            for edge in history
+        ):
+            raise CorrectionRefused("correction-unverified")
+        return pairing, own, kept
+
+    def read(pair: Edge, policy: VerifiedDependencyPolicy) -> VerifiedDependencyEvidence:
+        gated = read_native()
+        consumer, blocker = _canon_edge(pair)
+        held = edges_of(consumer)
+        native_blockers = {
+            item for ref, lines in gated.items() if (_canon_ref(ref) or ref) == consumer for item in lines.blocked_by
+        }
+        if not is_gated(consumer, {blocker, *(edge[1] for edge in held), *native_blockers}):
+            return raw_read(pair, policy)
+        if enabled is not True:
+            raise CorrectionRefused("correction-disabled")
+        if held.get(pair) != policy:
+            raise CorrectionRefused("correction-unverified")
+        pairing, own, kept = gate(consumer, gated)
+        side = blocker in (pairing.prepared.source, pairing.prepared.correction)
         if pair not in own or side and not (pair in kept and kept[pair].satisfied):
             raise CorrectionRefused("correction-unverified")
         return own[pair]
 
-    return replace(pins, policies=policies, read_evidence=read)
+    def paired(edge: Edge) -> bool:
+        consumer, blocker = _canon_edge(edge)
+        return any(
+            _same_repo_and_key(pairing.consumer, consumer)
+            and blocker in (pairing.prepared.source, pairing.prepared.correction)
+            for pairing in filter(_has_refs, canonical)
+        )
+
+    def refuses(ref: Ref, lines: GateLines) -> bool:
+        consumer = _canon_ref(ref) or ref
+        if enabled is not True or not is_gated(consumer, lines.blocked_by):
+            return False
+        try:
+            gate(consumer, read_native())
+        except CorrectionRefused as refusal:
+            return refusal.reason not in _NATIVE_COMPLETION_RELEASES
+        return False
+
+    return replace(pins, policies=policies, read_evidence=read, paired=paired, refuses=refuses)
