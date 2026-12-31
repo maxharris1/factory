@@ -10,7 +10,7 @@ from dataclasses import replace
 from functools import cache
 from typing import NamedTuple
 
-from lib import job_detail, merge_queue_status, ownership, protected_base
+from lib import draft_ci, job_detail, merge_queue_status, ownership, protected_base
 from lib.approver_commands import parse_slash_go
 from lib.attention import DEDUPE_DROPPED
 from lib.dispatch.constants import (
@@ -102,6 +102,24 @@ class QueueWait(NamedTuple):
     held: HoldDecision | None = None
 
 
+def _ci_unstarted_for_conflict(result: CIResult | None, required: tuple[str, ...]) -> bool:
+    if result is None or not result.reported:
+        return True
+    if draft_ci.draft_wait_cause(result, required) is not None:
+        return True
+    return (
+        result.observation_complete
+        and not (result.workflow_runs_error or result.unsettled or result.failed or result.pending)
+        and bool(result.checks)
+        and not result.gate_checks
+        and not result.statuses
+        and all(
+            row.status == "completed" and row.run_status in (None, "completed")
+            for row in result.checks
+        )
+    )
+
+
 class MergeQueueMixin:
     def _needs_conflict_base_update(
         self,
@@ -114,7 +132,7 @@ class MergeQueueMixin:
         pending = result is None or result.status == "pending"
         return (
             pending
-            and (result is None or not result.reported)
+            and _ci_unstarted_for_conflict(result, ticket.factory.ci_required_checks)
             and ticket.no_ci_base is None
             and ticket.mergeable_state == "dirty"
             and _matching_head(head, ticket.current_head) is not None
@@ -149,7 +167,10 @@ class MergeQueueMixin:
         state_clause = "state = 'done'" if done_only else "state != 'cancelled'"
         rows = connection.execute(
             f"""
-            SELECT id, dedupe_key, action, head, source_comment_id, state, detail FROM jobs
+            SELECT id, dedupe_key, action, head, source_comment_id, state, detail,
+                   state IN ('queued', 'running')
+                   OR (state = 'failed' AND failure_handled = 0) AS open
+            FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
               AND action IN ('fix', 'update-from-main')
               AND {state_clause}
@@ -170,6 +191,12 @@ class MergeQueueMixin:
             if _merge_only(loaded):
                 return candidate
         return None
+
+    def _conflict_repair_open(self, ticket: TrackedTicket, head: str) -> bool:
+        """A repair is replacing head, or failed and T6 has yet to settle it."""
+        with self._connect() as connection:
+            repair = self._existing_conflict_repair(connection, ticket, head)
+        return repair is not None and bool(repair["open"])
 
     def _consecutive_base_updates(
         self,
@@ -229,7 +256,7 @@ class MergeQueueMixin:
     ) -> str:
         """#255: GitHub runs no pull_request CI on a conflicting PR, so the
         ready or pending APPROVE at head would wait on CI forever. Once the
-        grace has passed with nothing reported on head, queue one merge-only
+        grace has passed with no runnable CI on head, queue one merge-only
         job there; it charges no round."""
         dedupe_key = _base_update_key(ticket, head)
         key = (ticket.repo.lower(), ticket.ticket_id)
