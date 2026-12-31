@@ -124,6 +124,41 @@ def test_split_receipt_updates_atomically(tmp_path, receipt, monkeypatch):
         assert store.read(key) == complete
 
 
+def test_split_receipt_under_setgid_parent(tmp_path, receipt):
+    tmp_path.chmod(0o2750)
+    root = tmp_path / "receipts"
+    store = actions.LinearSplitReceiptStore(root)
+    path = store.write(receipt)
+    assert stat.S_IMODE(root.stat().st_mode) & ~stat.S_ISGID == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert store.read(receipt.receipt_key) == receipt
+
+
+def test_split_receipt_shares_setgid_operator_directory(tmp_path, receipt):
+    root = tmp_path / "receipts"
+    binding = actions.ActionBinding(
+        receipt.repo, receipt.parent_ticket_id, "pre-pr-linear", None, "waiting-max", "plan-size", "12345", "split",
+    )
+    operator = actions.PrivateReceiptStore(root)
+    pending = actions.OperatorActionReceipt(binding, "max", "req_1234567890abcdef", 1700000000, "pending", None, None)
+    operator.write(pending)
+    root.chmod(0o2700)
+    store = actions.LinearSplitReceiptStore(root)
+    with store.locked(receipt.receipt_key):
+        store.write(receipt)
+        assert store.read(receipt.receipt_key) == receipt
+    assert stat.S_IMODE(root.stat().st_mode) == 0o2700
+    assert operator.read(binding.binding_key) == pending
+
+
+@pytest.mark.parametrize("mode", [0o2750, 0o1700])
+def test_split_receipt_rejects_other_directory_modes(tmp_path, receipt, mode):
+    tmp_path.chmod(mode)
+    store = actions.LinearSplitReceiptStore(tmp_path)
+    with pytest.raises(actions.ReceiptStoreError):
+        store.write(receipt)
+
+
 def test_split_receipt_refuses_missing_parent(tmp_path, receipt):
     with pytest.raises(actions.ReceiptStoreError):
         actions.LinearSplitReceiptStore(tmp_path / "absent" / "store").write(receipt)

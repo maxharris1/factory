@@ -698,7 +698,7 @@ class LinearSplitReceiptStore:
         try:
             info = os.fstat(fd)
             _require_private(info)
-            if stat.S_IMODE(info.st_mode) != 0o700:
+            if stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o700:
                 raise ReceiptStoreError("expected a 0700 split receipt directory")
             yield fd
         finally:
