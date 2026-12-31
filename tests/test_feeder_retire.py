@@ -606,6 +606,108 @@ def test_a_closed_source_stops_the_merge_while_the_factorys_own_close_settles(tm
     assert board.state("501", HOME)["workflow_state"] == "abandoned"
 
 
+@pytest.mark.parametrize("pull_status", [OPEN_PULL, CLOSED_PULL], ids=["open", "cached-closed"])
+@pytest.mark.parametrize("reason", ["not_planned", "duplicate"])
+def test_a_source_closed_just_after_the_factorys_own_reopen_never_merges(
+    tmp_path: Path, reason: str, pull_status: RefStatus
+) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    reopened_at = board.now[0]
+    with board.queue.connect() as connection:
+        record_own_close(connection, board.snapshot(pr), pr.head, "reopened", reopened_at)
+    _close_source(github, reason)
+    github.statuses[ref(501)] = pull_status
+    _mergeable(pr)
+
+    for elapsed, workflow in ((28, "merge-queue"), (58, "merge-queue"), (60, "abandoned"), (90, "abandoned")):
+        board.now[0] = reopened_at + elapsed
+        board.poll()
+        assert board.actions.merges == []
+        assert board.state("501", HOME)["workflow_state"] == workflow
+        assert rows(tmp_path / "orch.db")["1"]["released"] == 1
+        assert _closure_wakes(board) == ["501"]
+
+    assert (pr.merged, pr.closed) == (False, False)
+
+
+def test_an_approved_pr_whose_source_stays_open_merges_just_after_the_factorys_own_reopen(
+    tmp_path: Path,
+) -> None:
+    board, pr, _ = _approved_board(tmp_path)
+    with board.queue.connect() as connection:
+        record_own_close(connection, board.snapshot(pr), pr.head, "reopened", board.now[0])
+    _mergeable(pr)
+    board.now[0] += 29
+
+    board.poll()
+
+    assert board.actions.merges == [(True, sha(1))]
+
+
+def _fail_next(github, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    if failure == "locked":
+        _defer_first_end_holds(monkeypatch)
+    elif failure == "issue_record":
+        read = github.issue_record
+
+        def unreadable(repo: str, number: int):
+            monkeypatch.setattr(github, "issue_record", read)
+            raise RuntimeError("issue unreadable")
+
+        monkeypatch.setattr(github, "issue_record", unreadable)
+    else:
+        github.fail.update({failure: 1})
+
+
+@pytest.mark.parametrize("failure", ["issue_record", "pull_state", "split_children", "locked"])
+def test_a_closure_the_feeder_could_not_settle_stops_the_merge_until_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    _close_source(github, "completed", COMPLETED)
+    _fail_next(github, monkeypatch, failure)
+    _mergeable(pr)
+
+    board.poll()
+
+    assert rows(tmp_path / "orch.db")["1"]["released"] == 0
+    assert (board.actions.merges, _closure_wakes(board)) == ([], [])
+
+    github.fail.update(statuses=1)
+    board.poll()
+
+    assert rows(tmp_path / "orch.db")["1"]["released"] == 0
+    assert board.actions.merges == []
+
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("501", HOME)["workflow_state"] == "abandoned"
+    assert _closure_wakes(board) == ["501"]
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_an_unsettled_closure_whose_issue_is_open_again_merges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listed: bool
+) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    source = github.issues[HOME][0]
+    _close_source(github, "not_planned")
+    _fail_next(github, monkeypatch, "pull_state")
+    _mergeable(pr)
+    board.poll()
+    assert board.actions.merges == []
+
+    github.filed[(HOME, 1)].update(state="open", reason=None)
+    github.statuses[ref(1)] = RefStatus(Progress.OPEN)
+    if listed:
+        github.issues[HOME].append(source)
+    board.poll()
+
+    assert board.actions.merges == [(True, sha(1))]
+    assert closed_issue_wakes(tmp_path) == []
+
+
 @pytest.mark.parametrize("timed_out", [False, True], ids=["outage", "timed-out"])
 def test_the_closure_wake_outlives_a_delivery_outage_on_the_abandoned_ticket(
     tmp_path: Path, timed_out: bool

@@ -447,9 +447,12 @@ class HoldCoordinator:
     def require_fresh_pins(
         self, ticket: TrackedTicket, claim: Callable[[sqlite3.Connection], None] | None = None
     ) -> None:
-        """Raise, before a ship writes anything, when its source issue closed, a verified pin
-        refuses it or the database does. claim records the send, so its record exists only
-        once nothing refused."""
+        """Raise, before a ship writes anything, when its source issue closed or the feeder
+        has yet to settle whether it did, a verified pin refuses it or the database does.
+        claim records the send, so its record exists only once nothing refused."""
+        feeder = self.port.feeder
+        if feeder is not None and (ticket.repo.lower(), ticket.ticket_id) in feeder.unsettled_closures:
+            raise UnclaimedShipError("the source issue reads as closed and is not settled yet")
         try:
             with self.connect() as connection:
                 if source_issue_closed(connection, ticket):
