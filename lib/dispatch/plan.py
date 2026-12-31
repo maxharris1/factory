@@ -470,7 +470,7 @@ def parked_linear_plan(connection: sqlite3.Connection, ticket: TrackedTicket) ->
 
 SplitBasisRefusal = Literal["not-parked", "superseded", "active-work"]
 DecisionClaim = Literal["claimed", "partial", "competing-decision"] | SplitBasisRefusal
-DecisionCompletion = Literal["done", "not-claimed"] | SplitBasisRefusal
+DecisionCompletion = Literal["done", "not-claimed", "not-owned"] | SplitBasisRefusal
 
 
 class CompletedLinearSplit(NamedTuple):
@@ -634,7 +634,14 @@ def _close_queued_jobs(connection: sqlite3.Connection, key: tuple[str, str], now
 
 
 def complete_linear_split_decision(
-    connection: sqlite3.Connection, ticket: TrackedTicket, *, plan_comment_id: str, fingerprint: str, now: float,
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    *,
+    plan_comment_id: str,
+    fingerprint: str,
+    now: float,
+    shared_repo: bool = False,
+    shared_owner: str | None = None,
 ) -> DecisionCompletion:
     from lib.wait_brief import immediate
 
@@ -645,6 +652,11 @@ def complete_linear_split_decision(
         with immediate(connection):
             if (refusal := _split_basis_refusal(connection, ticket, plan_comment_id)) is not None:
                 return refusal
+            if shared_repo:
+                from lib.write_gate import WriteScope, refusal as ownership_refusal
+
+                if ownership_refusal(connection, shared_owner, WriteScope(ticket.repo, ticket.ticket_id)) is not None:
+                    return "not-owned"
             if not _advance_split_decision(connection, (*key, plan_comment_id), fingerprint, "done", now):
                 return "not-claimed"
             if not write_workflow_state(

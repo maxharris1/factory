@@ -133,8 +133,10 @@ each write. After creation it re-previews the live source and re-reads `linear_b
 for every blocked child, writes a private `LinearSplitReceipt` (recording each child
 and each blocker as `added`, `present` or `missing`) and prints its redacted render to
 stdout. The parent moves to `abandoned` and the decision to `done` only when creation,
-live re-preview (`coverage.ok` with matching fingerprint) and blocker re-read all pass;
-otherwise the decision is marked `partial` and the parent stays `waiting-max` so a
+live re-preview (`coverage.ok` with matching fingerprint), blocker re-read, and a final
+recheck of current authority (actor and decider) and ownership all pass (including on
+adoption-only retries); otherwise the decision is marked `partial` and the parent stays
+`waiting-max` while the partial receipt preserves confirmed children and blockers so a
 later accept can resume. Replaying a completed split with the same fingerprint prints
 the stored receipt without writing, while a different fingerprint is refused
 ([accept, receipt and resume tests](../tests/test_linear_split_handoff.py)).

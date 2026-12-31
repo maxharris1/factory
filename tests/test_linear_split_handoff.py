@@ -647,7 +647,10 @@ def test_accept_rechecks_authority_after_pull_body(desk: PreviewDesk, capsys, re
         assert desk.accept(fingerprint, actor="linear:other") == 7
         out, err = capsys.readouterr()
         assert "untrusted-decision-author" in err
-        assert "stopped: untrusted-decision-author" in out and "child:" not in out
+        assert "stopped: untrusted-decision-author" in out
+        stored = desk.receipt(fingerprint)
+        assert stored is not None
+        assert [(c.part_id, c.issue_key, c.status) for c in stored.children] == [("part-1", "AUT-11", "created")]
         assert desk.mutations() == []
     else:
         status = desk.accept(fingerprint)
@@ -1793,3 +1796,256 @@ def test_receipt_lists_every_child_and_blocker_privately(
     assert "active-work" in refused_err
     assert [(row[0], row[2]) for row in decisions(refused_desk.flow)] == [(refused_fp, "partial")]
     assert refused_desk.state() == "waiting-max"
+
+
+def test_partial_receipt_reports_confirmed_and_observed_blockers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    desk = PreviewDesk(tmp_path, monkeypatch, "linear")
+    desk.reply["issue"]["inverseRelations"] = _page(_relation("OPS-1"))
+    fp = desk.previewed(capsys)
+    relation_calls = 0
+
+    def fail_second_relation(query: str) -> None:
+        nonlocal relation_calls
+        if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+            relation_calls += 1
+            desk.status = 500 if relation_calls == 2 else 200
+        else:
+            desk.status = 200
+
+    desk.on_request = fail_second_relation
+    assert desk.accept(fp) == 7
+    desk.on_request = lambda query: None
+    desk.status = 200
+    out, err = capsys.readouterr()
+    assert "write-unconfirmed" in err
+    stored = desk.receipt(fp)
+    assert stored is not None and stored.stopped is not None
+    assert out == stored.render()
+    assert desk.relations == [["id-OPS-1", "child-11"]]
+    assert stored.blockers == (
+        actions.LinearSplitBlockerReceipt("OPS-1", "part-1", "added", ("relation-1",)),
+        actions.LinearSplitBlockerReceipt("part-1", "part-2", "missing"),
+        actions.LinearSplitBlockerReceipt("OPS-1", "part-2", "missing"),
+    )
+
+    # Nearby case: on a retry that observes OPS-1 -> part-1 as pre-existing and fails on the second edge,
+    # OPS-1 -> part-1 is reported as present while the uncreated edges stay missing.
+    retry_calls = 0
+
+    def fail_first_new_relation(query: str) -> None:
+        nonlocal retry_calls
+        if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+            retry_calls += 1
+            desk.status = 500 if retry_calls == 1 else 200
+        else:
+            desk.status = 200
+
+    desk.on_request = fail_first_new_relation
+    assert desk.accept(fp) == 7
+    desk.on_request = lambda query: None
+    desk.status = 200
+    capsys.readouterr()
+    retried = desk.receipt(fp)
+    assert retried is not None and retried.stopped is not None
+    assert retried.blockers == (
+        actions.LinearSplitBlockerReceipt("OPS-1", "part-1", "present"),
+        actions.LinearSplitBlockerReceipt("part-1", "part-2", "missing"),
+        actions.LinearSplitBlockerReceipt("OPS-1", "part-2", "missing"),
+    )
+
+
+def test_failed_retry_preserves_confirmed_child_records(desk: PreviewDesk, capsys) -> None:
+    fp = desk.previewed(capsys)
+    desk.interrupt_second_create(fp, capsys)
+
+    def fail_children_read(query: str) -> None:
+        desk.status = 503 if query == LINEAR_SPLIT_CHILDREN_QUERY else 200
+
+    desk.on_request = fail_children_read
+    assert desk.accept(fp) == 7
+    desk.on_request = lambda query: None
+    desk.status = 200
+    out, err = capsys.readouterr()
+    assert "reconcile-read-failed" in err
+    assert desk.mutations() == []
+    stored = desk.receipt(fp)
+    assert stored is not None and stored.stopped is not None
+    assert out == stored.render()
+    assert [(c.part_id, c.issue_key, c.status) for c in stored.children] == [("part-1", "AUT-11", "created")]
+
+    # Nearby case: if the child is genuinely gone from Linear and reconciliation completes cleanly
+    # before creation stops, the receipt reflects the empty live child list.
+    desk.issues.clear()
+
+    def fail_first_create(query: str) -> None:
+        desk.status = 500 if query == LINEAR_ISSUE_CREATE_MUTATION else 200
+
+    desk.on_request = fail_first_create
+    assert desk.accept(fp) == 7
+    desk.on_request = lambda query: None
+    desk.status = 200
+    capsys.readouterr()
+    cleared = desk.receipt(fp)
+    assert cleared is not None and cleared.stopped is not None
+    assert cleared.children == ()
+
+
+@pytest.mark.parametrize("complete_at", ["resume-entry", "in-resume-before-tx", "enqueue-entry"])
+def test_competing_go_refuses_completed_split_without_enqueue(
+    desk: PreviewDesk, capsys, monkeypatch: pytest.MonkeyPatch, complete_at: str,
+) -> None:
+    fp = desk.previewed(capsys)
+    flow = desk.flow
+    desk.database("UPDATE handled_comments SET ticket_id = ? WHERE ticket_id = '42'", TICKET)
+    desk.database("UPDATE jobs SET ticket_id = ? WHERE ticket_id = '42'", TICKET)
+    desk.database(
+        "UPDATE jobs SET detail = json_set(detail, '$.size_inputs.ticket_id', ?) WHERE action = 'clarify'", TICKET,
+    )
+    flow.now[0] += 10
+    post(flow, "501", GO.format(state="building"), MAX, flow.now[0])
+
+    orig_resume = flow.dispatcher._resume_paused
+    orig_fresh = flow.dispatcher._fresh_issue
+    orig_t1 = flow.dispatcher._t1
+    completed = False
+
+    def complete_once() -> None:
+        nonlocal completed
+        if not completed:
+            completed = True
+            assert desk.accept(fp) == 0
+
+    if complete_at == "resume-entry":
+        def resume_after_complete(*args, **kwargs):
+            complete_once()
+            return orig_resume(*args, **kwargs)
+
+        monkeypatch.setattr(flow.dispatcher, "_resume_paused", resume_after_complete)
+    elif complete_at == "in-resume-before-tx":
+        def fresh_after_complete(*args, **kwargs):
+            complete_once()
+            return orig_fresh(*args, **kwargs)
+
+        monkeypatch.setattr(flow.dispatcher, "_fresh_issue", fresh_after_complete)
+    else:
+        def t1_after_complete(*args, **kwargs):
+            complete_once()
+            return orig_t1(*args, **kwargs)
+
+        monkeypatch.setattr(flow.dispatcher, "_t1", t1_after_complete)
+
+    ticket = replace(flow.snapshot(), ticket_id=TICKET)
+    flow.dispatcher.process(ticket)
+
+    outcome = flow.dispatcher._handled_outcome(ticket, "501")
+    with flow.queue.connect() as connection:
+        builds = connection.execute("SELECT count(*) FROM jobs WHERE action = 'build'").fetchone()[0]
+    assert (outcome, desk.state(), builds) == ("ticket-abandoned", "abandoned", 0)
+    assert [(row[0], row[2]) for row in decisions(flow)] == [(fp, "done")]
+
+
+@pytest.mark.parametrize("revoke_kind", ["actor-removed", "decider-removed", "handing-off", "valid-adoption"])
+def test_adoption_only_completion_rechecks_authority_and_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, revoke_kind: str,
+) -> None:
+    desk = PreviewDesk(tmp_path, monkeypatch, "linear")
+    if revoke_kind == "handing-off":
+        desk.share()
+    else:
+        desk.orch.write_text(orch_yml("owner", "other"), encoding="utf-8")
+    fp = desk.previewed(capsys)
+
+    block_reads = 0
+
+    def fail_final_blocker_read(query: str) -> None:
+        nonlocal block_reads
+        if query == LINEAR_BLOCKS_QUERY:
+            block_reads += 1
+            # Creation reads linear_blocks twice for part-2 (initial + claim), then final verify reads once.
+            desk.status = 503 if block_reads >= 3 else 200
+        else:
+            desk.status = 200
+
+    desk.on_request = fail_final_blocker_read
+    assert desk.accept(fp) == 7
+    desk.on_request = lambda query: None
+    desk.status = 200
+    capsys.readouterr()
+    assert [(row[0], row[2]) for row in decisions(desk.flow)] == [(fp, "partial")]
+    assert desk.state() == "waiting-max"
+    assert (len(desk.issues), desk.relations) == (2, [["child-11", "child-12"]])
+    desk.events.clear()
+
+    def mutate_during_children_read(query: str) -> None:
+        if query != LINEAR_SPLIT_CHILDREN_QUERY:
+            return
+        if revoke_kind == "actor-removed":
+            desk.orch.write_text(orch_yml("owner"), encoding="utf-8")
+        elif revoke_kind == "decider-removed":
+            desk.orch.write_text(orch_yml("other"), encoding="utf-8")
+        elif revoke_kind == "handing-off":
+            desk.database(f"UPDATE {ownership.TABLE} SET state = ?", ownership.HANDING_OFF)
+
+    desk.on_request = mutate_during_children_read
+    actor = "linear:owner" if revoke_kind == "handing-off" else "linear:other"
+    code = desk.accept(fp, actor=actor)
+    desk.on_request = lambda query: None
+    out, err = capsys.readouterr()
+    assert desk.mutations() == []
+    if revoke_kind == "valid-adoption":
+        assert (code, err) == (0, "")
+        assert [(row[0], row[2]) for row in decisions(desk.flow)] == [(fp, "done")]
+        assert desk.state() == "abandoned"
+    else:
+        assert code == 7
+        assert ("not-owned" if revoke_kind == "handing-off" else "unauthorized") in err
+        assert [(row[0], row[2]) for row in decisions(desk.flow)] == [(fp, "partial")]
+        assert desk.state() == "waiting-max"
+        stored = desk.receipt(fp)
+        assert stored is not None and stored.stopped is not None
+        assert out == stored.render()
+
+
+def test_concurrent_accepts_of_same_decision_preserve_completed_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    desk = PreviewDesk(tmp_path, monkeypatch, "linear")
+    fp = desk.previewed(capsys)
+    dir1 = tmp_path / "receipts-1"
+    dir2 = tmp_path / "receipts-2"
+    orig_complete = ops._complete_split
+    in_complete = Event()
+    release_first = Event()
+    first_paused = False
+
+    def pause_first(*args, **kwargs):
+        nonlocal first_paused
+        if not first_paused:
+            first_paused = True
+            in_complete.set()
+            assert release_first.wait(10)
+        return orig_complete(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "_complete_split", pause_first)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(desk.accept, fp, receipt_dir=dir1)
+        assert in_complete.wait(10)
+        assert desk.accept(fp, receipt_dir=dir2) == 0
+        release_first.set()
+        assert first.result() == 0
+
+    capsys.readouterr()
+    r1 = desk.receipt(fp, receipt_dir=dir1)
+    r2 = desk.receipt(fp, receipt_dir=dir2)
+    assert r1 is not None and r1.stopped is None
+    assert r2 is not None and r2.stopped is None
+    assert [(row[0], row[2]) for row in decisions(desk.flow)] == [(fp, "done")]
+    assert desk.state() == "abandoned"
+
+    desk.events.clear()
+    assert desk.accept(fp, receipt_dir=dir1) == 0
+    replay_out, replay_err = capsys.readouterr()
+    assert (replay_out, replay_err, desk.events, desk.mutations()) == (r1.render(), "", [], [])

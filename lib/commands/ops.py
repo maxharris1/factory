@@ -1255,6 +1255,7 @@ def _linear_split(argv: list[str]) -> int:
                                     store, project.repo, args.ticket, completed, args.fingerprint, fail,
                                 )
                         return fail(f"{decision}: nothing was created", 3 if decision == "not-parked" else 6)
+                    prior_receipt = store.read(receipt_key)
                     writer = _SplitWriter(
                         client, plan_pr, project.repo, args.ticket, _requests_per_write(result.proposal, source_reads),
                         orch_path=orch_path, actor=args.actor, decided_by=decision.decided_by,
@@ -1265,11 +1266,32 @@ def _linear_split(argv: list[str]) -> int:
                     receipt = _verify_split_receipt(
                         writer, factory, project, args.ticket, parked.plan_comment_id, plan_pr,
                         args.child_state, args.fingerprint, decision, args.actor, result.proposal, created,
+                        prior=prior_receipt,
                     )
-                    store.write(receipt)
+                    shared_repo = False
+                    shared_owner: str | None = None
                     if receipt.stopped is None:
-                        outcome = _complete_split(db, ticket, parked.plan_comment_id, args.fingerprint)
+                        guard_stop, shared_repo, shared_owner = _completion_guard(
+                            gate, orch_path, db, client, project, args.ticket, args.actor, decision.decided_by,
+                        )
+                        if guard_stop is not None:
+                            receipt = replace(receipt, stopped=guard_stop)
+                    if receipt.stopped is None:
+                        store.write(receipt)
+                        outcome = _complete_split(
+                            db, ticket, parked.plan_comment_id, args.fingerprint,
+                            shared_repo=shared_repo, shared_owner=shared_owner,
+                        )
                         if outcome == "done":
+                            print(receipt.render(), end="")
+                            return 0
+                        with _read_only_db(db) as connection:
+                            completed = completed_linear_split_decision(connection, ticket)
+                        if (
+                            completed is not None
+                            and completed.plan_comment_id == parked.plan_comment_id
+                            and completed.fingerprint == args.fingerprint
+                        ):
                             print(receipt.render(), end="")
                             return 0
                         receipt = replace(receipt, stopped=_normalize_split_stop(f"completion-refused: {outcome}"))
@@ -1277,6 +1299,7 @@ def _linear_split(argv: list[str]) -> int:
                         store.write(receipt)
                     else:
                         _mark_split_partial(db, ticket, parked.plan_comment_id, args.fingerprint)
+                        store.write(receipt)
                     rendered = receipt.render()
                     print(rendered, end="")
                     return fail(rendered.splitlines()[1], 7)
@@ -1358,11 +1381,57 @@ def _mark_split_partial(db: Path, ticket: TrackedTicket, plan_comment_id: str, f
         )
 
 
-def _complete_split(db: Path, ticket: TrackedTicket, plan_comment_id: str, fingerprint: str) -> str:
+def _complete_split(
+    db: Path,
+    ticket: TrackedTicket,
+    plan_comment_id: str,
+    fingerprint: str,
+    *,
+    shared_repo: bool = False,
+    shared_owner: str | None = None,
+) -> str:
     with contextlib.closing(sqlite3.connect(db, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)) as connection:
         return complete_linear_split_decision(
-            connection, ticket, plan_comment_id=plan_comment_id, fingerprint=fingerprint, now=time.time(),
+            connection,
+            ticket,
+            plan_comment_id=plan_comment_id,
+            fingerprint=fingerprint,
+            now=time.time(),
+            shared_repo=shared_repo,
+            shared_owner=shared_owner,
         )
+
+
+def _completion_guard(
+    gate: WriteGate,
+    orch_path: Path,
+    db: Path,
+    client: LinearIntakeClient,
+    project: Project,
+    ticket_id: str,
+    actor: str,
+    decided_by: str,
+) -> tuple[str | None, bool, str | None]:
+    try:
+        gate.ticket(project.repo, ticket_id)
+    except ForeignTicketError as exc:
+        return _normalize_split_stop(f"not-owned: {exc}"), False, None
+    authority = _split_authority(orch_path, actor, decided_by)
+    if authority is None:
+        return "unauthorized: authority is no longer trusted", False, None
+    config, _ = authority
+    fresh_project = next((item for item in config.projects if item.repo.lower() == project.repo.lower()), None)
+    if fresh_project is None:
+        return "unauthorized: project is no longer configured", False, None
+    if fresh_project.shared_repo and (
+        config.factory_owner != gate.slug or project.repo.lower() not in gate.shared
+    ):
+        fresh_gate = WriteGate(lambda: _open_read_only(db), config, pull_body=client.source.github.pull_body)
+        try:
+            fresh_gate.ticket(project.repo, ticket_id)
+        except ForeignTicketError as exc:
+            return _normalize_split_stop(f"not-owned: {exc}"), False, None
+    return None, fresh_project.shared_repo, config.factory_owner
 
 
 def _verify_split_receipt(
@@ -1378,6 +1447,8 @@ def _verify_split_receipt(
     actor: str,
     proposal: LinearSplitProposal,
     created: LinearSplitCreateResult,
+    *,
+    prior: max_actions.LinearSplitReceipt | None = None,
 ) -> max_actions.LinearSplitReceipt:
     writer.finish_writes()
     stopped: str | None = None
@@ -1420,6 +1491,7 @@ def _verify_split_receipt(
                 if blocks_read_error is None:
                     blocks_read_error = _normalize_split_stop(f"blocks-reread-failed: {exc}")
 
+    prior_blockers = {} if prior is None else {(row.blocker, row.blocked): row for row in prior.blockers}
     blockers: list[max_actions.LinearSplitBlockerReceipt] = []
     missing_edges: list[str] = []
     for edge in proposal.blocker_edges:
@@ -1431,21 +1503,33 @@ def _verify_split_receipt(
             blocker_id = None if blocker_child is None else blocker_child.linear_id
         else:
             blocker_id = writer.external_ids.get(blocker)
-        present = (
-            blocked_child is not None
-            and blocker_id is not None
-            and blocker_id in reread_blocks.get(edge.blocked_part_id, ())
-        )
-        if present:
-            assert blocked_child is not None and blocker_id is not None
-            relation_id = writer.created_relations.get((blocker_id, blocked_child.linear_id))
-            if relation_id is not None:
-                row = max_actions.LinearSplitBlockerReceipt(blocker, edge.blocked_part_id, "added", (relation_id,))
-            else:
-                row = max_actions.LinearSplitBlockerReceipt(blocker, edge.blocked_part_id, "present")
+        if edge.blocked_part_id in reread_blocks:
+            observed: set[str] | None = reread_blocks[edge.blocked_part_id]
+        elif blocked_child is not None and blocked_child.linear_id in writer.observed_blocks:
+            observed = writer.observed_blocks[blocked_child.linear_id]
         else:
-            row = max_actions.LinearSplitBlockerReceipt(blocker, edge.blocked_part_id, "missing")
-            missing_edges.append(f"{blocker} -> {edge.blocked_part_id}")
+            observed = None
+        if observed is not None:
+            present = blocked_child is not None and blocker_id is not None and blocker_id in observed
+            if present:
+                assert blocked_child is not None and blocker_id is not None
+                relation_id = writer.created_relations.get((blocker_id, blocked_child.linear_id))
+                if relation_id is not None:
+                    row = max_actions.LinearSplitBlockerReceipt(blocker, edge.blocked_part_id, "added", (relation_id,))
+                else:
+                    row = max_actions.LinearSplitBlockerReceipt(blocker, edge.blocked_part_id, "present")
+            else:
+                row = max_actions.LinearSplitBlockerReceipt(blocker, edge.blocked_part_id, "missing")
+                missing_edges.append(f"{blocker} -> {edge.blocked_part_id}")
+        else:
+            prior_row = prior_blockers.get((blocker, edge.blocked_part_id))
+            if prior_row is not None and prior_row.status != "missing" and (
+                blocked_child is not None or not writer.reconcile_completed
+            ):
+                row = prior_row
+            else:
+                row = max_actions.LinearSplitBlockerReceipt(blocker, edge.blocked_part_id, "missing")
+                missing_edges.append(f"{blocker} -> {edge.blocked_part_id}")
         blockers.append(row)
 
     if stopped is None:
@@ -1454,12 +1538,15 @@ def _verify_split_receipt(
         elif missing_edges:
             stopped = _normalize_split_stop(f"blocker-missing: {', '.join(missing_edges)}")
 
-    children = tuple(
-        max_actions.LinearSplitChildReceipt(
-            child.part_id, child.identifier, child.branch, "adopted" if child.adopted else "created",
+    if created.children or prior is None or writer.reconcile_completed:
+        children = tuple(
+            max_actions.LinearSplitChildReceipt(
+                child.part_id, child.identifier, child.branch, "adopted" if child.adopted else "created",
+            )
+            for child in created.children
         )
-        for child in created.children
-    )
+    else:
+        children = prior.children
     return max_actions.LinearSplitReceipt(
         repo=project.repo,
         parent_ticket_id=ticket_id,
@@ -1492,8 +1579,11 @@ class _SplitWriter(LinearIntakeClient):
         self._parent = (repo, ticket)
         self._rechecked = False
         self._writing = True
+        self._children_read = False
+        self.reconcile_completed = False
         self._requests = 0
         self.created_relations: dict[tuple[str, str], str] = {}
+        self.observed_blocks: dict[str, set[str]] = {}
         self.external_ids: dict[str, str] = {}
         # One is spare, where a window has it, for a page the source or a child gains meanwhile.
         self._recheck_and_write = min(requests_per_write + 1, client.source.linear_window_requests())
@@ -1522,7 +1612,27 @@ class _SplitWriter(LinearIntakeClient):
         with self.source.write_scope(*self._parent, ours=True):
             return super()._mutate(name, query, variables)
 
+    def linear_split_children(self, source_issue_id: str) -> tuple[dict[str, Any], ...]:
+        nodes = super().linear_split_children(source_issue_id)
+        if self._writing:
+            self._children_read = True
+        return nodes
+
+    def linear_team_scope(self, team_id: str) -> Any:
+        if self._writing and self._children_read:
+            self.reconcile_completed = True
+        return super().linear_team_scope(team_id)
+
+    def linear_blocks(self, issue_id: str) -> tuple[str, ...]:
+        if self._writing and self._children_read:
+            self.reconcile_completed = True
+        blocks = super().linear_blocks(issue_id)
+        self.observed_blocks[issue_id] = set(blocks)
+        return blocks
+
     def linear_issue_id(self, key: str) -> Any:
+        if self._writing and self._children_read:
+            self.reconcile_completed = True
         issue = self._request(LINEAR_ISSUE_ID_QUERY, {"issue": key}).get("issue")
         if isinstance(issue, dict) and issue.get("identifier") == key:
             issue_id = issue.get("id")
@@ -1536,12 +1646,15 @@ class _SplitWriter(LinearIntakeClient):
         outcome = super().create_linear_blocks(blocker_id, blocked_id)
         if isinstance(outcome, str):
             self.created_relations[(blocker_id, blocked_id)] = outcome
+            self.observed_blocks.setdefault(blocked_id, set()).add(blocker_id)
         return outcome
 
     def linear_split_source(
         self, issue_id: str, plan_comment_id: str, *, plan_pr: str | None = None,
     ) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot]:
         if self._writing:
+            if self._children_read:
+                self.reconcile_completed = True
             self._wait(self._recheck_and_write)
             self._rechecked = True
         return super().linear_split_source(issue_id, plan_comment_id, plan_pr=plan_pr or self._plan_pr)
