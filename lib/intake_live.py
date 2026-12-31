@@ -22,8 +22,8 @@ Reads:
   each, who moved it there: the actor of the latest history entry whose
   toState is that state, or the creator when the issue was created in that
   state;
-* linear_split_source and linear_team_scope: one issue and its plan comment as
-  split snapshots, and the state and label ids an issue in one team can use;
+* linear_split_source and linear_team_scope: one issue and its plan comment
+  (from Linear or the linked PR) as split snapshots, and the state and label ids an issue in one team can use;
 * linear_split_children: every issue, archived ones included, whose description
   carries a source issue's split marker, each node as Linear returned it;
 * linear_blocks: the id of every issue that blocks one issue;
@@ -137,12 +137,16 @@ LINEAR_ASSIGNED_INTAKE_QUERY = (
     "assignee: { id: { in: $assignees } } }) "
     f"{_LINEAR_INTAKE_SELECTION} }}"
 )
-LINEAR_SPLIT_SOURCE_QUERY = (
-    "query($issue: String!, $comment: String!) { issue(id: $issue) { "
+_LINEAR_SPLIT_ISSUE = (
+    "issue(id: $issue) { "
     "id identifier title description url gitBranchName: branchName updatedAt "
     "project { id } team { id key } assignee { id } state { name type } "
     "labels(first: 50) { nodes { name } pageInfo { hasNextPage } } "
     f"inverseRelations(first: {LINEAR_RELATIONS_PAGE}) {_RELATION_FIELDS} }} "
+)
+LINEAR_SPLIT_ISSUE_QUERY = f"query($issue: String!) {{ {_LINEAR_SPLIT_ISSUE}}}"
+LINEAR_SPLIT_SOURCE_QUERY = (
+    f"query($issue: String!, $comment: String!) {{ {_LINEAR_SPLIT_ISSUE}"
     "comment(id: $comment) { id body createdAt editedAt url user { id } issue { id } } }"
 )
 # Linear types a team argument as String and a team filter as ID, so the same
@@ -1359,14 +1363,21 @@ class LinearIntakeClient:
         )
 
     def linear_split_source(
-        self, issue_id: str, plan_comment_id: str,
+        self, issue_id: str, plan_comment_id: str, *, plan_pr: str | None = None,
     ) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot]:
-        data = self._request(LINEAR_SPLIT_SOURCE_QUERY, {"issue": issue_id, "comment": plan_comment_id})
+        """The issue from Linear, and its plan comment from Linear or, when given, from pull request plan_pr."""
+        if plan_pr is None:
+            data = self._request(LINEAR_SPLIT_SOURCE_QUERY, {"issue": issue_id, "comment": plan_comment_id})
+            comment = _linear_object(data, "comment")
+        else:
+            data = self._request(LINEAR_SPLIT_ISSUE_QUERY, {"issue": issue_id})
+            comment = None
         issue = _linear_object(data, "issue")
-        comment = _linear_object(data, "comment")
         if issue.get("id") != issue_id:
             raise GitHubAdapterError("Linear returned a different issue")
-        if comment.get("id") != plan_comment_id or _linear_object(comment, "issue").get("id") != issue_id:
+        if comment is not None and (
+            comment.get("id") != plan_comment_id or _linear_object(comment, "issue").get("id") != issue_id
+        ):
             raise GitHubAdapterError("Linear returned a different plan comment")
         team = _linear_object(issue, "team")
         team_key = _linear_string(team, "key")
@@ -1400,7 +1411,7 @@ class LinearIntakeClient:
                 url=_linear_string(issue, "url"),
                 blocked_by=_linear_blocker_keys(self._relations(issue_id, issue, strict=True)),
             ),
-            LinearPlanSnapshot(
+            self._pull_plan(repo, plan_pr, plan_comment_id) if comment is None else LinearPlanSnapshot(
                 comment_id=plan_comment_id,
                 plan_text=_linear_string(comment, "body"),
                 author=_linear_string(_linear_object(comment, "user"), "id"),
@@ -1408,6 +1419,24 @@ class LinearIntakeClient:
                 edited_at=_linear_optional_string(comment, "editedAt"),
                 plan_url=_linear_string(comment, "url"),
             ),
+        )
+
+    def _pull_plan(self, repo: str, number: str, comment_id: str) -> LinearPlanSnapshot:
+        comments = self.source.github.list_comments(repo, number)
+        comment = next((item for item in comments if item.id == comment_id), None)
+        if comment is None:
+            raise GitHubAdapterError(f"{repo}#{number} has no plan comment {comment_id}")
+
+        def iso(at: float) -> str:
+            return datetime.fromtimestamp(at, timezone.utc).isoformat()
+
+        return LinearPlanSnapshot(
+            comment_id=comment_id,
+            plan_text=comment.body,
+            author=comment.author,
+            created_at=iso(comment.created_at),
+            edited_at=None if comment.edited_at is None else iso(comment.edited_at),
+            plan_url=comment.url or "",
         )
 
     def linear_team_scope(self, team_id: str) -> LinearTeamScope:
