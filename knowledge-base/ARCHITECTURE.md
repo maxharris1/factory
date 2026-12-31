@@ -114,6 +114,13 @@ the decision unchanged. Once claimed, an as-is approval for
 that plan records `size-approval-stale` without requesting another size review
 ([decision and replay tests](../tests/test_linear_split_handoff.py)).
 
+The [private Linear split receipt](../lib/max_actions.py) groups children and
+blocker relations by repository, parent issue, plan comment and fingerprint.
+The file retains verbatim branches. Use `LinearSplitReceipt.render()` for
+redacted text. Replaying identical content leaves the file untouched, while
+new results atomically replace a partial receipt at the same path
+([receipt tests](../tests/test_linear_split_handoff.py)).
+
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
 A material finding is `already-satisfied` only when independent rechecks pass
 on every exposed head at the current intent revision. The record links each
@@ -297,8 +304,17 @@ every verified result of that consumer, and an enabled gate holds the consumer e
 its native blockers complete. A valid pairing that only lacks proof waits on its native
 blockers. Ordinary consumers keep their results and waits. The gate never closes or
 completes the original.
-Passing it makes the consumer eligible for work and does not mean both PRs can merge: a
-human must reconcile them first ([gate tests](../tests/test_correction_gate.py)).
+The correction must pass at least the original's required checks on the same base branch.
+The original's approval never counts for it, even one given on the commit that is now the
+correction's head, nor does one for a ticket on another tracker: either attempt holds the
+consumer like an invalid relationship. A result does not carry its reviews, so both
+results must follow again from the evidence supplied with them. When the evidence holds
+several reads of one pair under different spellings of a ref, every read must prove it.
+The declared files must cover every prepared path and equal a complete diff read at the
+correction's head and base. A missing diff leaves the pair unproven and a different one
+makes it stale. Passing selects only the correction's head, artifact and files. It makes
+the consumer eligible for work and does not mean both PRs can merge: a human must
+reconcile them first ([gate tests](../tests/test_correction_gate.py)).
 
 A new `followup_filings` row records the source issue of the PR whose review made the
 follow-up. When the ticket names none, that is the issue of the PR's `feeder_items` row, or

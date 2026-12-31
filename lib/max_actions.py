@@ -25,7 +25,7 @@ import stat
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, get_args
 
@@ -34,6 +34,7 @@ from lib.dispatch.constants import HANDED_OFF_EXTERNALLY, NOT_STARTED, TERMINAL_
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib.pr_title import read_sources
 from lib.queue import SLOTS_TABLE
+from lib.redact import redact, redact_identifier, redact_key_blocks
 from lib.secret_scan import PATTERNS as SECRET_PATTERNS
 
 if TYPE_CHECKING:
@@ -499,6 +500,274 @@ class PrivateReceiptStore:
             raise ReceiptStoreError("receipt content is invalid") from None
         if receipt.binding.binding_key != binding_key:
             raise ReceiptStoreError("receipt belongs to another binding")
+        return receipt
+
+
+_SPLIT_SCHEMA = "factory-linear-split-receipt/v1"
+_SPLIT_FIELDS = ("repo", "parent_ticket_id", "plan_comment_id", "fingerprint", "decision_id", "actor", "stopped")
+_PART_ID = re.compile(r"part-[1-9][0-9]*")
+_MAX_LINEAR_SPLIT_RECEIPT_BYTES = 64 * 1024
+
+
+def _split_token(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value.isprintable() and " " not in value
+
+
+def _split_fields(data: object, keys: set[str]) -> dict:
+    if not isinstance(data, dict) or data.keys() != keys:
+        raise ValueError("invalid split receipt fields")
+    return data
+
+
+def _render_split_field(value: str) -> str:
+    return redact_identifier(value, secret_patterns=_IDENTIFIER_SECRETS)
+
+
+@dataclass(frozen=True)
+class LinearSplitChildReceipt:
+    part_id: str
+    issue_key: str
+    branch: str
+    status: Literal["created", "adopted"]
+
+    def __post_init__(self) -> None:
+        if not _valid_identifier(_PART_ID, self.part_id) or not _valid_identifier(_LINEAR_KEY, self.issue_key):
+            raise ValueError("invalid split child identity")
+        if not _split_token(self.branch) or self.status not in ("created", "adopted"):
+            raise ValueError("invalid split child branch or status")
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: object) -> LinearSplitChildReceipt:
+        return cls(**_split_fields(data, {"part_id", "issue_key", "branch", "status"}))
+
+
+@dataclass(frozen=True)
+class LinearSplitBlockerReceipt:
+    blocker: str
+    blocked: str
+    status: Literal["added", "present", "missing"]
+    relation_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for endpoint in (self.blocker, self.blocked):
+            if not (_valid_identifier(_PART_ID, endpoint) or _valid_identifier(_LINEAR_KEY, endpoint)):
+                raise ValueError("invalid split blocker endpoint")
+        ids = self.relation_ids
+        if not isinstance(ids, tuple) or not all(map(_split_token, ids)) or len(set(ids)) != len(ids):
+            raise ValueError("invalid split relation ids")
+        if self.status not in ("added", "present", "missing"):
+            raise ValueError("invalid split blocker status")
+        if (self.status == "added" and not ids) or (self.status == "missing" and ids):
+            raise ValueError("split blocker status disagrees with relation ids")
+
+    def as_dict(self) -> dict:
+        return {"blocker": self.blocker, "blocked": self.blocked,
+                "status": self.status, "relation_ids": list(self.relation_ids)}
+
+    @classmethod
+    def from_dict(cls, data: object) -> LinearSplitBlockerReceipt:
+        row = _split_fields(data, {"blocker", "blocked", "status", "relation_ids"})
+        if not isinstance(row["relation_ids"], list):
+            raise ValueError("expected a list of split relation ids")
+        return cls(row["blocker"], row["blocked"], row["status"], tuple(row["relation_ids"]))
+
+
+@dataclass(frozen=True)
+class LinearSplitReceipt:
+    repo: str
+    parent_ticket_id: str
+    plan_comment_id: str
+    fingerprint: str
+    decision_id: str
+    actor: str
+    children: tuple[LinearSplitChildReceipt, ...] = ()
+    blockers: tuple[LinearSplitBlockerReceipt, ...] = ()
+    stopped: str | None = None
+
+    def __post_init__(self) -> None:
+        if not _valid_identifier(_REPO, self.repo) or not _valid_identifier(_LINEAR_KEY, self.parent_ticket_id):
+            raise ValueError("invalid split parent")
+        if not isinstance(self.fingerprint, str) or not _BINDING_KEY.fullmatch(self.fingerprint):
+            raise ValueError("invalid split fingerprint")
+        if not all(map(_split_token, (self.plan_comment_id, self.decision_id, self.actor))):
+            raise ValueError("invalid split decision")
+        if self.stopped is not None and not (
+            isinstance(self.stopped, str) and self.stopped.strip() and self.stopped.isprintable()
+        ):
+            raise ValueError("invalid split stop reason")
+        for rows, kind in ((self.children, LinearSplitChildReceipt), (self.blockers, LinearSplitBlockerReceipt)):
+            if not isinstance(rows, tuple) or not all(isinstance(row, kind) for row in rows):
+                raise ValueError("invalid split receipt rows")
+        if (
+            len({c.part_id for c in self.children}) != len(self.children)
+            or len({c.issue_key for c in self.children}) != len(self.children)
+        ):
+            raise ValueError("duplicate split child")
+        if len({(b.blocker, b.blocked) for b in self.blockers}) != len(self.blockers):
+            raise ValueError("duplicate split blocker")
+
+    @property
+    def receipt_key(self) -> str:
+        canonical = json.dumps([
+            _SPLIT_SCHEMA, self.repo.casefold(), self.parent_ticket_id, self.plan_comment_id, self.fingerprint,
+        ], separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+    def as_dict(self) -> dict:
+        return {
+            "schema": _SPLIT_SCHEMA, "receipt_key": self.receipt_key,
+            **{name: getattr(self, name) for name in _SPLIT_FIELDS},
+            "children": [child.as_dict() for child in self.children],
+            "blockers": [edge.as_dict() for edge in self.blockers],
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> LinearSplitReceipt:
+        row = _split_fields(data, {"schema", "receipt_key", "children", "blockers", *_SPLIT_FIELDS})
+        if row["schema"] != _SPLIT_SCHEMA or not all(isinstance(row[k], list) for k in ("children", "blockers")):
+            raise ValueError("invalid split receipt schema")
+        receipt = cls(
+            **{name: row[name] for name in _SPLIT_FIELDS},
+            children=tuple(LinearSplitChildReceipt.from_dict(c) for c in row["children"]),
+            blockers=tuple(LinearSplitBlockerReceipt.from_dict(b) for b in row["blockers"]),
+        )
+        if row["receipt_key"] != receipt.receipt_key:
+            raise ValueError("split receipt key mismatch")
+        return receipt
+
+    def render(self) -> str:
+        lines = [
+            f"split: {_render_split_field(self.repo)} {self.parent_ticket_id} "
+            f"plan={_render_split_field(self.plan_comment_id)} fingerprint={self.fingerprint} "
+            f"decision={_render_split_field(self.decision_id)} actor={_render_split_field(self.actor)}"
+        ]
+        if self.stopped is not None:
+            reason = redact(redact_key_blocks([self.stopped])[0])
+            lines.append(f"stopped: {_render_split_field(reason)}")
+        for child in self.children:
+            lines.append(f"child: {child.part_id} {child.issue_key} "
+                         f"branch={_render_split_field(child.branch)} status={child.status}")
+        for edge in self.blockers:
+            relations = ",".join(map(_render_split_field, edge.relation_ids)) or "none"
+            lines.append(f"blocker: {edge.blocker} -> {edge.blocked} status={edge.status} relations={relations}")
+        return "\n".join(lines) + "\n"
+
+
+def _split_basename(key: str) -> str:
+    if not isinstance(key, str) or not _BINDING_KEY.fullmatch(key):
+        raise ReceiptStoreError("invalid split receipt key")
+    return f"split-{key}"
+
+
+def _require_split_file(fd: int) -> None:
+    info = os.fstat(fd)
+    _require_private(info)
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ReceiptStoreError("expected a private regular split receipt file")
+
+
+def _read_split_bytes(root: int, filename: str) -> bytes | None:
+    try:
+        fd = os.open(filename, _READ_FLAGS, dir_fd=root)
+    except FileNotFoundError:
+        return None
+    try:
+        _require_split_file(fd)
+        with open(fd, "rb", closefd=False) as file:
+            content = file.read(_MAX_LINEAR_SPLIT_RECEIPT_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(content) > _MAX_LINEAR_SPLIT_RECEIPT_BYTES:
+        raise ReceiptStoreError("split receipt is too large")
+    return content
+
+
+class LinearSplitReceiptStore:
+    def __init__(self, root: str | os.PathLike[str]) -> None:
+        self._root = Path(root)
+
+    @contextmanager
+    def _open_root(self, *, create: bool = False) -> Iterator[int]:
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(self._root, 0o700)
+        fd = os.open(self._root, _ROOT_FLAGS)
+        try:
+            info = os.fstat(fd)
+            _require_private(info)
+            if stat.S_IMODE(info.st_mode) & ~stat.S_ISGID != 0o700:
+                raise ReceiptStoreError("expected a 0700 split receipt directory")
+            yield fd
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def locked(self, receipt_key: str) -> Iterator[None]:
+        name = _split_basename(receipt_key)
+        try:
+            with self._open_root(create=True) as root:
+                fd = os.open(f".{name}.lock", _LOCK_FLAGS | os.O_NONBLOCK, 0o600, dir_fd=root)
+        except OSError as error:
+            raise ReceiptStoreError("split receipt lock failed") from error
+        try:
+            _require_split_file(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as error:
+                raise ReceiptStoreError("split receipt lock failed") from error
+            yield
+        finally:
+            os.close(fd)
+
+    def write(self, receipt: LinearSplitReceipt) -> Path:
+        name = _split_basename(receipt.receipt_key)
+        filename = f"{name}.json"
+        path = self._root / filename
+        content = json.dumps(receipt.as_dict(), sort_keys=True, separators=(",", ":")).encode("ascii")
+        if len(content) > _MAX_LINEAR_SPLIT_RECEIPT_BYTES:
+            raise ReceiptStoreError("split receipt is too large")
+        try:
+            with self._open_root(create=True) as root:
+                if _read_split_bytes(root, filename) == content:
+                    return path
+                temp = f".{name}.{secrets.token_hex(6)}.tmp"
+                fd = os.open(temp, _CREATE_FLAGS, 0o600, dir_fd=root)
+                try:
+                    with open(fd, "wb") as file:
+                        os.fchmod(fd, 0o600)
+                        file.write(content)
+                        file.flush()
+                        os.fsync(fd)
+                    os.replace(temp, filename, src_dir_fd=root, dst_dir_fd=root)
+                except BaseException:
+                    with suppress(FileNotFoundError):
+                        os.unlink(temp, dir_fd=root)
+                    raise
+                os.fsync(root)
+        except OSError as error:
+            raise ReceiptStoreError("split receipt write failed") from error
+        return path
+
+    def read(self, receipt_key: str) -> LinearSplitReceipt | None:
+        filename = f"{_split_basename(receipt_key)}.json"
+        try:
+            with self._open_root() as root:
+                content = _read_split_bytes(root, filename)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise ReceiptStoreError("split receipt read failed") from error
+        if content is None:
+            return None
+        try:
+            receipt = LinearSplitReceipt.from_dict(json.loads(content))
+        except (ValueError, RecursionError):
+            raise ReceiptStoreError("invalid split receipt content") from None
+        if receipt.receipt_key != receipt_key:
+            raise ReceiptStoreError("receipt belongs to another split")
         return receipt
 
 
