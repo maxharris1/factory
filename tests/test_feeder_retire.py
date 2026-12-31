@@ -5,6 +5,7 @@ never fed again."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 import lib.feeder.runner as feeder_module
 from lib.dispatch.bookkeeping import bookkeeping_write
 
-from lib.feeder_gates import Progress, RefStatus
+from lib.feeder_gates import Progress, RefStatus, source_issue_closed_reason
 from lib.queue import SQLiteJobQueue
 from lib.status import SQLiteStatusReader, build_status, render
 from tests.test_feeder import dispatcher_for, issue, make_feeder, rows
@@ -22,6 +23,8 @@ from tests.test_feeder_gates import CLOSED_PULL, HOME, MERGED, OPEN_PULL, ref
 from tests.test_feeder_idle import _job
 
 LABELLED = RefStatus(Progress.OPEN, is_pull=True, abandoned=True)
+NOT_PLANNED = RefStatus(Progress.UNFINISHED, detail="closed as not planned")
+COMPLETED = RefStatus(Progress.DONE)
 PATH = "lib/codex_rollout.py"
 
 
@@ -267,3 +270,134 @@ def test_a_labelled_retirement_lost_to_a_lock_lands_on_the_next_poll(
     feeder.feed_once()
 
     assert rows(tmp_path / "orch.db")["1"]["state"] == "abandoned"
+
+
+def closed_issue_wakes(tmp_path: Path) -> list[tuple[str, str, str, dict]]:
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        return [
+            (recipient, action, ticket, json.loads(detail))
+            for recipient, action, ticket, detail in connection.execute(
+                "SELECT recipient, action, ticket_id, detail FROM jobs "
+                "WHERE source_comment_id LIKE 'feeder-closed-issue:%'"
+            )
+        ]
+
+
+def _close_source(github, reason: str | None, status: RefStatus = NOT_PLANNED) -> None:
+    github.issues[HOME] = [item for item in github.issues[HOME] if item.key != "1"]
+    github.filed[(HOME, 1)] = {"body": "Touches: lib/x.py", "state": "closed", "reason": reason, "labels": ()}
+    github.statuses[ref(1)] = status
+
+
+@pytest.mark.parametrize("done", [True, False], ids=["done", "fed"])
+@pytest.mark.parametrize(
+    ("reason", "status"),
+    [("not_planned", NOT_PLANNED), ("duplicate", NOT_PLANNED), ("completed", COMPLETED), (None, COMPLETED)],
+)
+def test_a_fed_issue_closed_while_its_pr_is_open_frees_its_paths_once(
+    tmp_path: Path, reason: str | None, status: RefStatus, done: bool
+) -> None:
+    feeder, _, github = _fed_holder(tmp_path, done=done)
+    listed = github.issues[HOME][0]
+    _close_source(github, reason, status)
+    calls = len(github.calls)
+
+    assert [item.ticket_id for item in feeder.feed_once().fed] == ["502"]
+
+    marker = source_issue_closed_reason(1, 501, reason)
+    retired = ("abandoned", 1, marker)
+    row = rows(tmp_path / "orch.db")["1"]
+    assert (row["state"], row["released"], row["waiting_reason"]) == retired
+
+    feeder.feed_once()
+    github.issues[HOME].append(listed)
+    github.statuses[ref(1)] = RefStatus(Progress.OPEN)
+    github.issues[HOME].append(issue(3, created_at=3.0, body="Touches: lib/x.py"))
+    assert feeder.feed_once().fed == ()
+
+    found = rows(tmp_path / "orch.db")
+    assert (found["1"]["state"], found["1"]["released"], found["1"]["waiting_reason"]) == retired
+    assert "#2" in found["3"]["waiting_reason"] and "#1" not in found["3"]["waiting_reason"]
+    ((recipient, action, ticket, detail),) = closed_issue_wakes(tmp_path)
+    assert (recipient, action, ticket) == ("grok", "blocked", "501")
+    assert marker in detail["detail"]
+    assert (detail["ticket_url"], detail["link"]) == (
+        f"https://github.com/{HOME}/issues/1", f"https://github.com/{HOME}/pull/501",
+    )
+    assert [call for call in github.calls[calls:] if call.startswith("close:")] == []
+
+
+def test_an_issue_closed_before_the_first_poll_is_still_released(tmp_path: Path) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path, box=3)
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk,"
+            " issue_created_at, branch, pr_number, ticket_id, first_seen_at, seen_at, fed_at,"
+            " touches, released) VALUES (?, '1', 'github', 't', 'claude', 'done', 'high', 1,"
+            " 'factory/issue-1', '501', '501', 1, 1, 1, '[\"lib/x.py\"]', 0)",
+            (HOME,),
+        )
+    github.pulls[(HOME, 501)] = {"head": "factory/issue-1", "base": "main"}
+    github._next_pr = 501
+    github.statuses = {ref(501): OPEN_PULL}
+    github.issues[HOME] = [issue(2, created_at=2.0, body="Touches: lib/x.py")]
+    _close_source(github, "not_planned")
+
+    assert [item.ticket_id for item in feeder.feed_once().fed] == ["502"]
+
+    row = rows(tmp_path / "orch.db")["1"]
+    assert (row["state"], row["released"]) == ("abandoned", 1)
+    assert len(closed_issue_wakes(tmp_path)) == 1
+
+
+@pytest.mark.parametrize(
+    "unconfirmed",
+    [
+        lambda github: github.filed.pop((HOME, 1)),
+        lambda github: github.filed[(HOME, 1)].update(state="open"),
+        lambda github: github.filed[(HOME, 1)].update(reason="completed") or github.fail.update(split_children=1),
+        lambda github: github.statuses.update({ref(1): RefStatus(Progress.MISSING)}),
+        lambda github: github.fail.update(statuses=1),
+        lambda github: github.fail.update(pull_state=1),
+        lambda github: github.pulls[(HOME, 501)].update(merged=True),
+        lambda github: github.pulls[(HOME, 501)].update(state="closed"),
+        lambda github: github.fail.update({f"intake:{HOME}": 1}),
+    ],
+    ids=["issue-unreadable", "issue-open", "split-unreadable", "issue-missing", "statuses-unreadable",
+         "pr-unreadable", "pr-merged", "pr-closed", "intake-unreadable"],
+)
+def test_an_unconfirmed_closed_issue_keeps_its_hold(tmp_path: Path, unconfirmed) -> None:
+    feeder, _, github = _fed_holder(tmp_path)
+    _close_source(github, "not_planned")
+    unconfirmed(github)
+
+    assert feeder.feed_once().fed == ()
+
+    found = rows(tmp_path / "orch.db")
+    assert (found["1"]["state"], found["1"]["released"]) == ("done", 0)
+    assert found["2"]["state"] == "waiting-blocked"
+    assert closed_issue_wakes(tmp_path) == []
+
+
+def test_a_closed_issue_retirement_lost_to_a_lock_wakes_once_on_the_next_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feeder, _, github = _fed_holder(tmp_path)
+    _close_source(github, "not_planned")
+    locked = [True]
+
+    def write(connect, work, *, site, **kwargs):
+        if site == "_end_holds" and locked.pop():
+            locked.append(False)
+            return False
+        return bookkeeping_write(connect, work, site=site, **kwargs)
+
+    monkeypatch.setattr(feeder_module, "bookkeeping_write", write)
+    feeder.feed_once()
+    assert rows(tmp_path / "orch.db")["1"]["state"] == "done"
+    assert closed_issue_wakes(tmp_path) == []
+
+    feeder.feed_once()
+
+    assert rows(tmp_path / "orch.db")["1"]["state"] == "abandoned"
+    assert len(closed_issue_wakes(tmp_path)) == 1

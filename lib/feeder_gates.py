@@ -585,6 +585,30 @@ def linear_status(state_type: str | None) -> RefStatus:
     return RefStatus(Progress.OPEN)
 
 
+_SOURCE_ISSUE_CLOSED = re.compile(r"source issue #\d+ closed(?: as [a-z_]+)? while PR #\d+ open")
+
+
+def source_issue_closed_reason(issue: int | str, pull: int | str, reason: str | None = None) -> str:
+    closed = f"closed as {reason}" if reason else "closed"
+    return f"source issue #{issue} {closed} while PR #{pull} open"
+
+
+def is_source_issue_closed_reason(text: str) -> bool:
+    return _SOURCE_ISSUE_CLOSED.fullmatch(text) is not None
+
+
+def closed_under_open_pull(issue: RefStatus | None, pull: RefStatus | None) -> bool:
+    return (
+        issue is not None
+        and not issue.is_pull
+        and issue.progress in (Progress.DONE, Progress.UNFINISHED)
+        and pull is not None
+        and pull.is_pull
+        and pull.progress is Progress.OPEN
+        and not pull.abandoned
+    )
+
+
 @dataclass(frozen=True)
 class Wait:
     reason: str

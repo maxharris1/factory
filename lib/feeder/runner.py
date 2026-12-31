@@ -116,11 +116,13 @@ from lib.feeder_gates import (
     RefStatus,
     Wait,
     blocker_waits,
+    closed_under_open_pull,
     github_ref,
     is_main_fix,
     labels,
     line_stop,
     linear_status,
+    source_issue_closed_reason,
     stacked_lines,
 )
 from lib.followups import FollowupIssueSnapshot, has_marker, split_marker_plans, split_parent
@@ -746,7 +748,8 @@ class Feeder:
             }
 
         waits, critical, holds, recovery, gate_read, unblocks, tiers, pins = self._gates(
-            candidates, states, pulls, refusals() | unfed, unlanded.keys() & refusable - split
+            candidates, states, pulls, read_repos - self._unread,
+            refusals() | unfed, unlanded.keys() & refusable - split,
         )
         pin_errors = self._recheck_pins()
         for candidate in candidates:
@@ -2766,6 +2769,7 @@ class Feeder:
         candidates: Sequence[_Candidate],
         states: Mapping[Ref, str],
         pulls: Mapping[Ref, Ref],
+        read_repos: Collection[str],
         refused: Collection[Ref] = frozenset(),
         unless_waiting: Collection[Ref] = frozenset(),
     ) -> tuple[
@@ -2845,6 +2849,11 @@ class Feeder:
         needed = {ref for ref in blockers | outside if ref.tracker == "github"}
         needed |= set(via.values()) | external
         needed |= set(watched.values())
+        sources = {
+            ref for ref in watched.keys() - {c.ref for c in candidates}
+            if ref.tracker == "github" and ref.repo in read_repos
+        }
+        needed |= sources
         statuses: dict[Ref, RefStatus] = {}
         ok = True
         if needed:
@@ -2883,6 +2892,7 @@ class Feeder:
         )
         released: list[Ref] = []
         labelled: list[Ref] = []
+        closed: dict[Ref, tuple[Ref, str]] = {}
         reopening = self._own_closing({rows[ref].ticket for ref in watched if rows[ref].ticket})
         for ref, pull in sorted(watched.items()):
             if (status := statuses.get(pull)) is not None and status.abandoned:
@@ -2893,7 +2903,14 @@ class Feeder:
                 and _progress(statuses, pull) in (Progress.DONE, Progress.UNFINISHED)
             ):
                 released.append(ref)
-        ended = {*released, *labelled}
+            elif (
+                ref in sources
+                and rows[ref].ticket not in reopening
+                and closed_under_open_pull(statuses.get(ref), status)
+                and (marker := self._confirm_closed_source(ref, pull)) is not None
+            ):
+                closed[ref] = (pull, marker)
+        ended = {*released, *labelled, *closed}
         recovery = self._in_flight_go(rows, ended, candidates)
         holders = {
             ref: row
@@ -2916,7 +2933,7 @@ class Feeder:
                 holds.take(ref, (), GateLines(), "status unreadable")
             elif status.is_pull and status.progress is Progress.OPEN:
                 holds.take(ref, (), GateLines())
-        self._end_holds(released, labelled)
+        self._end_holds(released, labelled, closed)
         self._flip_capped(flips)
         shared = {repo: policy.shared for repo, policy in holds.policies.items()}
         blocks = _dependents_by_blocker(candidates, gated, pull_of)
@@ -3149,12 +3166,63 @@ class Feeder:
                 else f"feeder: re-held locks of {name}"
             )
 
-    def _end_holds(self, released: Sequence[Ref], labelled: Sequence[Ref]) -> None:
+    def _project_of(self, ref: Ref) -> Project:
+        return next(project for project in self.config.projects if project.repo.lower() == ref.repo)
+
+    def _confirm_closed_source(self, ref: Ref, pull: Ref) -> str | None:
+        """Why the row retires, or None. Reads both again: the batched statuses can be
+        cached, and report an open issue as done once any PR linked to it merges."""
+        project = self._project_of(ref)
+        try:
+            record = self.github.issue_record(project.repo, int(ref.key))
+            if record.state != "closed" or self.github.pull_state(project.repo, int(pull.key)) != "open":
+                return None
+            if record.reason == "completed" and self._is_split_parent(project, record, int(pull.key)):
+                return None
+        except Exception as exc:
+            self.log(f"feeder: cannot confirm {ref.repo}#{ref.key} closed: {safe_ship_error(exc)}")
+            return None
+        return source_issue_closed_reason(ref.key, pull.key, record.reason)
+
+    def _wake_closed_source(self, connection: sqlite3.Connection, ref: Ref, pull: Ref, marker: str) -> None:
+        project = self._project_of(ref)
+        repo = project.repo
+        self.queue.enqueue_in_transaction(
+            connection,
+            JobRequest(
+                repo=repo,
+                ticket_id=pull.key,
+                action="blocked",
+                recipient="grok",
+                source_comment_id=f"feeder-closed-issue:{ref.key}:{pull.key}",
+                timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
+                detail=json.dumps(
+                    {
+                        "project_bot": project.grok_bot,
+                        "detail": (
+                            f"{repo}: {marker}. Its path holds are released and it will not be fed again. "
+                            f"Close PR #{pull.key} if its work is no longer wanted."
+                        ),
+                        "link": f"https://github.com/{repo}/pull/{pull.key}",
+                        "ticket_url": f"https://github.com/{repo}/issues/{ref.key}",
+                        "issue": ref.key,
+                        "pull": pull.key,
+                    },
+                    sort_keys=True,
+                ),
+            ),
+            dedupe_key=f"feeder-closed-issue:{ref.repo}:{ref.key}:{pull.key}",
+        )
+
+    def _end_holds(
+        self, released: Sequence[Ref], labelled: Sequence[Ref], closed: Mapping[Ref, tuple[Ref, str]]
+    ) -> None:
         """A holder whose PR merged or closed stops holding, for good; a fed or
-        done row whose PR carries orch:state/abandoned is abandoned too."""
-        if not released and not labelled:
+        done row whose PR carries orch:state/abandoned is abandoned too. So is any
+        row whose issue closed under its open PR, with one wake to close that PR."""
+        if not released and not labelled and not closed:
             return
-        retired: list[Ref] = []
+        retired: list[tuple[Ref, str]] = []
 
         def work(connection: sqlite3.Connection) -> None:
             retired.clear()
@@ -3170,13 +3238,23 @@ class Feeder:
                     (ref.repo, ref.key, *FED),
                 )
                 if cursor.rowcount:
-                    retired.append(ref)
+                    retired.append((ref, "PR labelled orch:state/abandoned"))
+            for ref, (pull, marker) in closed.items():
+                cursor = connection.execute(
+                    f"UPDATE {FEEDER_TABLE} SET state = 'abandoned', waiting_reason = ?, "
+                    "released = 1, error = NULL "
+                    f"WHERE repo = ? AND issue = ? AND state IN ({','.join('?' * len(HOLDING))})",
+                    (marker, ref.repo, ref.key, *HOLDING),
+                )
+                if cursor.rowcount:
+                    self._wake_closed_source(connection, ref, pull, marker)
+                    retired.append((ref, marker))
 
         if not bookkeeping_write(self.queue.connect, work, site="_end_holds", ledger=self.ledger):
             self.log("feeder: ended holds not recorded, orch.db is locked; retrying next poll")
             return
-        for ref in retired:
-            self.log(f"feeder: retired {ref.repo}#{ref.key}: PR labelled orch:state/abandoned")
+        for ref, reason in retired:
+            self.log(f"feeder: retired {ref.repo}#{ref.key}: {reason}")
 
     def _sync_attention(
         self,

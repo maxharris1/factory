@@ -14,6 +14,8 @@ from lib.dispatch.bookkeeping import LockLedger
 from lib.feeder import IntakeIssue, IssueRecord, _pull_body
 from lib.intake_live import GitHubIntakeClient
 from tests.test_feeder import FakeGitHub, issue, make_feeder, rows
+from tests.test_feeder_gates import OPEN_PULL, ref
+from tests.test_feeder_retire import COMPLETED, NOT_PLANNED, closed_issue_wakes
 from tests.test_poll_lock_defer import hold_lock
 from tests.test_github_actions import RecordedGh
 from tests.test_intake_live import ok, reference, search, timeline
@@ -893,3 +895,34 @@ def test_a_replaced_part_with_an_undecided_split_keeps_the_grandparent_open(tmp_
     move(queue, 12, "abandoned")
     recheck(feeder, clock)
     assert parent(github)["state"] == "closed"
+
+
+@pytest.mark.parametrize(
+    ("reason", "status", "held"),
+    [("completed", COMPLETED, ("done", 0)), ("not_planned", NOT_PLANNED, ("abandoned", 1))],
+)
+def test_a_split_parent_closed_as_completed_keeps_its_path(
+    tmp_path: Path, reason: str, status, held: tuple[str, int]
+) -> None:
+    feeder, queue, github, clock = board(tmp_path, {11: split_from(PARENT)})
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk,"
+            " issue_created_at, branch, pr_number, ticket_id, first_seen_at, seen_at, fed_at,"
+            " touches, released) VALUES (?, ?, 'github', 't', 'claude', 'done', 'high', 1,"
+            " 'factory/issue-10', '490', '490', 1, 1, 1, '[\"lib/parent.py\"]', 0)",
+            (REPO, str(PARENT)),
+        )
+    github.pulls[(REPO, 490)] = {"head": "factory/issue-10", "base": "main"}
+    github.statuses = {ref(490): OPEN_PULL, ref(PARENT): status}
+    github.issues[REPO] = [issue(11, body=f"Split from #{PARENT}\n\nTouches: lib/x.py")]
+    close(github, clock, PARENT, reason)
+
+    clock[0] += 60
+    assert len(feeder.feed_once().fed) == 1
+    poll(feeder, clock)
+
+    found = rows(tmp_path / "orch.db")
+    assert (found[str(PARENT)]["state"], found[str(PARENT)]["released"]) == held
+    assert found["11"]["state"] == "fed"
+    assert len(closed_issue_wakes(tmp_path)) == held[1]
