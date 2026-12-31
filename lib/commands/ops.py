@@ -77,6 +77,7 @@ from lib.linear_split import (
 )
 from lib.orch_yml import Approvals, OrchConfig, Project, approvals as config_approvals, load_orch_yml, parse_bind
 from lib.poll.source import LivePollSource
+from lib.pr_title import read_sources
 from lib.project_identity import normalize_repo
 from lib.release_coordination import ReleasePair, ReleaseSide, preview_release, render_preview
 from lib.remote import SshTransport
@@ -884,6 +885,7 @@ def _file_version(path: Path) -> tuple[bytes, int, int, int] | None:
 
 
 def _operator_config(path: Path) -> tuple[OrchConfig | None, str | None, Approvals | None]:
+    """The config, the dashboard approver and the approvals; no approver means no GitHub login is authorized."""
     files = (path, overlay_path(path))
     try:
         before = [_file_version(file) for file in files]
@@ -893,13 +895,14 @@ def _operator_config(path: Path) -> tuple[OrchConfig | None, str | None, Approva
             return None, None, None
     except (OSError, ValueError):
         return None, None, None
-    if config is None or config.dashboard.settings is None:
+    if config is None:
         return None, None, None
     # Loading drops placeholder logins, which could turn a restricted approver list into an unrestricted one.
     placeholders = {f"accepted placeholder in {key}" for key in ("approver_logins", "trusted_logins")}
-    if any(finding.message in placeholders for finding in findings):
-        return None, None, None
-    return config, config.dashboard.settings.approver, config_approvals(config)
+    settings = config.dashboard.settings
+    if settings is None or any(finding.message in placeholders for finding in findings):
+        return config, None, config_approvals(config)
+    return config, settings.approver, config_approvals(config)
 
 
 @contextlib.contextmanager
@@ -1113,7 +1116,7 @@ def _decode(kind: Any, value: Any, **trusted: object) -> Any:
 
 
 def _linear_split(argv: list[str]) -> int:
-    """Preview the split of one parked Linear plan; reads live Linear and writes nothing.
+    """Preview the split of one parked Linear plan; reads it live and writes nothing.
 
     Exit codes: 0 proposal, 1 unauthorized, 2 usage or refused input, 3 no parked plan, 4 preview with defects only.
     """
@@ -1156,10 +1159,16 @@ def _linear_split(argv: list[str]) -> int:
             )
             with _read_only_db(db) as connection:
                 parked = parked_linear_plan(connection, ticket)
+                _, linked_pr = read_sources(connection).get((repo, args.ticket), ("", None))
             if parked is None:
                 return fail(f"{args.ticket} has no parked Linear size plan", 3)
+            # A GitHub comment id is a number and a Linear one is a UUID.
+            on_github = parked.plan_comment_id.isdecimal()
+            if on_github and linked_pr is None:
+                return fail(f"{args.ticket} has no linked pull request to read its plan from", 2)
             result = _linear_split_result(*_linear_split_inputs(
-                client, factory, project, args.ticket, parked.plan_comment_id, args.child_state,
+                client, factory, project, args.ticket, parked.plan_comment_id, linked_pr if on_github else None,
+                args.child_state,
             ))
     except (RuntimeError, ValueError, OSError, WaitError, sqlite3.Error) as exc:
         from lib.redact import redact
@@ -1188,12 +1197,12 @@ def _linear_split_reader(
 
 def _linear_split_inputs(
     client: LinearIntakeClient, factory: FactoryConfig, project: Project, ticket: str, plan_comment_id: str,
-    child_state: str | None,
+    plan_pr: str | None, child_state: str | None,
 ) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot, LinearSplitTarget]:
     issue = client._request(LINEAR_ISSUE_ID_QUERY, {"issue": ticket}).get("issue")
     if not isinstance(issue, dict):
         raise ValueError(f"Linear did not return issue {ticket}")
-    source, plan = client.linear_split_source(str(issue.get("id")), plan_comment_id)
+    source, plan = client.linear_split_source(str(issue.get("id")), plan_comment_id, plan_pr=plan_pr)
     if source.identifier != ticket:
         raise ValueError(f"Linear returned {source.identifier}, not {ticket}")
     child_state_type = None

@@ -15,9 +15,17 @@ from lib.dispatch import plan
 from lib.commands import ops
 from lib.dispatch.constants import SIZE_APPROVAL_STALE
 from lib.factory_md import FactoryContext
-from lib.intake_live import LINEAR_SPLIT_SOURCE_QUERY, LINEAR_TEAM_SCOPE_QUERY, LinearIntakeClient
+from lib.github_actions import GhResult
+from lib.intake_live import (
+    LINEAR_SPLIT_ISSUE_QUERY,
+    LINEAR_SPLIT_SOURCE_QUERY,
+    LINEAR_TEAM_SCOPE_QUERY,
+    GitHubIntakeClient,
+    LinearIntakeClient,
+)
 from lib.linear_split import (
     LINEAR_ISSUE_ID_QUERY,
+    LinearPlanSnapshot,
     LinearSplitTarget,
     child_marker,
     preview_linear_split,
@@ -84,28 +92,44 @@ def orch_yml(approver: str = "owner") -> str:
         f"trusted_linear_users:\n  {approver}: [codex-bot]\napprover_linear_users: [{approver}]\n"
         "dashboard:\n  settings:\n    spool: /srv/spool\n    spool_owner: dash\n    approver: alice\n"
     )
+PLAN_IDS = {"github": "500", "linear": "5f0c1d3e-8a57-4c39-9d5e-0b6a7c2f1e44"}
+
+
+class LinkedFlow(SplitFlow):
+    def snapshot(self):
+        return replace(super().snapshot(), source_issue=TICKET, pr_number="42")
 
 
 class PreviewDesk:
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.flow = SplitFlow(tmp_path, tickets="linear")
-        assert self.flow.plan("500", "ac=met", PLAN) == "waiting-max-size"
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: str) -> None:
+        self.home, self.plan_id = home, PLAN_IDS[home]
+        self.flow = LinkedFlow(tmp_path, tickets="linear")
+        assert self.flow.plan(self.plan_id, "ac=met", PLAN) == "waiting-max-size"
         self.db = self.flow.queue.path
         with self.flow.queue.connect() as connection:
-            for table in ("ticket_state", "plan_events"):
+            for table in ("ticket_state", "plan_events", "ticket_sources"):
                 connection.execute(f"UPDATE {table} SET ticket_id = ?", (TICKET,))
         self.orch = tmp_path / "orch.yml"
         self.orch.write_text(orch_yml(), encoding="utf-8")
         self.reply = _changed(SOURCE_REPLY, "issue.description", SOURCE_BODY)
         self.reply["issue"]["inverseRelations"] = _page()
-        self.reply["comment"].update(id="500", body=plan_header("ac=met") + PLAN)
+        self.reply["comment"].update(id=self.plan_id, body=plan_header("ac=met") + PLAN)
+        self.pull_comment = {
+            "id": 500, "user": {"login": "claude-login"}, "body": plan_header("ac=met") + PLAN,
+            "created_at": "2026-12-29T12:05:00Z", "updated_at": "2026-12-29T12:05:00Z",
+            "html_url": "https://github.com/Owner/Repo/pull/42#issuecomment-500",
+        }
+        if home == "github":
+            self.reply["comment"] = None
         self.sources: list[FakeSource] = []
+        self.gh_calls: list[list[str]] = []
         desk = self
 
         class Source(FakeSource):
             def __init__(self, config) -> None:
                 super().__init__({"issue": {"id": ISSUE_ID, "identifier": TICKET}}, desk.reply, SCOPE_REPLY)
                 desk.sources.append(self)
+                self.github = GitHubIntakeClient(runner=desk.gh)
 
             def __enter__(self) -> "Source":
                 return self
@@ -118,6 +142,10 @@ class PreviewDesk:
 
         monkeypatch.setattr(ops, "LivePollSource", Source)
 
+    def gh(self, argv, timeout: float) -> GhResult:
+        self.gh_calls.append(list(argv[argv.index("api") + 1:]))
+        return GhResult(0, json.dumps([{**self.pull_comment, "id": 499}, self.pull_comment]), "")
+
     def run(self, *flags: str, actor: str = "linear:owner") -> int:
         return ops.linear_split_command([
             "preview", "--actor", actor, "--repo", "owner/repo", "--ticket", TICKET,
@@ -126,9 +154,15 @@ class PreviewDesk:
 
     def expected(self, state: str | None = None, kind: str | None = None):
         config, _ = load_orch_yml(self.orch)
-        client = LinearIntakeClient(FakeSource(self.reply), {"project-uuid-1": "Owner/Repo"})
-        target = LinearSplitTarget(self.flow.factory, config.projects[0], state, kind)
-        return preview_linear_split(*client.linear_split_source(ISSUE_ID, "500"), target)
+        reply = {**self.reply, "comment": self.reply["comment"] or {**SOURCE_REPLY["comment"], "id": self.plan_id}}
+        client = LinearIntakeClient(FakeSource(reply), {"project-uuid-1": "Owner/Repo"})
+        source, comment = client.linear_split_source(ISSUE_ID, self.plan_id)
+        if self.home == "github":
+            comment = LinearPlanSnapshot(
+                "500", plan_header("ac=met") + PLAN, "claude-login", "2026-12-29T12:05:00+00:00",
+                plan_url="https://github.com/Owner/Repo/pull/42#issuecomment-500",
+            )
+        return preview_linear_split(source, comment, LinearSplitTarget(self.flow.factory, config.projects[0], state, kind))
 
     def stored(self) -> tuple[str, int]:
         """The database file's hash and the size of its WAL, where an uncheckpointed write would be."""
@@ -137,10 +171,11 @@ class PreviewDesk:
 
 
 @pytest.fixture
-def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PreviewDesk:
-    return PreviewDesk(tmp_path, monkeypatch)
+def desk(request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PreviewDesk:
+    return PreviewDesk(tmp_path, monkeypatch, getattr(request, "param", "github"))
 
 
+@pytest.mark.parametrize("desk", ["github", "linear"], indirect=True)
 @pytest.mark.parametrize("case", ["text", "json", "child-state", "not-parked", "nested", "edited", "other-issue"])
 def test_preview_from_parked_plan_writes_nothing(desk: PreviewDesk, capsys, case: str) -> None:
     flags = {"json": ["--json"], "child-state": ["--child-state", "Todo"]}.get(case, [])
@@ -151,7 +186,10 @@ def test_preview_from_parked_plan_writes_nothing(desk: PreviewDesk, capsys, case
         marker = child_marker("issue-uuid-0", FINGERPRINT, "part-1")
         desk.reply = _changed(desk.reply, "issue.description", f"{SOURCE_BODY}\n{marker}\n")
     elif case == "edited":
-        desk.reply = _changed(desk.reply, "comment.editedAt", "2026-12-29T13:00:00Z")
+        if desk.home == "github":
+            desk.pull_comment["updated_at"] = "2026-12-29T13:00:00Z"
+        else:
+            desk.reply = _changed(desk.reply, "comment.editedAt", "2026-12-29T13:00:00Z")
     elif case == "other-issue":
         desk.reply = _changed(desk.reply, "issue.identifier", "AUT-11")
     before = desk.stored()
@@ -165,15 +203,19 @@ def test_preview_from_parked_plan_writes_nothing(desk: PreviewDesk, capsys, case
     sent = [(document["query"], document["variables"]) for document in source.documents]
     reads = [
         (LINEAR_ISSUE_ID_QUERY, {"issue": TICKET}),
-        (LINEAR_SPLIT_SOURCE_QUERY, {"issue": ISSUE_ID, "comment": "500"}),
+        (LINEAR_SPLIT_ISSUE_QUERY, {"issue": ISSUE_ID}) if desk.home == "github"
+        else (LINEAR_SPLIT_SOURCE_QUERY, {"issue": ISSUE_ID, "comment": desk.plan_id}),
     ]
     if case == "not-parked":
-        assert (code, out, sent) == (3, "", [])
+        assert (code, out, sent, desk.gh_calls) == (3, "", [], [])
         assert "no parked Linear size plan" in err
         return
     if case == "child-state":
         reads.append((LINEAR_TEAM_SCOPE_QUERY, {"team": "team-uuid-1", "labelTeam": "team-uuid-1"}))
     assert sent == reads
+    assert desk.gh_calls == (
+        [["--paginate", "repos/Owner/Repo/issues/42/comments?per_page=100"]] if desk.home == "github" else []
+    )
     if case == "other-issue":
         assert (code, out) == (2, "")
         assert "AUT-11, not AUT-10" in err
@@ -188,7 +230,7 @@ def test_preview_from_parked_plan_writes_nothing(desk: PreviewDesk, capsys, case
     assert expected.proposal is not None
     if case == "json":
         assert json.loads(out) == {
-            "schema": "factory-linear-split-preview/v1", "plan_comment_id": "500", "generation": 1,
+            "schema": "factory-linear-split-preview/v1", "plan_comment_id": desk.plan_id, "generation": 1,
             "fingerprint": expected.proposal.fingerprint, "preview": expected.to_dict(),
         }
     else:
@@ -197,6 +239,37 @@ def test_preview_from_parked_plan_writes_nothing(desk: PreviewDesk, capsys, case
         assert f"- Fingerprint: `{expected.proposal.fingerprint}`" in out
     if case == "child-state":
         assert expected.proposal.fingerprint != desk.expected().proposal.fingerprint
+
+
+@pytest.mark.parametrize("case", ["not-on-the-pull", "no-linked-pull"])
+def test_preview_refuses_a_github_plan_it_cannot_read(desk: PreviewDesk, capsys, case: str) -> None:
+    if case == "not-on-the-pull":
+        desk.pull_comment["id"] = 501
+    else:
+        with desk.flow.queue.connect() as connection:
+            connection.execute("UPDATE ticket_sources SET pr_number = NULL")
+    before = desk.stored()
+
+    assert desk.run() == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert ("Owner/Repo#42 has no plan comment 500" if case == "not-on-the-pull" else "no linked pull request") in err
+    assert desk.stored() == before
+
+
+@pytest.mark.parametrize("case", ["no-dashboard", "trusted-placeholder", "approver-placeholder"])
+def test_preview_needs_only_the_linear_approver_list(desk: PreviewDesk, capsys, case: str) -> None:
+    desk.orch.write_text({
+        "no-dashboard": orch_yml().split("dashboard:")[0],
+        "trusted-placeholder": orch_yml() + "trusted_logins:\n  REPLACE_WITH_LOGIN: [claude-bot]\n",
+        "approver-placeholder": orch_yml() + "approver_logins: [REPLACE_WITH_LOGIN]\n",
+    }[case], encoding="utf-8")
+
+    assert desk.run() == 0
+    assert "- Fingerprint: `" in capsys.readouterr().out
+    assert desk.run(actor="linear:stranger") == 1
+    assert desk.run(actor="alice") == 1
 
 
 @pytest.mark.parametrize("case", ["github-login", "unlisted", "removed", "changed-while-loading"])

@@ -116,8 +116,10 @@ that plan records `size-approval-stale` without requesting another size review
 
 An operator previews that split with
 [`python3 -m lib.commands.ops linear-split preview`](../lib/commands/ops.py). Only a
-`linear:` approver in the current `orch.yml` may run it. It finds the parked plan
-in the database, reads the issue and plan comment from Linear, and writes to neither.
+`linear:` approver in the current `orch.yml` may run it, with or without dashboard
+settings. It finds the parked plan in the database and reads the issue from Linear.
+It reads the plan comment where the builder posted it, on the linked pull request
+or in Linear, and writes nothing.
 The fingerprint covers `--child-state`, so an approval must name the same state.
 A ticket that is itself a split child gets no proposal
 ([preview tests](../tests/test_linear_split_handoff.py)).
