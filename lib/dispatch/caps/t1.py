@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 
 from lib.dispatch.constants import HARNESS_WORK, TERMINAL_STATES, WATCHED_STATES
@@ -16,6 +17,14 @@ from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
 from lib.queue import JobRequest
 from lib.role_router import RoutingError
+
+
+def _ticket_abandoned(connection: sqlite3.Connection, ticket: TrackedTicket) -> bool:
+    row = connection.execute(
+        "SELECT workflow_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchone()
+    return row is not None and row["workflow_state"] == "abandoned"
 
 
 class T1Mixin:
@@ -66,11 +75,16 @@ class T1Mixin:
                 return True, "go-not-from-approver"
         if current == "handed-off":
             return True, "go-after-handoff"
+        if current == "abandoned":
+            return True, "ticket-abandoned"
         if not trusted:
             return True, "rejected-go-author"
         if action == "plan":
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
+                if _ticket_abandoned(connection, ticket):
+                    connection.commit()
+                    return True, "ticket-abandoned"
                 replanned = self.retry.unlanded_plan(connection, ticket) is not None
                 if replanned:
                     self.retry.replan_in_transaction(connection, ticket, comment)
@@ -118,29 +132,36 @@ class T1Mixin:
             once = comment.id
         elif once == f"g{generation}" and self._outstanding(ticket, comment, action, generation):
             return True, f"deduped-{action}"
-        job, answered = self._enqueue_or_flag(
-            ticket,
-            comment,
-            JobRequest(
-                repo=ticket.repo,
-                ticket_id=ticket.ticket_id,
+        request = JobRequest(
+            repo=ticket.repo,
+            ticket_id=ticket.ticket_id,
+            action=action,
+            recipient=_planner_harness(ticket) if action == "plan" else ticket.factory.builder_harness,
+            source_comment_id=comment.id,
+            timeout_seconds=ticket.job_timeout_minutes * 60,
+            generation=generation,
+            detail=self._job_detail(
+                ticket,
                 action=action,
-                recipient=_planner_harness(ticket) if action == "plan" else ticket.factory.builder_harness,
-                source_comment_id=comment.id,
-                timeout_seconds=ticket.job_timeout_minutes * 60,
-                generation=generation,
-                detail=self._job_detail(
-                    ticket,
-                    action=action,
-                    round_number=(
-                        None
-                        if action == "plan"
-                        else self._review_context(ticket)[1] + 1
-                    ),
+                round_number=(
+                    None
+                    if action == "plan"
+                    else self._review_context(ticket)[1] + 1
                 ),
             ),
-            dedupe_key=f"t1:{_scope(ticket.repo, ticket.ticket_id)}:{action}:{once}",
         )
+        dedupe_key = f"t1:{_scope(ticket.repo, ticket.ticket_id)}:{action}:{once}"
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if _ticket_abandoned(connection, ticket):
+                connection.commit()
+                return True, "ticket-abandoned"
+            job, answered = self._enqueue_step(
+                connection, ticket, comment, request, dedupe_key=dedupe_key
+            )
+            if answered is None:
+                self._flag_dropped(connection, ticket, request, job)
+            connection.commit()
         if job.request.source_comment_id != comment.id:
             return True, f"deduped-{action}"
         self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
