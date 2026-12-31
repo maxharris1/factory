@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import sys
 import time
+from collections.abc import Callable, Iterator
 from dataclasses import MISSING, asdict, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -56,11 +57,27 @@ from lib.eval_report import (
     render_qa,
 )
 from lib.config_overlay import overlay_path
-from lib.factory_md import FactoryConfig, min_version_fault, parse_factory_md
+from lib.dispatch.plan import parked_linear_plan
+from lib.dispatch.types import TrackedTicket
+from lib.factory_md import FactoryConfig, FactoryContext, min_version_fault, parse_factory_md
 from lib.feeder.gates import gate_lines
 from lib.feeder.template import IntakeIssue
 from lib.feeder_gates import Ref, RefStatus
+from lib.intake_live import LinearIntakeClient
+from lib.linear_split import (
+    LINEAR_ISSUE_ID_QUERY,
+    LinearIssueSnapshot,
+    LinearPlanSnapshot,
+    LinearSplitPreviewResult,
+    LinearSplitTarget,
+    SplitDefect,
+    find_child_markers,
+    preview_linear_split,
+    render_private_preview,
+)
 from lib.orch_yml import Approvals, OrchConfig, Project, approvals as config_approvals, load_orch_yml, parse_bind
+from lib.poll.source import LivePollSource
+from lib.pr_title import read_sources
 from lib.project_identity import normalize_repo
 from lib.release_coordination import ReleasePair, ReleaseSide, preview_release, render_preview
 from lib.remote import SshTransport
@@ -868,6 +885,7 @@ def _file_version(path: Path) -> tuple[bytes, int, int, int] | None:
 
 
 def _operator_config(path: Path) -> tuple[OrchConfig | None, str | None, Approvals | None]:
+    """The config, the dashboard approver and the approvals; no approver means no GitHub login is authorized."""
     files = (path, overlay_path(path))
     try:
         before = [_file_version(file) for file in files]
@@ -877,21 +895,28 @@ def _operator_config(path: Path) -> tuple[OrchConfig | None, str | None, Approva
             return None, None, None
     except (OSError, ValueError):
         return None, None, None
-    if config is None or config.dashboard.settings is None:
+    if config is None:
         return None, None, None
     # Loading drops placeholder logins, which could turn a restricted approver list into an unrestricted one.
     placeholders = {f"accepted placeholder in {key}" for key in ("approver_logins", "trusted_logins")}
-    if any(finding.message in placeholders for finding in findings):
-        return None, None, None
-    return config, config.dashboard.settings.approver, config_approvals(config)
+    settings = config.dashboard.settings
+    if settings is None or any(finding.message in placeholders for finding in findings):
+        return config, None, config_approvals(config)
+    return config, settings.approver, config_approvals(config)
+
+
+@contextlib.contextmanager
+def _read_only_db(db: Path) -> Iterator[sqlite3.Connection]:
+    with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        connection.execute("PRAGMA query_only = ON")
+        yield connection
 
 
 def _offered_binding(
     db: Path, repo: str, ticket: str, action: max_actions.ActionName,
 ) -> max_actions.ActionBinding | None:
     try:
-        with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as connection:
-            connection.execute("PRAGMA query_only = ON")
+        with _read_only_db(db) as connection:
             context = max_actions.ticket_action_context(connection, repo, ticket)
         return max_actions.binding_for(context, action) if context is not None else None
     except (sqlite3.Error, OSError, ValueError):
@@ -1090,9 +1115,123 @@ def _decode(kind: Any, value: Any, **trusted: object) -> Any:
     raise ValueError("fixture value does not match its type")
 
 
+def _linear_split(argv: list[str]) -> int:
+    """Preview the split of one parked Linear plan; reads it live and writes nothing.
+
+    Exit codes: 0 proposal, 1 unauthorized, 2 usage or refused input, 3 no parked plan, 4 preview with defects only.
+    """
+    parser = _Parser(prog="python3 -m lib.commands.ops linear-split", allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    preview = commands.add_parser("preview", allow_abbrev=False)
+    preview.add_argument("--actor", required=True, metavar="linear:USER_ID")
+    preview.add_argument("--repo", required=True)
+    preview.add_argument("--ticket", required=True)
+    preview.add_argument("--child-state", help="the Linear state new children start in; the fingerprint covers it")
+    preview.add_argument("--orch", type=Path)
+    preview.add_argument("--db", type=Path)
+    preview.add_argument("--json", action="store_true")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return 0
+    except ValueError:
+        return 2
+
+    def fail(message: str, code: int) -> int:
+        print(f"linear-split preview: {message}", file=sys.stderr)
+        return code
+
+    config, _, approvals = _operator_config(config_home.orch_yml(args.orch, root=ROOT))
+    if config is None or approvals is None or not approvals.may_approve_linear(args.actor):
+        return fail("unauthorized", 1)
+    try:
+        repo = normalize_repo(args.repo)
+        project = next((item for item in config.projects if item.repo.lower() == repo), None)
+        if project is None or not project.linear_project_ids:
+            return fail(f"{repo} has no Linear project in orch.yml", 2)
+        db = _db_path(args.db)
+        with _linear_split_reader(config) as (client, factory_for):
+            factory = factory_for(project).config
+            if factory.tickets != "linear":
+                return fail(f"{repo} factory.md does not take Linear tickets", 2)
+            ticket = TrackedTicket(
+                project.repo, args.ticket, factory, comments=(), current_head=None, ci={}, risk="high",
+            )
+            with _read_only_db(db) as connection:
+                parked = parked_linear_plan(connection, ticket)
+                _, linked_pr = read_sources(connection).get((repo, args.ticket), ("", None))
+            if parked is None:
+                return fail(f"{args.ticket} has no parked Linear size plan", 3)
+            # A GitHub comment id is a number and a Linear one is a UUID.
+            on_github = parked.plan_comment_id.isdecimal()
+            if on_github and linked_pr is None:
+                return fail(f"{args.ticket} has no linked pull request to read its plan from", 2)
+            result = _linear_split_result(*_linear_split_inputs(
+                client, factory, project, args.ticket, parked.plan_comment_id, linked_pr if on_github else None,
+                args.child_state,
+            ))
+    except (RuntimeError, ValueError, OSError, WaitError, sqlite3.Error) as exc:
+        from lib.redact import redact
+
+        return fail(redact(" ".join(str(exc).split())), 2)
+    if args.json:
+        print(json.dumps({
+            "schema": "factory-linear-split-preview/v1", "plan_comment_id": parked.plan_comment_id,
+            "generation": parked.generation,
+            "fingerprint": None if result.proposal is None else result.proposal.fingerprint,
+            "preview": result.to_dict(),
+        }, sort_keys=True))
+    else:
+        print(render_private_preview(result), end="")
+    return 4 if result.proposal is None else 0
+
+
+@contextlib.contextmanager
+def _linear_split_reader(
+    config: OrchConfig,
+) -> Iterator[tuple[LinearIntakeClient, Callable[[Project], FactoryContext]]]:
+    repos = {project_id: project.repo for project in config.projects for project_id in project.linear_project_ids}
+    with LivePollSource(config) as source:
+        yield LinearIntakeClient(source, repos), source.factory_context
+
+
+def _linear_split_inputs(
+    client: LinearIntakeClient, factory: FactoryConfig, project: Project, ticket: str, plan_comment_id: str,
+    plan_pr: str | None, child_state: str | None,
+) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot, LinearSplitTarget]:
+    issue = client._request(LINEAR_ISSUE_ID_QUERY, {"issue": ticket}).get("issue")
+    if not isinstance(issue, dict):
+        raise ValueError(f"Linear did not return issue {ticket}")
+    source, plan = client.linear_split_source(str(issue.get("id")), plan_comment_id, plan_pr=plan_pr)
+    if source.identifier != ticket:
+        raise ValueError(f"Linear returned {source.identifier}, not {ticket}")
+    child_state_type = None
+    if child_state is not None:
+        _, child_state_type = client.linear_team_scope(source.team_id).state(child_state)
+    return source, plan, LinearSplitTarget(factory, project, child_state, child_state_type)
+
+
+def _linear_split_result(
+    source: LinearIssueSnapshot, plan: LinearPlanSnapshot, target: LinearSplitTarget,
+) -> LinearSplitPreviewResult:
+    result = preview_linear_split(source, plan, target)
+    if not any(find_child_markers(source.description)):
+        return result
+    nested = SplitDefect(
+        "nested-split-unsupported",
+        f"{source.identifier} is itself a split child, and its depth cannot be checked against the limit here",
+        field="description",
+    )
+    return replace(result, ok=False, proposal=None, defects=(*result.defects, nested))
+
+
 operator_receipt_command = _operator_receipt
 release_preview_command = _release_preview
-_MODULE_COMMANDS = {"operator-receipt": operator_receipt_command, "release-preview": release_preview_command}
+linear_split_command = _linear_split
+_MODULE_COMMANDS = {
+    "operator-receipt": operator_receipt_command, "release-preview": release_preview_command,
+    "linear-split": linear_split_command,
+}
 
 
 if __name__ == "__main__":

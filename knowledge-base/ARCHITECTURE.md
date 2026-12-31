@@ -114,6 +114,16 @@ the decision unchanged. Once claimed, an as-is approval for
 that plan records `size-approval-stale` without requesting another size review
 ([decision and replay tests](../tests/test_linear_split_handoff.py)).
 
+An operator previews that split with
+[`python3 -m lib.commands.ops linear-split preview`](../lib/commands/ops.py). Only a
+`linear:` approver in the current `orch.yml` may run it, with or without dashboard
+settings. It finds the parked plan in the database and reads the issue from Linear.
+It reads the plan comment where the builder posted it, on the linked pull request
+or in Linear, and writes nothing.
+The fingerprint covers `--child-state`, so an approval must name the same state.
+A ticket that is itself a split child gets no proposal
+([preview tests](../tests/test_linear_split_handoff.py)).
+
 The [private Linear split receipt](../lib/max_actions.py) groups children and
 blocker relations by repository, parent issue, plan comment and fingerprint.
 The file retains verbatim branches. Use `LinearSplitReceipt.render()` for
