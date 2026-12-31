@@ -14,11 +14,13 @@ import pytest
 
 import lib.feeder.runner as feeder_module
 from lib.dispatch.bookkeeping import bookkeeping_write
+from lib.dispatch.constants import SETTLE_CLEARS
 
 from lib.feeder_gates import Progress, RefStatus, source_issue_closed_reason
 from lib.queue import SQLiteJobQueue
 from lib.status import SQLiteStatusReader, build_status, render
-from tests.test_feeder import dispatcher_for, issue, make_feeder, rows
+from tests.test_dispatcher import FakeReviewActions
+from tests.test_feeder import FeederSource, dispatcher_for, issue, make_feeder, rows
 from tests.test_feeder_gates import CLOSED_PULL, HOME, MERGED, OPEN_PULL, ref
 from tests.test_feeder_idle import _job
 
@@ -429,3 +431,103 @@ def test_an_issue_reopened_after_its_retirement_was_lost_to_a_lock_is_the_only_h
     assert (found["1"]["state"], found["1"]["released"]) == ("done", 0)
     assert found["2"]["state"] == "waiting-blocked"
     assert closed_issue_wakes(tmp_path) == []
+
+
+class PullWrites(FakeReviewActions):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closes: list[str] = []
+        self.labels: list[tuple[str, str]] = []
+
+    def set_state(self, ticket, state: str) -> None:
+        super().set_state(ticket, state)
+        self.labels.append((ticket.ticket_id, state))
+
+    def close_pull(self, ticket, *args, **kwargs) -> None:
+        self.closes.append(ticket.ticket_id)
+
+
+def _track(tmp_path: Path, number: int, workflow: str) -> None:
+    _state(tmp_path, number, workflow)
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        connection.execute(
+            "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', 1)",
+            (HOME, str(number)),
+        )
+
+
+def _ticket(tmp_path: Path, number: int) -> dict:
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        connection.row_factory = sqlite3.Row
+        return dict(connection.execute(
+            "SELECT * FROM ticket_state WHERE ticket_id = ?", (str(number),)
+        ).fetchone())
+
+
+def _abandoned_by(tmp_path: Path, number: int) -> list[str]:
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        return [source for (source,) in connection.execute(
+            "SELECT source FROM ticket_transitions WHERE ticket_id = ? AND to_state = 'abandoned'",
+            (str(number),),
+        )]
+
+
+def _assert_only_labelled(actions: PullWrites, github, number: int) -> None:
+    assert [state for ticket, state in actions.labels if ticket == str(number)] == ["abandoned"]
+    assert (actions.closes, actions.merges, actions.approvals, actions.handoffs) == ([], [], [], [])
+    assert github.pull_state(HOME, number) == "open"
+    assert [call for call in github.calls if call.startswith("close:")] == []
+
+
+@pytest.mark.parametrize("reason", ["not_planned", "duplicate"])
+def test_a_closed_source_issue_abandons_its_open_pr_ticket(tmp_path: Path, reason: str) -> None:
+    feeder, queue, github = _fed_holder(tmp_path)
+    _track(tmp_path, 501, "review")
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    actions = dispatcher.review_actions = PullWrites()
+    source = FeederSource(github)
+    _close_source(github, reason)
+
+    dispatcher.poll_once(source)
+
+    found = rows(tmp_path / "orch.db")
+    assert (found["1"]["state"], found["1"]["released"], found["2"]["state"]) == ("abandoned", 1, "fed")
+    assert [job.request.ticket_id for job in dispatcher.grok_delivery.jobs] == ["501"]
+    assert _ticket(tmp_path, 501)["workflow_state"] == "review"
+
+    for _ in range(3):
+        dispatcher.poll_once(source)
+
+    assert _ticket(tmp_path, 501)["workflow_state"] == "abandoned"
+    assert _abandoned_by(tmp_path, 501) == ["closed-unmerged"]
+    assert [job.request.ticket_id for job in dispatcher.grok_delivery.jobs] == ["501"]
+    assert len(closed_issue_wakes(tmp_path)) == 1
+    with queue.connect() as connection:
+        assert [row["state"] for row in connection.execute(
+            "SELECT state FROM jobs WHERE ticket_id = '501' AND recipient != 'grok'"
+        )] == ["cancelled"]
+    _assert_only_labelled(actions, github, 501)
+
+
+def test_an_existing_closed_source_issue_abandons_its_waiting_max_ticket(tmp_path: Path) -> None:
+    feeder, queue, github = _fed_holder(tmp_path)
+    _close_source(github, "not_planned")
+    feeder.feed_once()
+    _track(tmp_path, 501, "waiting-max")
+    with queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'done' WHERE recipient = 'grok'")
+        connection.execute(
+            "UPDATE ticket_state SET stuck = 1, stuck_reason = 'x', paused_action = 'build',"
+            " paused_recipient = 'claude' WHERE ticket_id = '501'"
+        )
+        connection.execute("INSERT INTO ticket_reads (repo, ticket_id, read_at) VALUES (?, '501', 1)", (HOME,))
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    actions = dispatcher.review_actions = PullWrites()
+
+    dispatcher.poll_once(FeederSource(github))
+
+    ticket = _ticket(tmp_path, 501)
+    assert ticket["workflow_state"] == "abandoned"
+    assert {name: ticket[name] for name in SETTLE_CLEARS} == SETTLE_CLEARS
+    assert dispatcher.grok_delivery.jobs == []
+    _assert_only_labelled(actions, github, 501)

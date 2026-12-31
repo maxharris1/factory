@@ -19,6 +19,7 @@ from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
     CI_BEHIND_BASE_WORKFLOW,
     PRE_READY_WAITING,
+    SETTLE_CLEARS,
     STALE_UPDATES_TO_STOP,
     TERMINAL_STATES,
     UPDATE_CI_WAIT_REASON,
@@ -58,6 +59,7 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import DEFAULT_HOLD_APPROVER, DEFAULT_HOLD_LABEL, HoldConfig
+from lib.feeder_gates import is_source_issue_closed_reason
 from lib.handoff import HandoffError, parse_comment
 from lib.hold import VISUAL_QA_REASON, HoldDecision, _approver_ok
 from lib.job_state import (
@@ -118,6 +120,33 @@ def _ci_unstarted_for_conflict(result: CIResult | None, required: tuple[str, ...
             for row in result.checks
         )
     )
+
+
+def _source_closed_and_wake_settled(
+    connection: sqlite3.Connection, repo: str, ticket_id: str
+) -> bool:
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feeder_items'"
+    ).fetchone():
+        return False
+    key = (repo.lower(), ticket_id)
+    row = connection.execute(
+        """
+        SELECT waiting_reason FROM feeder_items
+        WHERE repo = ? AND ticket_id = ? AND tracker = 'github' AND state = 'abandoned'
+        """,
+        key,
+    ).fetchone()
+    if row is None or not is_source_issue_closed_reason(row["waiting_reason"] or ""):
+        return False
+    return connection.execute(
+        """
+        SELECT 1 FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND recipient = 'grok'
+          AND state = 'queued' AND source_comment_id LIKE 'feeder-closed-issue:%'
+        """,
+        key,
+    ).fetchone() is None
 
 
 class MergeQueueMixin:
@@ -2238,7 +2267,7 @@ class MergeQueueMixin:
         )
 
     def _abandon_closed(self, ticket: TrackedTicket) -> None:
-        if self.plan.closing_split(ticket):
+        if ticket.closed and self.plan.closing_split(ticket):
             self.plan.finish_auto_split(ticket)
             return
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -2251,7 +2280,11 @@ class MergeQueueMixin:
                 "abandoned",
                 source="closed-unmerged",
                 at=self.queue.now(),
-                also={"closed_at": ticket.closed_at},
+                also=(
+                    {"closed_at": ticket.closed_at}
+                    if ticket.closed
+                    else {**SETTLE_CLEARS, "closed_at": None}
+                ),
                 guard=_NOT_FINISHED,
             )
             if not written:
@@ -2271,7 +2304,8 @@ class MergeQueueMixin:
                 self.queue.cancel(str(job["id"]), "closed", connection=connection)
             connection.commit()
         if self.log is not None:
-            self.log(f"abandoned: {ticket.repo}#{ticket.ticket_id} closed unmerged")
+            cause = "closed unmerged" if ticket.closed else "source issue closed while PR open"
+            self.log(f"abandoned: {ticket.repo}#{ticket.ticket_id} {cause}")
         try:
             self._write_state_label(ticket, "abandoned")
         except RetryableStateError:
@@ -2519,9 +2553,13 @@ class MergeQueueMixin:
             return own_connection.execute(query, params).fetchone() is not None
 
     def _closed_unfinished(self, ticket: TrackedTicket) -> bool:
-        if not ticket.closed:
+        if ticket.merged and not ticket.closed:
             return False
         with self._connect() as connection:
+            if not ticket.closed and not _source_closed_and_wake_settled(
+                connection, ticket.repo, ticket.ticket_id
+            ):
+                return False
             row = connection.execute(
                 """
                 SELECT workflow_state, approved_head FROM ticket_state
@@ -2532,6 +2570,8 @@ class MergeQueueMixin:
             own_closing = own_close_holds(own_close_at_head(connection, ticket), self.queue.now())
         if row is None or row["workflow_state"] in TERMINAL_STATES or own_closing:
             return False
+        if not ticket.closed:
+            return not self.plan.closing_split(ticket)
         # GitHub auto-closes a PR whose branch has no commits beyond base (#705).
         if ticket.pr_commits == 0:
             return row["approved_head"] is not None and not self._emptied_by_running_job(ticket)
