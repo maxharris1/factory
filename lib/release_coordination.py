@@ -4,16 +4,20 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from typing import ClassVar, Literal, Protocol, cast, get_args
 
 from lib.artifact_store import scan_public_text
 from lib.contract_packet import PacketRefused, PrivateEvidenceRecord, check_binding
+from lib.correction_gate import (
+    CorrectionDecision, CorrectionDiff, CorrectionGateReason, CorrectionPairing, CorrectionRefused,
+    PreparedCorrection, correction_blocker_waits,
+)
 from lib.factory_md import FactoryConfig
 from lib.feeder.gates import assignee_allowed, gate_lines, github_intake_label, intake_trusted
 from lib.feeder.runner import validate_linear_branch
 from lib.feeder.template import IntakeIssue, IntakeTemplate, parse_intake
-from lib.feeder_gates import Ref, RefStatus, Tracker
+from lib.feeder_gates import GateLines, Ref, RefStatus, Tracker, Wait, blocker_waits
 from lib.orch_yml import OrchConfig, Project
 from lib.project_identity import InvalidRepoError, normalize_repo
 from lib.verified_dependency import (
@@ -34,7 +38,9 @@ NativeRuleReasonCode = Literal[
     "untrusted-actor", "missing-intake-label", "wrong-linear-project", "disallowed-assignee", "missing-linear-id",
     "invalid-branch", "in-backlog",
 ]
-PreviewReasonCode = CoordinationReasonCode | DependencyReasonCode | BlockerReasonCode | NativeRuleReasonCode
+PreviewReasonCode = (
+    CoordinationReasonCode | DependencyReasonCode | BlockerReasonCode | NativeRuleReasonCode | CorrectionGateReason
+)
 PREVIEW_REASON_CODES = frozenset(code for codes in get_args(PreviewReasonCode) for code in get_args(codes))
 IntakeAction = Literal["open_branch", "open_draft_pr", "post_brief", "post_go"]
 IntakeReasonCode = Literal["preview-mismatch", "preview-waits", "changed-since-preview"]
@@ -45,6 +51,7 @@ ReconcileDecision = Literal[
 ]
 _NOT_ATOMIC = "Each tracker is written separately; no cross-service write is atomic."
 _TICKET_KEY = {"linear": re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*"), "github": re.compile(r"[1-9][0-9]*")}
+_GATE_TICKET_KEY = {"github": re.compile(r"[1-9][0-9]*"), "linear": re.compile(r"[A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*")}
 _STALE_PIN_CODES = frozenset({"stale-read", "stale-evidence", "moved-head", "moved-base"})
 
 
@@ -107,6 +114,14 @@ def check_side_source(
 
 
 @dataclass(frozen=True, repr=False)
+class SideCorrection:
+    pairing: CorrectionPairing
+    policy: VerifiedDependencyPolicy | None = None
+    dependency_evidence: VerifiedDependencyEvidence | None = None
+    diff: CorrectionDiff | None = None
+
+
+@dataclass(frozen=True, repr=False)
 class ReleaseSide:
     consumer: Ref
     project: Project
@@ -118,6 +133,7 @@ class ReleaseSide:
     receipt: IntakeIssue
     policy: VerifiedDependencyPolicy | None = None
     dependency_evidence: VerifiedDependencyEvidence | None = None
+    correction: SideCorrection | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -126,6 +142,7 @@ class ReleasePair:
     github: ReleaseSide
     blocker: Ref
     authorized: bool = False
+    corrections_enabled: bool = False
 
     def __post_init__(self) -> None:
         if (self.linear.consumer.tracker, self.github.consumer.tracker) != ("linear", "github"):
@@ -219,9 +236,12 @@ def side_consumer_id(ref: Ref) -> str:
 
 
 def preview_release(pair: ReleasePair, *, statuses: Mapping[Ref, RefStatus], now: float) -> ReleasePreview:
-    """Evaluate both sides without I/O. Each side is judged alone, on its own inputs."""
-    linear, github = (
-        _preview_side(side, pair.blocker, pair.authorized, statuses, now) for side in (pair.linear, pair.github)
+    """Evaluate both sides without I/O. Each side is judged on its own inputs, checking paired corrections against each other."""
+    linear = _preview_side(
+        pair.linear, pair.blocker, pair.authorized, statuses, now, pair.corrections_enabled, peer=pair.github,
+    )
+    github = _preview_side(
+        pair.github, pair.blocker, pair.authorized, statuses, now, pair.corrections_enabled, peer=pair.linear,
     )
     return ReleasePreview(linear, github, _pair_fingerprint(pair, pair.authorized, linear, github))
 
@@ -231,9 +251,11 @@ def intake_side(
     preview: ReleasePreview, statuses: Mapping[Ref, RefStatus], now: float, port: IntakePort,
 ) -> IntakeResult:
     """Submit one action for one side if it still matches the authorized preview. Call again for each action."""
-    side = _named_side(fresh, tracker, action)
+    side, peer = _named_sides(fresh, tracker, action)
     shown: SidePreview = getattr(preview, tracker)
-    current = _preview_side(side, fresh.blocker, fresh.authorized, statuses, now)
+    current = _preview_side(
+        side, fresh.blocker, fresh.authorized, statuses, now, fresh.corrections_enabled, peer=peer,
+    )
 
     reasons: list[IntakeReasonCode | PreviewReasonCode] = []
     if preview.fingerprint != _pair_fingerprint(fresh, True, preview.linear, preview.github):
@@ -257,8 +279,10 @@ def reconcile_side(
     Any recorded action whose fingerprint differs from the side's current one holds all of the side's actions.
     `allow_submit` means only that no earlier attempt bars the action. `reasons` are the side's current waits.
     """
-    side = _named_side(fresh, tracker, action)
-    current = _preview_side(side, fresh.blocker, fresh.authorized, statuses, now)
+    side, peer = _named_sides(fresh, tracker, action)
+    current = _preview_side(
+        side, fresh.blocker, fresh.authorized, statuses, now, fresh.corrections_enabled, peer=peer,
+    )
     try:
         decision = _reconcile(side, action, current.fingerprint, ledger, native)
     except LedgerError:
@@ -321,10 +345,10 @@ def _ledger_key(side: ReleaseSide, action: IntakeAction) -> str:
     return f"{side_consumer_id(side.consumer)}:{action}"
 
 
-def _named_side(pair: ReleasePair, tracker: Tracker, action: IntakeAction) -> ReleaseSide:
+def _named_sides(pair: ReleasePair, tracker: Tracker, action: IntakeAction) -> tuple[ReleaseSide, ReleaseSide]:
     if tracker not in get_args(Tracker) or action not in get_args(IntakeAction):
         raise ValueError("intake names a tracker or action outside its vocabulary")
-    return pair.linear if tracker == "linear" else pair.github
+    return (pair.linear, pair.github) if tracker == "linear" else (pair.github, pair.linear)
 
 
 def render_preview(preview: ReleasePreview) -> str:
@@ -353,26 +377,133 @@ def _intake_request(side: ReleaseSide, action: IntakeAction) -> IntakeRequest:
     return IntakeRequest(consumer.tracker, consumer.repo, consumer.key, action, _head_branch(side), body)
 
 
+def _correction_ref(correction: object) -> Ref | None:
+    if isinstance(correction, SideCorrection) and isinstance(correction.pairing, CorrectionPairing):
+        prepared = correction.pairing.prepared
+        if isinstance(prepared, PreparedCorrection) and isinstance(prepared.correction, Ref):
+            return prepared.correction
+    return None
+
+
+def _canon_gate_ref(ref: object) -> Ref | None:
+    if not isinstance(ref, Ref) or not isinstance(ref.key, str) or ref.tracker not in _GATE_TICKET_KEY:
+        return None
+    if _GATE_TICKET_KEY[ref.tracker].fullmatch(ref.key) is None:
+        return None
+    repo = _normalized(ref.repo)
+    return None if repo is None else Ref(ref.tracker, repo, ref.key.upper())
+
+
+def _valid_files(files: object) -> bool:
+    return (
+        type(files) is tuple and bool(files)
+        and all(
+            type(item) is tuple and len(item) == 2 and isinstance(item[0], str) and bool(item[0].strip())
+            and is_sha256_digest(item[1])
+            for item in files
+        )
+        and len({path for path, _ in files}) == len(files)
+    )
+
+
+def _peer_pairing(peer: ReleaseSide | None, own_consumer: Ref) -> CorrectionPairing | None:
+    if peer is None or not isinstance(peer.correction, SideCorrection):
+        return None
+    pairing = peer.correction.pairing
+    if not isinstance(pairing, CorrectionPairing):
+        return None
+    peer_consumer = _canon_gate_ref(peer.consumer)
+    pairing_consumer = _canon_gate_ref(pairing.consumer)
+    if peer_consumer is None or pairing_consumer != peer_consumer or pairing_consumer == _canon_gate_ref(own_consumer):
+        return None
+    prepared = pairing.prepared
+    if not isinstance(prepared, PreparedCorrection):
+        return None
+    source, correction = _canon_gate_ref(prepared.source), _canon_gate_ref(prepared.correction)
+    if (
+        source is None or correction is None or source.repo != correction.repo
+        or not isinstance(prepared.branch, str) or not prepared.branch.strip()
+        or type(pairing.correction_pr) is not int or pairing.correction_pr < 1
+        or not _valid_files(prepared.files) or not _valid_files(pairing.correction_files)
+        or not all(map(is_full_sha, (prepared.source_head_sha, prepared.base_sha, pairing.correction_head_sha)))
+        or not all(map(is_sha256_digest, (prepared.source_artifact_digest, pairing.correction_artifact_digest)))
+    ):
+        return None
+    return pairing
+
+
+def _eval_correction(
+    side: ReleaseSide, blocker: Ref, correction_ref: Ref | None, lines: GateLines,
+    statuses: Mapping[Ref, RefStatus], now: float, enabled: bool, peer: ReleaseSide | None = None,
+) -> tuple[dict[Ref, Wait], Mapping[tuple[Ref, Ref], VerifiedDependencyResult], CorrectionDecision]:
+    correction = side.correction
+    if enabled is not True:
+        return blocker_waits({side.consumer: lines}, statuses), {}, CorrectionDecision(
+            side.consumer, ("correction-disabled",),
+        )
+    if not isinstance(correction, SideCorrection) or not isinstance(correction.pairing, CorrectionPairing):
+        return blocker_waits({side.consumer: lines}, statuses), {}, CorrectionDecision(
+            side.consumer, ("correction-unpaired",),
+        )
+    key_a = (side.consumer, blocker)
+    key_b = None if correction_ref is None else (side.consumer, correction_ref)
+    policies = {} if side.policy is None else {key_a: side.policy}
+    evidence = {} if side.dependency_evidence is None else {key_a: side.dependency_evidence}
+    if key_b is not None and key_b != key_a:
+        if correction.policy is not None:
+            policies[key_b] = correction.policy
+        if correction.dependency_evidence is not None:
+            evidence[key_b] = correction.dependency_evidence
+    diffs = {} if correction_ref is None or correction.diff is None else {correction_ref: correction.diff}
+    peer_pairing = _peer_pairing(peer, side.consumer)
+    pairings = (correction.pairing,) if peer_pairing is None else (correction.pairing, peer_pairing)
+    try:
+        waits, kept, decisions = correction_blocker_waits(
+            {side.consumer: lines}, statuses, policies, evidence, pairings,
+            now=now, correction_diffs=diffs, enabled=True,
+        )
+        decision = decisions.get(side.consumer) or CorrectionDecision(side.consumer, ("correction-unpaired",))
+        return waits, kept, decision
+    except CorrectionRefused as refused:
+        return blocker_waits({side.consumer: lines}, statuses), {}, CorrectionDecision(
+            side.consumer, (refused.reason,),
+        )
+
+
 def _preview_side(
     side: ReleaseSide, blocker: Ref, authorized: bool, statuses: Mapping[Ref, RefStatus], now: float,
+    corrections_enabled: bool = False, peer: ReleaseSide | None = None,
 ) -> SidePreview:
     key = (side.consumer, blocker)
+    correction_ref = _correction_ref(side.correction)
+    paired_refs = (blocker, correction_ref) if correction_ref is not None else (blocker,)
     lines = gate_lines(side.receipt)
     # A Linear relation names its blocker by identifier alone, so gate_lines files it under the consumer's repo.
-    others = {
-        ref for ref in lines.blocked_by
-        if not (ref.tracker == blocker.tracker == "linear" and ref.key == blocker.key)
-    }
-    lines = replace(lines, blocked_by=frozenset({*others, blocker}))
-    waits, pins = evaluate_blocker_waits(
-        {side.consumer: lines}, statuses,
-        {} if side.policy is None else {key: side.policy},
-        {} if side.dependency_evidence is None else {key: side.dependency_evidence},
-        now=now,
-    )
-    pin = pins.get(key)
+    linear_keys = {ref.key for ref in paired_refs if ref.tracker == "linear"}
+    others = {ref for ref in lines.blocked_by if not (ref.tracker == "linear" and ref.key in linear_keys)}
+    lines = replace(lines, blocked_by=frozenset({*others, *paired_refs}))
 
     reasons: list[PreviewReasonCode] = [] if authorized is True else ["coordination-unauthorized"]
+    if side.correction is None:
+        waits, pins = evaluate_blocker_waits(
+            {side.consumer: lines}, statuses,
+            {} if side.policy is None else {key: side.policy},
+            {} if side.dependency_evidence is None else {key: side.dependency_evidence},
+            now=now,
+        )
+        pin = pins.get(key)
+        checked_pins: tuple[VerifiedDependencyResult | None, ...] = (pin,)
+        correction_state = None
+    else:
+        waits, kept, decision = _eval_correction(
+            side, blocker, correction_ref, lines, statuses, now, corrections_enabled, peer=peer,
+        )
+        reasons.extend(decision.reasons)
+        pin_a = kept.get(key)
+        pin = None if correction_ref is None else kept.get((side.consumer, correction_ref))
+        checked_pins = (pin_a, pin)
+        correction_state = (pin_a, pin, decision)
+
     if wait := waits.get(side.consumer):
         if wait.attention is not None:
             reasons.append(cast(BlockerReasonCode, wait.attention))
@@ -380,8 +511,9 @@ def _preview_side(
             reasons.append("blocker-open")
         if any(statuses.get(ref) is None for ref in lines.blocked_by):
             reasons.append("blocker-unreadable")
-    if pin is not None and pin.reason_code is not None:
-        reasons.append(pin.reason_code)
+    for kept_pin in checked_pins:
+        if kept_pin is not None and kept_pin.reason_code is not None:
+            reasons.append(kept_pin.reason_code)
     try:
         check_side_source(
             side.record, side.packet_text, side.evidence, consumer=side_consumer_id(side.consumer), pin=pin,
@@ -389,7 +521,7 @@ def _preview_side(
     except CoordinationRefused as refused:
         reasons.append(refused.reason)
     reasons.extend(_native_rule_reasons(side))
-    return SidePreview(side.consumer.tracker, tuple(reasons), _side_fingerprint(side, pin))
+    return SidePreview(side.consumer.tracker, tuple(reasons), _side_fingerprint(side, pin, correction_state))
 
 
 def _native_rule_reasons(side: ReleaseSide) -> Iterator[NativeRuleReasonCode]:
@@ -451,11 +583,41 @@ def _base_branch(side: ReleaseSide) -> str:
     return _template(side).target_branch or project_base
 
 
-def _side_fingerprint(side: ReleaseSide, pin: VerifiedDependencyResult | None) -> str:
+def _as_bound(value: object) -> object:
+    return asdict(value) if is_dataclass(value) and not isinstance(value, type) else None
+
+
+def _evidence_digest(evidence: VerifiedDependencyEvidence | None) -> str | None:
+    if not is_dataclass(evidence) or isinstance(evidence, type):
+        return None
+
+    def strip(snapshot: object) -> object:
+        if not isinstance(snapshot, Mapping):
+            return snapshot
+        return {key: value for key, value in snapshot.items() if key not in ("read", "updated_at")}
+
+    def normalize(value: object) -> object:
+        if isinstance(value, frozenset):
+            return sorted(value)
+        if isinstance(value, bytes):
+            return hashlib.sha256(value).hexdigest()
+        return str(value)
+
+    payload = {name: strip(snapshot) for name, snapshot in asdict(evidence).items()}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=normalize).encode()).hexdigest()
+
+
+def _side_fingerprint(
+    side: ReleaseSide,
+    pin: VerifiedDependencyResult | None,
+    correction_state: (
+        tuple[VerifiedDependencyResult | None, VerifiedDependencyResult | None, CorrectionDecision] | None
+    ) = None,
+) -> str:
     project, intake, factory = side.project, side.project.intake, side.factory
     linear = side.consumer.tracker == "linear"
     takers = project.linear_takers(side.receipt.linear_project) if linear else project.github_takers
-    return _digest({
+    bound: dict[str, object] = {
         "consumer": asdict(side.consumer),
         "record": asdict(side.record),
         "packet": hashlib.sha256(side.packet_text.encode("utf-8", "surrogatepass")).hexdigest(),
@@ -471,15 +633,32 @@ def _side_fingerprint(side: ReleaseSide, pin: VerifiedDependencyResult | None) -
             None if takers is None else sorted(takers),
             [factory.mode, factory.follow_up_backlog_label],
         ],
-    })
+    }
+    if side.correction is not None and correction_state is not None:
+        pin_a, pin_b, decision = correction_state
+        correction = side.correction if isinstance(side.correction, SideCorrection) else None
+        bound["correction"] = {
+            "pairing": None if correction is None else _as_bound(correction.pairing),
+            "policy": None if correction is None else _as_bound(correction.policy),
+            "source_evidence": _evidence_digest(side.dependency_evidence),
+            "correction_evidence": None if correction is None else _evidence_digest(correction.dependency_evidence),
+            "pins": [_as_bound(pin_a), _as_bound(pin_b)],
+            "diff": None if correction is None else _as_bound(correction.diff),
+            "reasons": list(decision.reasons),
+            "selected": _as_bound(decision.selected),
+        }
+    return _digest(bound)
 
 
 def _pair_fingerprint(pair: ReleasePair, authorized: bool, linear: SidePreview, github: SidePreview) -> str:
-    return _digest({
+    bound: dict[str, object] = {
         "blocker": asdict(pair.blocker), "authorized": authorized,
         "consumers": [side_consumer_id(pair.linear.consumer), side_consumer_id(pair.github.consumer)],
         "linear": linear.fingerprint, "github": github.fingerprint,
-    })
+    }
+    if pair.linear.correction is not None or pair.github.correction is not None:
+        bound["corrections_enabled"] = pair.corrections_enabled is True
+    return _digest(bound)
 
 
 def _digest(bound: Mapping[str, object]) -> str:
