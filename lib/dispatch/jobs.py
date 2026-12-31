@@ -151,6 +151,7 @@ from lib.queue import (
     CHECK_FAILED_EVENTS,
     CHECK_PASSED_EVENTS,
     CHECK_UNAVAILABLE_EVENTS,
+    CLOSED_SOURCE_WAKE,
     QA_RECIPIENT,
     RECIPIENTS,
     SLOTS_TABLE,
@@ -1386,8 +1387,10 @@ class JobsMixin:
             JOIN ticket_state AS ticket
               ON ticket.repo = lower(jobs.repo) AND ticket.ticket_id = jobs.ticket_id
             WHERE jobs.state = 'queued' AND ticket.workflow_state = 'abandoned'
+              AND jobs.source_comment_id NOT LIKE ?
             ORDER BY jobs.created_at, jobs.id
-            """
+            """,
+            (f"{CLOSED_SOURCE_WAKE}%",),
         ).fetchall()
         closed = [_job(row, connection) for row in rows]
         for job in closed:
@@ -1897,7 +1900,10 @@ class JobsMixin:
             return
         if self._workflow_state(job.request.repo, job.request.ticket_id) == HANDED_OFF_EXTERNALLY:
             return
-        if self._is_abandoned(job.request.repo, job.request.ticket_id):
+        if self._is_abandoned(job.request.repo, job.request.ticket_id) and not (
+            job.request.attempt == 1
+            and job.request.source_comment_id.startswith(CLOSED_SOURCE_WAKE)
+        ):
             self._record_job_event_once(job, "abandoned", _ABANDONED_JOB_DETAIL)
             self.queue.mark_failure_handled(job.id)
             return

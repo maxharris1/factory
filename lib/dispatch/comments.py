@@ -867,6 +867,9 @@ class CommentsMixin:
             else:
                 self._reject_route(ticket, error)
             return
+        if not ticket.closed and self._closed_unfinished(ticket):
+            self._abandon_closed(ticket)
+            return
         self._retarget_off_queued_jobs(ticket)
         ticket, held = self._advance_stack(ticket)
         key = (ticket.repo.lower(), ticket.ticket_id)

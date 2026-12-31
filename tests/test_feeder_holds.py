@@ -1215,7 +1215,7 @@ def test_closed_under_open_pull_needs_a_closed_issue_and_an_open_unlabelled_pr(
         ("review", {"waiting_reason": "PR labelled orch:state/abandoned"}, "done", False, False, False),
         ("review", {"tracker": "linear"}, "done", False, False, False),
         ("review", {"state": "done"}, "done", False, False, False),
-        ("review", {}, "queued", False, False, False),
+        ("review", {}, "queued", False, False, True),
         ("plan-check", {}, "done", True, False, False),
     ],
     ids=["closed-source", "failed-wake", "merged", "terminal", "no-row", "other-reason", "linear",

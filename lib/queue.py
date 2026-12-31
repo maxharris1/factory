@@ -16,7 +16,8 @@ alone, and one without the tier and unblocks columns orders as if no ticket
 had them. The tier is the ticket's effective tier (decision 1050): the best of
 its own and those of the tickets it gates, with an urgent ticket that has no
 tier at tier 0. A queued job on a ticket whose `ticket_state` is abandoned
-(issue #109) or handed-off-externally (issue #749) is never claimed.
+(issue #109) or handed-off-externally (issue #749) is never claimed, except the
+feeder's CLOSED_SOURCE_WAKE on an abandoned one, which asks for its PR to be closed.
 
 A handoff that `orch job done` finds does not fit its job (lib/handoff_check.py,
 #191) is recorded by record_invalid_handoff: a `submitted-invalid` job event
@@ -118,6 +119,8 @@ _WORKFLOW_STATE_COLUMN = (
     f"TEXT CHECK (workflow_state IS NULL OR workflow_state IN ({_sql_in_list(WORKFLOW_STATES)}))"
 )
 BUSY_TIMEOUT_SECONDS = 30
+# source_comment_id prefix of the wake to close the PR of a fed issue that closed first.
+CLOSED_SOURCE_WAKE = "feeder-closed-issue:"
 # Device-pool placements (lib/device_pool.py). The table exists once a
 # DevicePool has opened this database; a queued job never holds a row.
 SLOTS_TABLE = "device_slots"
@@ -1755,12 +1758,16 @@ def claim_order(
     if lane_limit.recipient_paused(connection, recipient, now, serving) is not None:
         return []
     abandoned = (
-        """
+        f"""
         AND NOT EXISTS (
             SELECT 1 FROM ticket_state AS ticket
             WHERE ticket.repo = lower(jobs.repo)
               AND ticket.ticket_id = jobs.ticket_id
-              AND ticket.workflow_state IN ('abandoned', 'handed-off-externally')
+              AND (
+                  ticket.workflow_state = 'handed-off-externally'
+                  OR (ticket.workflow_state = 'abandoned'
+                      AND jobs.source_comment_id NOT LIKE '{CLOSED_SOURCE_WAKE}%')
+              )
         )
         """
         if _has_table(connection, "ticket_state")

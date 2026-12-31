@@ -160,6 +160,7 @@ from lib.pr_title import read_sources
 from lib.schema import AUT0_REPO
 from lib import routing_settings
 from lib.queue import (
+    CLOSED_SOURCE_WAKE,
     PINS,
     RECIPIENTS,
     JobRequest,
@@ -3195,7 +3196,7 @@ class Feeder:
                 ticket_id=pull.key,
                 action="blocked",
                 recipient="grok",
-                source_comment_id=f"feeder-closed-issue:{ref.key}:{pull.key}",
+                source_comment_id=f"{CLOSED_SOURCE_WAKE}{ref.key}:{pull.key}",
                 timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
                 detail=json.dumps(
                     {
@@ -3212,7 +3213,7 @@ class Feeder:
                     sort_keys=True,
                 ),
             ),
-            dedupe_key=f"feeder-closed-issue:{ref.repo}:{ref.key}:{pull.key}",
+            dedupe_key=f"{CLOSED_SOURCE_WAKE}{ref.repo}:{ref.key}:{pull.key}",
         )
 
     def _end_holds(

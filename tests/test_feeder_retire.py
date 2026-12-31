@@ -15,11 +15,13 @@ import pytest
 import lib.feeder.runner as feeder_module
 from lib.dispatch.bookkeeping import bookkeeping_write
 from lib.dispatch.constants import SETTLE_CLEARS
+from lib.dispatch.helpers import record_own_close
 
 from lib.feeder_gates import Progress, RefStatus, source_issue_closed_reason
 from lib.queue import SQLiteJobQueue
 from lib.status import SQLiteStatusReader, build_status, render
-from tests.test_dispatcher import FakeReviewActions
+from tests.merge_queue_support import Board, sha
+from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, RaisingGrokDelivery
 from tests.test_feeder import FeederSource, dispatcher_for, issue, make_feeder, rows
 from tests.test_feeder_gates import CLOSED_PULL, HOME, MERGED, OPEN_PULL, ref
 from tests.test_feeder_idle import _job
@@ -493,7 +495,7 @@ def test_a_closed_source_issue_abandons_its_open_pr_ticket(tmp_path: Path, reaso
     found = rows(tmp_path / "orch.db")
     assert (found["1"]["state"], found["1"]["released"], found["2"]["state"]) == ("abandoned", 1, "fed")
     assert [job.request.ticket_id for job in dispatcher.grok_delivery.jobs] == ["501"]
-    assert _ticket(tmp_path, 501)["workflow_state"] == "review"
+    assert _ticket(tmp_path, 501)["workflow_state"] == "abandoned"
 
     for _ in range(3):
         dispatcher.poll_once(source)
@@ -531,3 +533,98 @@ def test_an_existing_closed_source_issue_abandons_its_waiting_max_ticket(tmp_pat
     assert {name: ticket[name] for name in SETTLE_CLEARS} == SETTLE_CLEARS
     assert dispatcher.grok_delivery.jobs == []
     _assert_only_labelled(actions, github, 501)
+
+
+def _approved_board(tmp_path: Path):
+    """PR 501 of #1 approved in the merge queue, its mergeability unread, on the feeder's database."""
+    (tmp_path / "orch.db").symlink_to(tmp_path / "d.db")
+    board = Board(tmp_path)
+    feeder, _, github, _ = make_feeder(tmp_path, now=board.now)
+    github.issues[HOME] = [issue(1, created_at=1.0, body="Touches: lib/x.py")]
+    github.statuses = {ref(501): OPEN_PULL}
+    assert [fed.ticket_id for fed in feeder.feed_once().fed] == ["501"]
+    pr = board.open("501", sha(1), repo=HOME)
+    board.build_and_approve(pr, mergeable=None)
+    assert board.state("501", HOME)["workflow_state"] == "merge-queue"
+    board.dispatcher.feeder = feeder
+    return board, pr, github
+
+
+def _mergeable(pr) -> None:
+    pr.mergeable, pr.mergeable_state = True, "clean"
+
+
+def _closure_wakes(board: Board) -> list[str]:
+    return [job.request.ticket_id for job in board.grok.jobs
+            if job.request.source_comment_id.startswith("feeder-closed-issue:")]
+
+
+@pytest.mark.parametrize("reason", ["not_planned", "duplicate"])
+def test_an_approved_pr_does_not_merge_in_the_poll_that_reads_its_source_closed(
+    tmp_path: Path, reason: str
+) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    _close_source(github, reason)
+    _mergeable(pr)
+
+    for _ in range(3):
+        board.poll()
+        assert board.actions.merges == []
+        assert board.state("501", HOME)["workflow_state"] == "abandoned"
+        assert _closure_wakes(board) == ["501"]
+
+    assert (pr.merged, pr.closed, board.actions.pull_events) == (False, False, [])
+
+
+def test_an_approved_pr_whose_source_stays_open_still_merges(tmp_path: Path) -> None:
+    board, pr, _ = _approved_board(tmp_path)
+    _mergeable(pr)
+
+    board.poll()
+
+    assert board.actions.merges == [(True, sha(1))]
+    assert closed_issue_wakes(tmp_path) == []
+
+
+def test_a_closed_source_stops_the_merge_while_the_factorys_own_close_settles(tmp_path: Path) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    _close_source(github, "not_planned")
+    board.dispatcher.feeder.feed_once()
+    with board.queue.connect() as connection:
+        record_own_close(connection, board.snapshot(pr), pr.head, "reopened", board.now[0])
+    _mergeable(pr)
+
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("501", HOME)["workflow_state"] == "merge-queue"
+
+    board.now[0] += 60
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("501", HOME)["workflow_state"] == "abandoned"
+
+
+@pytest.mark.parametrize("timed_out", [False, True], ids=["outage", "timed-out"])
+def test_the_closure_wake_outlives_a_delivery_outage_on_the_abandoned_ticket(
+    tmp_path: Path, timed_out: bool
+) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    board.dispatcher.grok_delivery = RaisingGrokDelivery(RuntimeError("delivery outage"))
+    _close_source(github, "not_planned")
+    _mergeable(pr)
+    board.poll()
+    assert board.state("501", HOME)["workflow_state"] == "abandoned"
+    if timed_out:
+        (wake,) = [job for job in board.queue.outstanding() if job.request.action == "blocked"]
+        board.now[0] += wake.request.timeout_seconds
+        board.poll()
+
+    board.grok = board.dispatcher.grok_delivery = FakeGrokDelivery()
+    for _ in range(3):
+        board.poll()
+
+    assert _closure_wakes(board) == ["501"]
+    assert board.state("501", HOME)["workflow_state"] == "abandoned"
+    assert board.actions.merges == []

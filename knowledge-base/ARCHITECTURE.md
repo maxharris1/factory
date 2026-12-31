@@ -256,10 +256,12 @@ issue, its PR or the repository's intake cannot be read, or a locked `orch.db` d
 the retirement, the row keeps its paths
 ([retirement tests](../tests/test_feeder_retire.py),
 [split-parent test](../tests/test_split_parent_close.py)).
-Once that wake has left the queue, the [dispatcher](../lib/dispatch/merge_queue.py) marks
-the PR's ticket `abandoned` and cancels its queued jobs. It leaves the PR open. A stuck or
-stopped ticket is marked at its next read, up to five minutes later
-([dispatcher tests](../tests/test_feeder_retire.py)).
+In the same poll the [dispatcher](../lib/dispatch/merge_queue.py) marks the PR's ticket
+`abandoned` and cancels its queued jobs, even when a closed stack parent holds it. That wake
+is still delivered. The PR stays open and [nothing ships it](../lib/dispatch/holds.py). A
+stuck or stopped ticket is marked at its next read, up to five minutes later
+([dispatcher tests](../tests/test_feeder_retire.py),
+[stacked child test](../tests/test_stack_retarget_transition.py)).
 
 When a poll cannot read a repository's `factory.md` or list its intake, the
 [feeder](../lib/feeder/runner.py) keeps that repository's `feeder_items` rows as they

@@ -30,6 +30,8 @@ from tests.test_ticket_base_branch import (
     polled_child,
     stack_attention,
 )
+from tests.test_feeder_gates import OPEN_PULL, ref
+from tests.test_feeder_retire import NOT_PLANNED
 from tests.test_feeder_stack_parent import PARENT
 from tests.test_feeder_target import targeted
 
@@ -478,6 +480,37 @@ def test_a_closed_parent_holds_an_approved_child_out_of_the_merge_queue(
     assert harness_jobs(queue) == before
     assert workflow_state(tmp_path) == "merge-queue"
     assert set(stack_attention(tmp_path)) == {"stack-parent-closed"}
+
+
+@pytest.mark.parametrize("held_first", [False, True], ids=["same-poll", "already-held"])
+def test_a_child_held_for_its_closed_parent_is_abandoned_when_its_own_issue_closes(
+    tmp_path: Path, held_first: bool
+) -> None:
+    queue, github, dispatcher = wired(tmp_path, state="building")
+    close_parent(github)
+    github.statuses = {ref(CHILD_PR): OPEN_PULL}
+    if held_first:
+        poll_child(tmp_path, github, dispatcher)
+        assert set(stack_attention(tmp_path)) == {"stack-parent-closed"}
+        assert workflow_state(tmp_path) == "building"
+    github.issues[STACK_REPO] = []
+    github.filed[(STACK_REPO, 7)] = {"body": "", "state": "closed", "reason": "not_planned", "labels": ()}
+    github.statuses[ref(7)] = NOT_PLANNED
+
+    for _ in range(4):
+        poll_child(tmp_path, github, dispatcher)
+
+    assert workflow_state(tmp_path) == "abandoned"
+    assert child_row(tmp_path)["released"] == 1
+    with queue.connect() as connection:
+        assert [row["state"] for row in connection.execute(
+            "SELECT state FROM jobs WHERE recipient != 'grok'"
+        )] == ["cancelled"]
+    assert [job.request.action for job in dispatcher.grok_delivery.jobs] == (
+        ["stack-parent-closed"] * held_first + ["blocked"]
+    )
+    assert "stack-parent-closed" not in stack_attention(tmp_path)
+    assert dispatcher.review_actions.merges == []
 
 
 def test_a_reopened_parent_releases_the_hold(tmp_path: Path) -> None:

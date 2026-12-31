@@ -20,6 +20,7 @@ from lib.dispatch.constants import (
     CI_BEHIND_BASE_WORKFLOW,
     PRE_READY_WAITING,
     SETTLE_CLEARS,
+    STACK_PARENT_CLOSED,
     STALE_UPDATES_TO_STOP,
     TERMINAL_STATES,
     UPDATE_CI_WAIT_REASON,
@@ -41,6 +42,7 @@ from lib.dispatch.helpers import (
     _stack_wait,
     own_close_at_head,
     own_close_holds,
+    source_issue_closed,
     trusted_bots,
 )
 from lib.dispatch.retry import _harness_job_active
@@ -59,7 +61,6 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import DEFAULT_HOLD_APPROVER, DEFAULT_HOLD_LABEL, HoldConfig
-from lib.feeder_gates import is_source_issue_closed_reason
 from lib.handoff import HandoffError, parse_comment
 from lib.hold import VISUAL_QA_REASON, HoldDecision, _approver_ok
 from lib.job_state import (
@@ -120,33 +121,6 @@ def _ci_unstarted_for_conflict(result: CIResult | None, required: tuple[str, ...
             for row in result.checks
         )
     )
-
-
-def _source_closed_and_wake_settled(
-    connection: sqlite3.Connection, repo: str, ticket_id: str
-) -> bool:
-    if not connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feeder_items'"
-    ).fetchone():
-        return False
-    key = (repo.lower(), ticket_id)
-    row = connection.execute(
-        """
-        SELECT waiting_reason FROM feeder_items
-        WHERE repo = ? AND ticket_id = ? AND tracker = 'github' AND state = 'abandoned'
-        """,
-        key,
-    ).fetchone()
-    if row is None or not is_source_issue_closed_reason(row["waiting_reason"] or ""):
-        return False
-    return connection.execute(
-        """
-        SELECT 1 FROM jobs
-        WHERE lower(repo) = ? AND ticket_id = ? AND recipient = 'grok'
-          AND state = 'queued' AND source_comment_id LIKE 'feeder-closed-issue:%'
-        """,
-        key,
-    ).fetchone() is None
 
 
 class MergeQueueMixin:
@@ -2290,9 +2264,10 @@ class MergeQueueMixin:
             if not written:
                 connection.rollback()
                 return
-            self.clear_attention(
-                ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
-            )
+            for reason in ("ship-failed", STACK_PARENT_CLOSED):
+                self.clear_attention(
+                    ticket.repo, ticket.ticket_id, reason, connection=connection
+                )
             for job in connection.execute(
                 """
                 SELECT id FROM jobs
@@ -2556,9 +2531,7 @@ class MergeQueueMixin:
         if ticket.merged and not ticket.closed:
             return False
         with self._connect() as connection:
-            if not ticket.closed and not _source_closed_and_wake_settled(
-                connection, ticket.repo, ticket.ticket_id
-            ):
+            if not ticket.closed and not source_issue_closed(connection, ticket):
                 return False
             row = connection.execute(
                 """
