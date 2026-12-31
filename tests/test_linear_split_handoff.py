@@ -19,9 +19,11 @@ from lib.dispatch import plan
 from lib.commands import ops
 from lib.dispatch.constants import MAIN_FIX_PROOF_UNAVAILABLE, PAUSE_CLEARS, SIZE_APPROVAL_STALE
 from lib.factory_md import FactoryContext
+from lib.feeder import Feeder
 from lib.github_actions import GhResult
 from lib.intake_live import (
     LINEAR_BLOCKS_QUERY,
+    LINEAR_INTAKE_QUERY,
     LINEAR_ISSUE_CREATE_MUTATION,
     LINEAR_ISSUE_RELATION_CREATE_MUTATION,
     LINEAR_RELATIONS_PAGE,
@@ -46,6 +48,7 @@ from lib.poll_source import HTTPResult, LivePollSource
 from lib.queue import JobRequest, SQLiteJobQueue, ensure_ticket_state_table
 from tests.test_approver_credential import MAX
 from tests.test_dispatcher import GO, job_count
+from tests.test_feeder import LINEAR_FACTORY_MD, FakeGitHub, FakeLinear, context_for, machines
 from tests.test_linear_split_create import (
     ISSUE_ID,
     SCOPE_REPLY,
@@ -312,6 +315,12 @@ class PreviewDesk:
     def creates(self) -> int:
         sent = [document["query"] for source in self.sources for document in source.documents]
         return sent.count(LINEAR_ISSUE_CREATE_MUTATION)
+
+    def created_inputs(self) -> list[dict]:
+        sent = [document for source in self.sources for document in source.documents]
+        return [
+            document["variables"]["input"] for document in sent if document["query"] == LINEAR_ISSUE_CREATE_MUTATION
+        ]
 
     def rename(self, old: str, new: str) -> None:
         with self.flow.queue.connect() as connection:
@@ -2283,3 +2292,191 @@ def test_retry_and_replay_ignore_receipt_from_another_decision(
     assert stored_a.blockers == (actions.LinearSplitBlockerReceipt("part-1", "part-2", "missing"),)
     assert retry_out == stored_a.render()
     assert "AUT-11" not in retry_out and "relation-1" not in retry_out
+
+
+class IntakeBoard(FakeLinear):
+    def __init__(self, desk: PreviewDesk) -> None:
+        super().__init__()
+        self.desk = desk
+        self.moves: dict[str, tuple[str, str]] = {}
+        self.client = LinearIntakeClient(self, {"project-uuid-1": "Owner/Repo"})
+
+    def linear_intake(self, project_ids, state, assignees):
+        return self.client.linear_intake(project_ids, state, assignees)
+
+    def _node(self, issue: dict, created_state: str) -> tuple[str, dict]:
+        moved_to, actor = self.moves.get(issue["identifier"], (created_state, None))
+        history = [] if actor is None else [
+            {"createdAt": "2026-12-30T12:00:00Z", "actor": {"id": actor}, "toState": {"name": moved_to}},
+        ]
+        keys = {child["id"]: child["identifier"] for child in self.desk.issues}
+        blockers = [_relation(keys[one]) for one, blocked in self.desk.relations if blocked == issue["id"]]
+        return moved_to, {
+            **issue, "url": "", "priority": 3, "createdAt": "2026-12-30T11:00:00Z", "creator": {"id": "owner"},
+            "labels": _page(), "history": _page(*history), "inverseRelations": _page(*blockers),
+        }
+
+    def _linear_request(self, document: dict) -> dict:
+        assert document["query"] == LINEAR_INTAKE_QUERY
+        names = {state["id"]: state["name"] for state in SCOPE_REPLY["team"]["states"]["nodes"]}
+        parent = self.desk.reply["issue"]
+        listed = [self._node(parent, parent["state"]["name"])]
+        listed += [
+            self._node(child, names[sent["stateId"]])
+            for child, sent in zip(self.desk.issues, self.desk.created_inputs(), strict=True)
+        ]
+        wanted = document["variables"]
+        return {"data": {"issues": _page(*(
+            node for state, node in listed
+            if state == wanted["state"] and node["project"]["id"] in wanted["projects"]
+        ))}}
+
+
+def tables_naming(desk: PreviewDesk, *keys: str) -> list[str]:
+    with desk.flow.queue.connect() as connection:
+        tables = [name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        return [
+            table for table in tables
+            if any(key in str(tuple(row)) for row in connection.execute(f"SELECT * FROM {table}") for key in keys)
+        ]
+
+
+def test_children_wait_for_trusted_native_intake(desk: PreviewDesk, tmp_path: Path, capsys) -> None:
+    orch = orch_yml().replace("    linear_project_ids", "    intake: {linear_state: In Progress}\n    linear_project_ids")
+    desk.orch.write_text(orch, encoding="utf-8")
+    fingerprint = desk.previewed(capsys)
+
+    assert desk.accept(fingerprint, "In Progress") == 4
+    assert "child-state-intake" in capsys.readouterr().out
+    assert (desk.mutations(), decisions(desk.flow), desk.state()) == ([], [], "waiting-max")
+
+    assert desk.accept(fingerprint) == 0
+    assert [sent["stateId"] for sent in desk.created_inputs()] == ["state-1", "state-1"]
+    assert tables_naming(desk, "AUT-11", "AUT-12") == []
+
+    board = IntakeBoard(desk)
+    github = FakeGitHub()
+    config, _ = load_orch_yml(desk.orch)
+    feeder = Feeder(
+        desk.flow.queue, config, machines(tmp_path), github=github, linear=board,
+        factory_for=lambda project: context_for(LINEAR_FACTORY_MD), head=lambda: None, log=lambda line: None,
+    )
+
+    def feed() -> list[str]:
+        return [ref.ticket_id for ref in feeder.feed_once().fed]
+
+    listed = board.linear_intake(frozenset({"project-uuid-1"}), "In Progress", {})
+    assert [(issue.key, issue.applied_by) for issue in listed] == [(TICKET, "owner")]
+    assert feed() == []
+    board.moves = {"AUT-11": ("In Progress", "stranger"), "AUT-12": ("In Progress", "stranger")}
+    assert feed() == []
+    assert (github.pulls, board.posted, tables_naming(desk, "AUT-11", "AUT-12")) == ({}, {}, [])
+
+    board.moves = {"AUT-11": ("In Progress", "owner"), "AUT-12": ("In Progress", "owner")}
+    assert feed() == ["AUT-11"]
+    assert feed() == []
+    assert [pull["head"] for pull in github.pulls.values()] == ["Max/AUT-11-part-1"]
+    assert list(board.posted) == ["child-11"]
+    assert desk.state() == "abandoned"
+
+
+@pytest.mark.parametrize(
+    ("gate", "stop"), [("child", "write-unconfirmed"), ("coverage", "coverage-gap"), ("blocker", "blocker-missing")],
+)
+def test_parent_completes_only_with_coverage(desk: PreviewDesk, capsys, gate: str, stop: str) -> None:
+    fingerprint = desk.previewed(capsys)
+    covered = desk.reply
+
+    def abandoned() -> list[tuple]:
+        with desk.flow.queue.connect() as connection:
+            return [tuple(row) for row in connection.execute(
+                "SELECT from_state, source FROM ticket_transitions WHERE ticket_id = ? AND to_state = 'abandoned'",
+                (TICKET,),
+            )]
+
+    def fail_second_child(query: str) -> None:
+        desk.status = 500 if query == LINEAR_ISSUE_CREATE_MUTATION and desk.issues else 200
+
+    def after_last_write(query: str) -> None:
+        if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION and gate == "coverage":
+            desk.reply = _changed(covered, "issue.description", SOURCE_BODY + "- Extra (req: o3) proof: unit\n")
+        elif query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+            desk.relations.clear()
+
+    if gate == "child":
+        desk.on_request = fail_second_child
+    else:
+        desk.on_after_request = after_last_write
+    assert desk.accept(fingerprint) == 7
+    desk.on_request = desk.on_after_request = lambda query: None
+    out, err = capsys.readouterr()
+    stopped = desk.receipt(fingerprint)
+    assert stopped is not None and stopped.stopped is not None and stopped.stopped.startswith(stop)
+    assert out == stopped.render() and stop in err
+    assert [row[2] for row in decisions(desk.flow)] == ["partial"]
+    assert (desk.state(), abandoned()) == ("waiting-max", [])
+
+    if gate == "coverage":
+        desk.events.clear()
+        assert desk.accept(fingerprint) == 4
+        assert "coverage-gap" in capsys.readouterr().out
+        assert (desk.mutations(), desk.state(), abandoned()) == ([], "waiting-max", [])
+        desk.reply = covered
+
+    assert desk.accept(fingerprint) == 0
+    finished = desk.receipt(fingerprint)
+    assert finished is not None and finished.stopped is None
+    assert [(child.part_id, child.issue_key) for child in finished.children] == [("part-1", "AUT-11"), ("part-2", "AUT-12")]
+    assert (len(desk.issues), desk.relations) == (2, [["child-11", "child-12"]])
+    assert [row[2] for row in decisions(desk.flow)] == ["done"]
+    assert (desk.state(), abandoned()) == ("abandoned", [("waiting-max", "plan-linear-split")])
+
+
+def test_replay_and_refusal_with_fakes(desk: PreviewDesk, capsys) -> None:
+    fingerprint = desk.previewed(capsys)
+    original = desk.reply
+    edited = _changed(original, "issue.description", SOURCE_BODY.replace("Goal\nG", "Goal\nEdited"))
+
+    def refused(code: int, reason: str, named: str = fingerprint, actor: str = "linear:owner") -> None:
+        before = desk.stored()
+        desk.events.clear()
+        assert desk.accept(named, actor=actor) == code
+        out, err = capsys.readouterr()
+        assert (out, desk.mutations(), desk.stored()) == ("", [], before)
+        assert reason in err
+
+    refused(1, "unauthorized", actor="linear:stranger")
+    refused(5, "fingerprint-mismatch", OTHER)
+    desk.reply = edited
+    refused(5, "fingerprint-mismatch")
+    desk.reply = original
+    assert (decisions(desk.flow), desk.receipt_dir.exists(), desk.state()) == ([], False, "waiting-max")
+
+    desk.events.clear()
+    desk.interrupt_second_create(fingerprint, capsys)
+    desk.reply = edited
+    competing = desk.previewed(capsys)
+    assert competing != fingerprint
+    refused(6, "competing-decision", competing)
+    desk.reply = original
+    refused(1, "unauthorized", actor="linear:stranger")
+
+    desk.events.clear()
+    assert desk.accept(fingerprint) == 0
+    out, err = capsys.readouterr()
+    receipt = desk.receipt(fingerprint)
+    assert receipt is not None and (out, err) == (receipt.render(), "")
+    assert [child.status for child in receipt.children] == ["adopted", "created"]
+    assert desk.mutations() == [LINEAR_ISSUE_CREATE_MUTATION, LINEAR_ISSUE_RELATION_CREATE_MUTATION]
+    assert [(row[0], row[2]) for row in decisions(desk.flow)] == [(fingerprint, "done")]
+
+    path = desk.receipt_dir / f"split-{receipt.receipt_key}.json"
+    saved, database = (path.stat().st_ino, path.read_bytes()), desk.stored()
+    desk.events.clear()
+    assert desk.accept(fingerprint) == 0
+    assert (capsys.readouterr(), desk.events, desk.stored()) == ((out, ""), [], database)
+    refused(6, "competing-decision", OTHER)
+    refused(1, "unauthorized", actor="linear:stranger")
+    assert desk.events == []
+    assert (path.stat().st_ino, path.read_bytes()) == saved
+    assert (len(desk.issues), desk.state()) == (2, "abandoned")
