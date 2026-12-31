@@ -6,14 +6,16 @@ merge-only base-update job at that head, charging no round."""
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from lib.dispatch.constants import CI_SILENT_SECONDS
-from lib.dispatch.types import RetryableStateError
+from lib.dispatch.constants import CI_SILENT_SECONDS, CI_STALE_SECONDS
+from lib.dispatch.types import CheckRow, CIResult, RetryableStateError
 from lib.dispatcher import BASE_UPDATE_GRACE_SECONDS
 from lib.device_pool import DevicePool
+from lib.factory_md import HoldConfig
 from lib.job_state import LINK_DROP, LINK_DROP_BACKOFF_SECONDS, record_job_event
 from lib.machines_yml import load_machines_yml
 from lib.queue import JobRequest
@@ -648,3 +650,152 @@ def test_same_head_dirty_ready_after_finished_repair_raises_dedupe_dropped(
     assert reason == "dedupe-dropped"
     assert ready2 in detail
     assert fix.id in detail
+
+
+BUGBOT = CheckRow("Cursor Bugbot", "completed", "neutral")
+BUGBOT_ONLY = CIResult("pending", checks=(BUGBOT,))
+NON_GATING_ONLY = CIResult("pending", checks=(CheckRow("nightly", "completed", "failure", gates=False),))
+REQUIRED = ("test (*)",)
+
+
+def _draft_waiting(
+    tmp_path: Path,
+    state: str,
+    result: CIResult,
+    *,
+    required: tuple[str, ...] = (),
+    hold: HoldConfig | None = None,
+):
+    board = Board(tmp_path, hold=hold)
+    board.factory = replace(board.factory, ci_required_checks=required)
+    snapshot = board.snapshot
+    board.snapshot = lambda pr, *, fresh=False: replace(
+        snapshot(pr, fresh=fresh), draft=True, pr_base="main"
+    )
+    pr = _built(board, sha(1))
+    if state == "fixing":
+        board.ready(pr, sha(1))
+        board.poll()
+        board.finish("codex")
+        board.revise(pr, "1/3")
+        board.poll()
+        board.finish("claude")
+        pr.push(sha(2))
+    pr.ci[pr.head] = result
+    ready = board.ready(pr, pr.head)
+    return board, pr, ready
+
+
+def _ci_wait(board: Board) -> list[tuple[str, str]]:
+    with board.queue.connect() as connection:
+        return [tuple(row) for row in connection.execute("SELECT reason, head FROM ci_waits")]
+
+
+@pytest.mark.parametrize("state", ["building", "fixing"])
+@pytest.mark.parametrize(
+    ("result", "required"),
+    [
+        (BUGBOT_ONLY, ()),
+        (BUGBOT_ONLY, REQUIRED),
+        (NON_GATING_ONLY, ()),
+        (CIResult("pending", checks=(CheckRow("lint", "completed", "success"),)), REQUIRED),
+    ],
+    ids=["bugbot", "bugbot-required-missing", "gates-false", "required-missing"],
+)
+def test_a_draft_that_turns_dirty_with_no_runnable_ci_queues_one_repair(
+    tmp_path: Path, state: str, result: CIResult, required: tuple[str, ...]
+) -> None:
+    board, pr, ready = _draft_waiting(tmp_path, state, result, required=required)
+    reviews = len(board.jobs("review", "42"))
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+    assert _merge_only_jobs(board) == []
+    assert _ci_wait(board) == [("ci-pending", pr.head)]
+    assert board.state("42")["workflow_state"] == state
+
+    pr.conflict()
+    for _ in range(3):
+        board.poll()
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    [job] = _merge_only_jobs(board)
+    assert (job["head"], job["source_comment_id"]) == (pr.head, ready)
+    assert len(board.jobs("review", "42")) == reviews
+    assert needs_attention(board) == []
+    assert board.jobs("ci-stale") == board.jobs("stuck") == []
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        CIResult("pending", pending=("unit",), checks=(BUGBOT, CheckRow("unit", "in_progress"))),
+        CIResult("pending", checks=(replace(BUGBOT, run_status="queued"),)),
+        CIResult("pending", pending=("deploy",), checks=(BUGBOT,), statuses=(CheckRow("deploy", "queued"),)),
+        CIResult("pending", checks=(CheckRow("nightly", "in_progress", gates=False),)),
+        replace(BUGBOT_ONLY, observation_complete=False),
+        replace(NON_GATING_ONLY, workflow_runs_error="unavailable"),
+    ],
+    ids=["running", "run-queued", "status-pending", "non-gating-running", "short-read", "runs-unread"],
+)
+def test_a_dirty_head_whose_ci_may_still_run_is_not_repaired(
+    tmp_path: Path, result: CIResult
+) -> None:
+    board, pr, _ready = _draft_waiting(tmp_path, "building", result)
+    pr.conflict()
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+
+    assert _merge_only_jobs(board) == []
+    assert _ci_wait(board) == [("ci-pending", pr.head)]
+
+
+def test_a_repaired_bugbot_only_head_still_needs_ci_review_and_its_hold(tmp_path: Path) -> None:
+    board, pr, _ready = _draft_waiting(
+        tmp_path, "building", BUGBOT_ONLY, hold=HoldConfig(label="held")
+    )
+    pr.labels = ("held",)
+    pr.conflict()
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+    board.finish("claude")
+    pr.push(sha(2), ci="pending")
+    board.ready(pr, sha(2))
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+    assert board.jobs("review", "42") == []
+    assert _ci_wait(board) == [("ci-pending", sha(2))]
+    assert board.state("42")["approved_head"] is None
+
+    pr.ci[sha(2)] = "success"
+    board.poll()
+    [review] = board.jobs("review", "42")
+    assert review["head"] == sha(2)
+    assert board.state("42")["approved_head"] is None
+    assert len(_merge_only_jobs(board)) == 1
+    assert pr.labels == ("held",)
+    assert board.actions.merges == []
+
+
+def test_bugbot_only_repairs_stop_at_the_limit_and_stay_flagged(tmp_path: Path) -> None:
+    board, pr, _ready = _draft_waiting(tmp_path, "building", BUGBOT_ONLY)
+    pr.conflict()
+    for number in (2, 3):
+        board.now[0] += BASE_UPDATE_GRACE_SECONDS
+        board.poll()
+        board.finish("claude")
+        pr.push(sha(number), state="dirty")
+        pr.ci[sha(number)] = BUGBOT_ONLY
+        board.ready(pr, sha(number))
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "base-update-failed-2"
+
+    for _ in range(3):
+        board.now[0] += CI_STALE_SECONDS + 1
+        board.poll()
+    assert len(_merge_only_jobs(board)) == 2
+    assert len(board.jobs("stuck")) == len(board.jobs("ci-stale")) == 1
+    [(reason, detail)] = needs_attention(board)
+    assert reason == "ci-stale"
+    assert detail.startswith(f"CI base-update-failed-2 on {sha(3)[:12]}")

@@ -13,6 +13,7 @@ from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
 from lib import draft_ci, job_detail, merge_queue_status
+from lib.attention import DEDUPE_DROPPED
 from lib.dispatch.bookkeeping import bookkeeping_write
 from lib.dispatch.ci_recovery import (
     INACTIVE_CI_STATES,
@@ -32,6 +33,7 @@ from lib.dispatch.constants import (
     CI_INFRA_WAIT,
     CI_INFRA_WAIT_SECONDS,
     CI_NEVER_STARTED,
+    CI_PENDING_DIRTY,
     CI_RERUN,
     CI_RERUN_REFUSED,
     CI_RERUN_SETTLE_SECONDS,
@@ -1267,7 +1269,8 @@ class ReadyMixin:
                 key,
             ).fetchone()
             if stuck is not None:
-                return "ci-red-3" if stuck["stuck_reason"] == "ci-red-3" else None
+                reason = stuck["stuck_reason"]
+                return reason if reason in ("ci-red-3", "base-update-failed-2") else None
             wait = connection.execute(
                 "SELECT reason, head FROM ci_waits WHERE repo = ? AND ticket_id = ?", key
             ).fetchone()
@@ -1294,6 +1297,15 @@ class ReadyMixin:
                 and not _harness_job_active(connection, key)
             ):
                 return draft_ci.DRAFT_WAIT
+            if (
+                head is not None and not ticket.closed and not ticket.merged
+                and self._review_context(ticket)[0] in ("building", "fixing")
+                and wait is not None and wait["head"] == head and wait["reason"] == "ci-pending"
+                and self._dirty_wait(connection, ticket, head)
+                and not _harness_job_active(connection, key)
+                and not self._repair_drop_flagged(connection, ticket, head)
+            ):
+                return CI_PENDING_DIRTY
             if result is None or result.status != "failure":
                 return None
             held = connection.execute(
@@ -1308,6 +1320,24 @@ class ReadyMixin:
             if _harness_job_active(connection, key):
                 return None
         return "ci-failed"
+
+    def _dirty_wait(self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str) -> bool:
+        """GitHub reads unknown while it recomputes mergeability after each base
+        merge, so an unknown read keeps a dirty wait that already began."""
+        if ticket.mergeable_state in (None, "unknown"):
+            return connection.execute(
+                "SELECT 1 FROM ci_stale WHERE repo = ? AND ticket_id = ? AND state = ? AND head = ?",
+                (ticket.repo.lower(), ticket.ticket_id, CI_PENDING_DIRTY, head),
+            ).fetchone() is not None
+        return ticket.mergeable_state == "dirty"
+
+    def _repair_drop_flagged(
+        self, connection: sqlite3.Connection, ticket: TrackedTicket, head: str
+    ) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+            (ticket.repo.lower(), ticket.ticket_id, DEDUPE_DROPPED),
+        ).fetchone() is not None and self._existing_base_update(connection, ticket, head) is not None
 
     def _clear_recovered_base_red(self, ticket: TrackedTicket) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)

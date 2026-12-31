@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from lib.dashboard import collect_snapshot
 from lib.dispatch.constants import (
@@ -9,7 +12,7 @@ from lib.dispatch.constants import (
     CI_STALE_REASON,
     CI_STALE_SECONDS,
 )
-from lib.dispatch.types import BaseCheck
+from lib.dispatch.types import BaseCheck, CheckRow, CIResult
 from tests.merge_queue_support import PR, sha
 from tests.test_ci_rerun import RerunBoard, base_red_ready, built, stale_rows
 from tests.test_ready_ci_gate import after_a_ci_fix, needs_attention
@@ -221,3 +224,77 @@ def test_a_head_back_in_its_first_stale_state_is_flagged_again_with_no_second_wa
 
     assert two_hours_later(board) == [on("ci-base-red", pr.head)]
     assert wakes(board) == 1
+
+
+RUNNING = CIResult(
+    "pending",
+    pending=("unit",),
+    checks=(CheckRow("Cursor Bugbot", "completed", "neutral"), CheckRow("unit", "in_progress")),
+)
+
+
+def pending_draft(tmp_path: Path, state: str = "building") -> tuple[RerunBoard, PR]:
+    board, pr = built(tmp_path)
+    snapshot = board.snapshot
+    board.snapshot = lambda pull, *, fresh=False: replace(snapshot(pull, fresh=fresh), draft=True)
+    if state == "fixing":
+        board.ready(pr, pr.head)
+        board.poll()
+        board.finish("codex")
+        board.revise(pr, "1/3")
+        board.poll()
+        board.finish("claude")
+        pr.push(sha(2))
+    pr.ci[pr.head] = RUNNING
+    board.ready(pr, pr.head)
+    board.poll()
+    assert board.ci_wait() == ["ci-pending"]
+    assert board.state("42")["workflow_state"] == state
+    return board, pr
+
+
+@pytest.mark.parametrize("state", ["building", "fixing"])
+def test_a_dirty_draft_whose_ci_never_ends_raises_one_stale_item(tmp_path: Path, state: str) -> None:
+    board, pr = pending_draft(tmp_path, state)
+    assert two_hours_later(board) == []
+
+    pr.conflict()
+    board.poll()
+    past_the_edge(board)
+    stays_at_one(board, on("ci-pending-dirty", pr.head))
+    assert [job["state"] for job in board.jobs("fix")] == ["done"] * (state == "fixing")
+
+    pr.mergeable, pr.mergeable_state = True, "clean"
+    assert two_hours_later(board) == []
+    assert wakes(board) == 1
+
+
+def test_an_unknown_mergeability_read_does_not_restart_the_dirty_clock(tmp_path: Path) -> None:
+    board, pr = pending_draft(tmp_path)
+    pr.mergeable, pr.mergeable_state = None, "unknown"
+    assert two_hours_later(board) == []
+
+    pr.conflict()
+    board.poll()
+    board.now[0] += CI_STALE_SECONDS / 2
+    pr.mergeable, pr.mergeable_state = None, "unknown"
+    board.poll()
+    pr.conflict()
+    board.now[0] += CI_STALE_SECONDS / 2
+    board.poll()
+
+    assert stale(board) == [on("ci-pending-dirty", pr.head)]
+
+
+def test_a_dropped_repair_on_an_older_head_does_not_hide_a_dirty_wait(tmp_path: Path) -> None:
+    board, pr = pending_draft(tmp_path)
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO needs_attention (repo, ticket_id, reason, detail, raised_at) "
+            "VALUES ('owner/repo', '42', 'dedupe-dropped', 'an older head', 0)"
+        )
+        connection.commit()
+    pr.conflict()
+    board.poll()
+
+    assert two_hours_later(board) == [on("ci-pending-dirty", pr.head)]
