@@ -25,7 +25,7 @@ from lib.release_coordination import (
     PREVIEW_REASON_CODES, IntakeAction, ReleasePair, SideCorrection, intake_side, preview_release, reconcile_side,
     render_preview, side_consumer_id, submit_side,
 )
-from lib.verified_dependency import ReadEnvelope, VerifiedDependencyResult, evaluate_blocker_waits
+from lib.verified_dependency import CheckSnapshot, ReadEnvelope, VerifiedDependencyResult, evaluate_blocker_waits
 from tests import test_release_coordination as coordination, test_verified_dependency_lifecycle as lifecycle
 from tests.test_correction_input import _bind_for, _entry, _sha256
 from tests.test_verified_dependency import CONTENT as ORIGINAL, GOOD, NOW, POLICY, PR
@@ -1651,7 +1651,14 @@ PREVIEW_MUTATIONS = [
     pytest.param(lambda p: _edit_github(p, policy=replace(POLICY, expected_source_sha=MOVED)), "changed-since-preview", False, id="a-pin-moves"),
     pytest.param(lambda p: _edit_github(p, dependency_evidence=_other_approval(GOOD)), "changed-since-preview", True, id="a-approval-changes"),
     pytest.param(lambda p: _edit_corr(p, dependency_evidence=_other_approval(GOOD_B)), "changed-since-preview", True, id="b-approval-changes-still-satisfied"),
-    pytest.param(lambda p: _edit_corr(p, dependency_evidence=replace(GOOD_B, checks=replace(GOOD_B.checks, read=ReadEnvelope(read_at=NOW - 1)))), "changed-since-preview", True, id="b-evidence-changes"),
+    pytest.param(
+        lambda p: _edit_corr(p, dependency_evidence=replace(
+            GOOD_B, checks=replace(GOOD_B.checks, checks=(
+                *GOOD_B.checks.checks, CheckSnapshot("extra-lint", "completed", "success", HEAD, PR.base_sha),
+            )),
+        )),
+        "changed-since-preview", True, id="b-evidence-changes",
+    ),
     pytest.param(lambda p: _edit_corr(p, diff=replace(DIFF, head_sha=MOVED)), "changed-since-preview", False, id="b-diff-head-moves"),
     pytest.param(lambda p: _edit_github(p, factory=replace(p.github.factory, base_branch="release")), "changed-since-preview", True, id="base-changes"),
     pytest.param(lambda p: _edit_corr(p, pairing=replace(p.github.correction.pairing, operator="other-operator")), "changed-since-preview", True, id="pairing-changes"),
@@ -1728,6 +1735,189 @@ def test_ac3_preview_duplicate_signals_and_unrelated_blocker():
     )
     assert (shown_blocked.linear.status, shown_blocked.linear.reasons) == ("ready", ())
     assert (shown_blocked.github.status, shown_blocked.github.reasons) == ("waits", ("blocker-open",))
+
+
+def _reread_evidence(proof, *, read_at, updated_at=None):
+    read = ReadEnvelope(read_at=read_at)
+    pr_updates = {"read": read} if updated_at is None else {"read": read, "updated_at": updated_at}
+    return replace(
+        proof,
+        tracker=replace(proof.tracker, read=read),
+        pull_request=replace(proof.pull_request, **pr_updates),
+        reviews=replace(proof.reviews, read=read),
+        checks=replace(proof.checks, read=read),
+        contract_artifact=replace(proof.contract_artifact, read=read),
+    )
+
+
+def _reread_pair(pair_obj, *, read_at, updated_at=None):
+    def reread_side(side):
+        return replace(
+            side,
+            dependency_evidence=_reread_evidence(side.dependency_evidence, read_at=read_at, updated_at=updated_at),
+            correction=replace(
+                side.correction,
+                dependency_evidence=_reread_evidence(
+                    side.correction.dependency_evidence, read_at=read_at, updated_at=updated_at,
+                ),
+            ),
+        )
+
+    return replace(pair_obj, linear=reread_side(pair_obj.linear), github=reread_side(pair_obj.github))
+
+
+def test_ac3_preview_reread_unchanged_evidence_suppresses_duplicates_and_continues():
+    initial = _corrected_pair()
+    shown = _preview(initial)
+    later = NOW + 400
+    reread = _reread_pair(initial, read_at=later, updated_at=later - 10)
+    reread_preview = preview_release(reread, statuses=PREVIEW_STATUSES, now=later + 1)
+    assert reread_preview == shown
+
+    for tracker in ("linear", "github"):
+        intake_port = coordination.RecordingPort()
+        applied = intake_side(
+            reread, tracker, "open_branch", preview=shown, statuses=PREVIEW_STATUSES, now=later + 1, port=intake_port,
+        )
+        assert applied.status == "applied" and applied.reasons == () and len(intake_port.requests) == 1
+
+        port, ledger, native = coordination.FakePort(), coordination.FakeLedger(), coordination.FakeNative()
+        decisions = [
+            submit_side(
+                initial, tracker, "open_branch", preview=shown, statuses=PREVIEW_STATUSES, now=NOW,
+                port=port, ledger=ledger, native=native,
+            ).decision,
+            submit_side(
+                reread, tracker, "open_branch", preview=shown, statuses=PREVIEW_STATUSES, now=later + 1,
+                port=port, ledger=ledger, native=native,
+            ).decision,
+            submit_side(
+                reread, tracker, "open_draft_pr", preview=reread_preview, statuses=PREVIEW_STATUSES, now=later + 1,
+                port=port, ledger=ledger, native=native,
+            ).decision,
+        ]
+        assert decisions == ["applied", "suppress_duplicate", "applied"]
+        assert [req.action for req in port.requests] == ["open_branch", "open_draft_pr"]
+
+        stale_intake = intake_side(
+            initial, tracker, "post_brief", preview=shown, statuses=PREVIEW_STATUSES, now=later + 1,
+            port=coordination.RecordingPort(),
+        )
+        assert stale_intake.status == "refused"
+        assert {"changed-since-preview", "correction-stale"} <= set(stale_intake.reasons)
+        stale_submit = submit_side(
+            initial, tracker, "post_brief", preview=shown, statuses=PREVIEW_STATUSES, now=later + 1,
+            port=port, ledger=ledger, native=native,
+        )
+        assert stale_submit.decision == "needs_operator"
+
+    unparsed_update = _reread_pair(initial, read_at=later, updated_at=later + 5)
+    stale_update = preview_release(unparsed_update, statuses=PREVIEW_STATUSES, now=later + 1)
+    assert "correction-stale" in stale_update.github.reasons and stale_update.github.status == "waits"
+
+
+def _alt_corrected_side(base_side, *, correction_ref, pr_number, head_sha, artifact_bytes=b"contract v3\n"):
+    digest = _sha256(artifact_bytes)
+    alt_policy = replace(
+        POLICY_B, dependency=correction_ref, expected_pr_number=pr_number, expected_source_sha=head_sha,
+    )
+    alt_evidence = replace(
+        GOOD_B,
+        pull_request=replace(GOOD_B.pull_request, number=pr_number, head_sha=head_sha),
+        reviews=replace(GOOD_B.reviews, reviews=tuple(replace(r, head_sha=head_sha) for r in GOOD_B.reviews.reviews)),
+        checks=replace(GOOD_B.checks, checks=tuple(replace(c, head_sha=head_sha) for c in GOOD_B.checks.checks)),
+        contract_artifact=replace(
+            GOOD_B.contract_artifact, head_sha=head_sha, content=artifact_bytes, approved_digest=digest,
+        ),
+    )
+    alt_pairing = pair(
+        base_side.consumer, correction=correction_ref, correction_pr=pr_number,
+        correction_head_sha=head_sha, correction_artifact_digest=digest,
+    )
+    alt_diff = replace(DIFF, head_sha=head_sha)
+    return _corrected_side(
+        base_side, pairing=alt_pairing, b_policy=alt_policy, b_evidence=alt_evidence, diff=alt_diff,
+        record_revision=head_sha,
+    )
+
+
+def test_ac3_preview_conflicting_corrections_fail_closed_across_sides():
+    statuses = {**PREVIEW_STATUSES, D: RefStatus(Progress.OPEN)}
+    same = _corrected_pair()
+    same_preview = preview_release(same, statuses=statuses, now=NOW)
+    assert (same_preview.linear.status, same_preview.github.status) == ("ready", "ready")
+    for tracker in ("linear", "github"):
+        port = coordination.RecordingPort()
+        res = intake_side(same, tracker, "post_go", preview=same_preview, statuses=statuses, now=NOW, port=port)
+        assert res.status == "applied" and len(port.requests) == 1
+
+    conflicts = (
+        ("two-corrections-of-a", _alt_corrected_side(coordination.GITHUB, correction_ref=D, pr_number=78, head_sha=MOVED)),
+        ("one-correction-two-heads", _alt_corrected_side(coordination.GITHUB, correction_ref=B, pr_number=77, head_sha=MOVED)),
+    )
+    for label, alt_github in conflicts:
+        conflicting = _corrected_pair(github=alt_github)
+        shown = preview_release(conflicting, statuses=statuses, now=NOW)
+        for tracker in ("linear", "github"):
+            side_preview = getattr(shown, tracker)
+            assert side_preview.status == "waits", label
+            assert {"correction-conflict", "pin-missing"} <= set(side_preview.reasons), label
+            for preview_used, extra_code in ((shown, "preview-waits"), (same_preview, "changed-since-preview")):
+                port = coordination.RecordingPort()
+                refused = intake_side(
+                    conflicting, tracker, "post_go", preview=preview_used, statuses=statuses, now=NOW, port=port,
+                )
+                assert refused.status == "refused" and port.requests == [], label
+                assert {extra_code, "correction-conflict"} <= set(refused.reasons), label
+
+        port, ledger, native = coordination.FakePort(), coordination.FakeLedger(), coordination.FakeNative()
+        first = submit_side(
+            same, "linear", "open_branch", preview=same_preview, statuses=statuses, now=NOW,
+            port=port, ledger=ledger, native=native,
+        )
+        assert first.decision == "applied"
+        saved_entries = dict(ledger.entries)
+        rec = reconcile_side(
+            conflicting, "linear", "open_draft_pr", statuses=statuses, now=NOW, ledger=ledger, native=native,
+        )
+        sub = submit_side(
+            conflicting, "linear", "open_draft_pr", preview=shown, statuses=statuses, now=NOW,
+            port=port, ledger=ledger, native=native,
+        )
+        assert rec.decision == sub.decision == "needs_operator", label
+        assert "correction-conflict" in rec.reasons and "correction-conflict" in sub.reasons, label
+        assert ledger.entries == saved_entries and len(port.requests) == 1, label
+
+    for healthy_tracker, broken_tracker, broken_base, healthy_base in (
+        ("linear", "github", coordination.GITHUB, coordination.LINEAR),
+        ("github", "linear", coordination.LINEAR, coordination.GITHUB),
+    ):
+        broken_pairing = pair(broken_base.consumer)
+        broken_variants = (
+            replace(broken_base, correction=None),
+            replace(broken_base, correction="not-a-side-correction"),
+            replace(broken_base, correction=SideCorrection(None, POLICY_B, GOOD_B, DIFF)),
+            _corrected_side(broken_base, pairing=replace(broken_pairing, consumer=None)),
+            _corrected_side(broken_base, pairing=replace(broken_pairing, consumer=gh(0))),
+            _corrected_side(broken_base, pairing=replace(broken_pairing, consumer=healthy_base.consumer)),
+            _corrected_side(broken_base, pairing=replace(broken_pairing, prepared=None)),
+            _corrected_side(broken_base, pairing=replace(broken_pairing, correction_pr=0)),
+            _corrected_side(broken_base, pairing=replace(broken_pairing, correction_head_sha="not-a-sha")),
+            _corrected_side(broken_base, pairing=replace(broken_pairing, correction_files=())),
+            _corrected_side(broken_base, pairing=replace(broken_pairing, authorized=False)),
+        )
+        for variant in broken_variants:
+            pair_obj = _corrected_pair(**{broken_tracker: variant})
+            shown = preview_release(pair_obj, statuses=statuses, now=NOW)
+            healthy_preview = getattr(shown, healthy_tracker)
+            assert healthy_preview.status == "ready" and healthy_preview.reasons == ()
+            port = coordination.RecordingPort()
+            applied = intake_side(
+                pair_obj, healthy_tracker, "post_go", preview=shown, statuses=statuses, now=NOW, port=port,
+            )
+            assert applied.status == "applied" and len(port.requests) == 1
+            if variant.correction is not None:
+                assert getattr(shown, broken_tracker).status == "waits"
 
 
 def test_ac3_preview_renders_only_closed_codes():

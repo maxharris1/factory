@@ -338,15 +338,19 @@ In the offline [coordinated release preview](../lib/release_coordination.py), a 
 `SideCorrection` stays disabled by default (`ReleasePair.corrections_enabled=False`), waiting
 with `correction-disabled` while still reporting blocker and native rule codes. When enabled,
 the side adds both the source and correction blockers (deduplicating Linear identifiers on
-both) and judges them through `correction_blocker_waits`. The private record must bind the
-correction's own verified pin (`pin-missing` when the gate drops results, `binding-refused`
-when bound to the source head). The side fingerprint binds the pairing, correction policy,
-hashes of both edges' evidence, both kept pins, the diff, and the gate decision, and the pair
-fingerprint includes `corrections_enabled` whenever a side carries a correction, so any
-change between preview and intake refuses and any drift after a restart requires an operator
-decision while keeping the ledger intact. Ordinary sides keep their existing path and
-fingerprints unchanged, and `render_preview` emits only closed codes from
-`PREVIEW_REASON_CODES`, which includes `CORRECTION_GATE_REASONS`
+both) and judges them through `correction_blocker_waits`, passing the peer side's valid
+pairing too so conflicting corrections fail closed on both sides during preview, intake,
+reconcile and submit while a missing or malformed pairing on one side does not hold the
+other. The private record must bind the correction's own verified pin (`pin-missing` when
+the gate drops results, `binding-refused` when bound to the source head). The side
+fingerprint binds the pairing, correction policy, hashes of both edges' evidence (excluding
+snapshot `read` metadata and PR `updated_at` so re-reading unchanged evidence preserves the
+fingerprint and lets duplicate signals suppress), both kept pins, the diff, and the gate
+decision, and the pair fingerprint includes `corrections_enabled` whenever a side carries a
+correction, so any real change between preview and intake refuses and any drift after a
+restart requires an operator decision while keeping the ledger intact. Ordinary sides keep
+their existing path and fingerprints unchanged, and `render_preview` emits only closed codes
+from `PREVIEW_REASON_CODES`, which includes `CORRECTION_GATE_REASONS`
 ([preview tests](../tests/test_correction_gate.py)).
 
 A new `followup_filings` row records the source issue of the PR whose review made the
