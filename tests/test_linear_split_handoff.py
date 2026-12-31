@@ -17,6 +17,7 @@ from lib.dispatch.constants import SIZE_APPROVAL_STALE
 from lib.factory_md import FactoryContext
 from lib.github_actions import GhResult
 from lib.intake_live import (
+    LINEAR_ISSUE_CREATE_MUTATION,
     LINEAR_SPLIT_ISSUE_QUERY,
     LINEAR_SPLIT_SOURCE_QUERY,
     LINEAR_TEAM_SCOPE_QUERY,
@@ -28,6 +29,7 @@ from lib.linear_split import (
     LinearPlanSnapshot,
     LinearSplitTarget,
     child_marker,
+    find_child_markers,
     preview_linear_split,
     render_private_preview,
 )
@@ -35,7 +37,15 @@ from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, SQLiteJobQueue, ensure_ticket_state_table
 from tests.test_approver_credential import MAX
 from tests.test_dispatcher import GO, job_count
-from tests.test_linear_split_create import ISSUE_ID, SCOPE_REPLY, SOURCE_REPLY, FakeSource, _changed, _page
+from tests.test_linear_split_create import (
+    ISSUE_ID,
+    SCOPE_REPLY,
+    SOURCE_REPLY,
+    FakeSource,
+    _changed,
+    _page,
+    _SharedLinearSplitStore,
+)
 from tests.test_plan_size import APPROVALS, SplitFlow, estimated, plan_header, size_wakes
 
 FINGERPRINT = "a" * 64
@@ -106,9 +116,7 @@ class PreviewDesk:
         self.flow = LinkedFlow(tmp_path, tickets="linear")
         assert self.flow.plan(self.plan_id, "ac=met", PLAN) == "waiting-max-size"
         self.db = self.flow.queue.path
-        with self.flow.queue.connect() as connection:
-            for table in ("ticket_state", "plan_events", "ticket_sources"):
-                connection.execute(f"UPDATE {table} SET ticket_id = ?", (TICKET,))
+        self.rename("42", TICKET)
         self.orch = tmp_path / "orch.yml"
         self.orch.write_text(orch_yml(), encoding="utf-8")
         self.reply = _changed(SOURCE_REPLY, "issue.description", SOURCE_BODY)
@@ -121,15 +129,27 @@ class PreviewDesk:
         }
         if home == "github":
             self.reply["comment"] = None
-        self.sources: list[FakeSource] = []
+        self.sources: list[_SharedLinearSplitStore] = []
+        self.issues: list[dict] = []
+        self.relations: list[list[str]] = []
         self.gh_calls: list[list[str]] = []
+        monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
         desk = self
 
-        class Source(FakeSource):
+        class Source(_SharedLinearSplitStore):
             def __init__(self, config) -> None:
-                super().__init__({"issue": {"id": ISSUE_ID, "identifier": TICKET}}, desk.reply, SCOPE_REPLY)
+                super().__init__(desk.reply, SCOPE_REPLY, external_issue={"id": ISSUE_ID, "identifier": TICKET})
+                self.issues, self.relations = desk.issues, desk.relations
+                self._next_number = 11 + len(desk.issues)
+                self.documents: list[dict] = []
                 desk.sources.append(self)
                 self.github = GitHubIntakeClient(runner=desk.gh)
+
+            def _linear_request(self, document: dict):
+                self.documents.append(document)
+                if document["query"] == LINEAR_SPLIT_ISSUE_QUERY:
+                    return {"data": {"issue": self.source_reply["issue"]}}
+                return super()._linear_request(document)
 
             def __enter__(self) -> "Source":
                 return self
@@ -146,11 +166,39 @@ class PreviewDesk:
         self.gh_calls.append(list(argv[argv.index("api") + 1:]))
         return GhResult(0, json.dumps([{**self.pull_comment, "id": 499}, self.pull_comment]), "")
 
-    def run(self, *flags: str, actor: str = "linear:owner") -> int:
+    def run(self, *flags: str, actor: str = "linear:owner", command: str = "preview") -> int:
         return ops.linear_split_command([
-            "preview", "--actor", actor, "--repo", "owner/repo", "--ticket", TICKET,
+            command, "--actor", actor, "--repo", "owner/repo", "--ticket", TICKET,
             "--orch", str(self.orch), "--db", str(self.db), *flags,
         ])
+
+    def accept(self, fingerprint: str, state: str = "Todo") -> int:
+        return self.run("--child-state", state, "--fingerprint", fingerprint, command="accept")
+
+    def previewed(self, capsys, state: str = "Todo") -> str:
+        assert self.run("--child-state", state, "--json") == 0
+        return json.loads(capsys.readouterr().out)["fingerprint"]
+
+    def creates(self) -> int:
+        sent = [document["query"] for source in self.sources for document in source.documents]
+        return sent.count(LINEAR_ISSUE_CREATE_MUTATION)
+
+    def rename(self, old: str, new: str) -> None:
+        with self.flow.queue.connect() as connection:
+            tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            for table in {"ticket_state", "plan_events", "ticket_sources", "linear_split_decisions"} & tables:
+                connection.execute(f"UPDATE {table} SET ticket_id = ? WHERE ticket_id = ?", (new, old))
+
+    def resume(self, body: str, author: str) -> str:
+        self.rename(TICKET, "42")
+        outcome = self.flow.say("501", body, author)
+        self.rename("42", TICKET)
+        return outcome
+
+    def state(self) -> str:
+        with self.flow.queue.connect() as connection:
+            [(state,)] = connection.execute("SELECT workflow_state FROM ticket_state WHERE ticket_id = ?", (TICKET,))
+        return state
 
     def expected(self, state: str | None = None, kind: str | None = None):
         config, _ = load_orch_yml(self.orch)
@@ -272,10 +320,12 @@ def test_preview_needs_only_the_linear_approver_list(desk: PreviewDesk, capsys, 
     assert desk.run(actor="alice") == 1
 
 
+@pytest.mark.parametrize("command", ["preview", "accept"])
 @pytest.mark.parametrize("case", ["github-login", "unlisted", "removed", "changed-while-loading"])
 def test_preview_refuses_unauthorized_actor(
-    desk: PreviewDesk, monkeypatch: pytest.MonkeyPatch, capsys, case: str,
+    desk: PreviewDesk, monkeypatch: pytest.MonkeyPatch, capsys, case: str, command: str,
 ) -> None:
+    flags = ["--child-state", "Todo", "--fingerprint", FINGERPRINT] if command == "accept" else []
     actor = {"github-login": "alice", "unlisted": "linear:stranger"}.get(case, "linear:owner")
     if case == "removed":
         assert desk.run() == 0
@@ -292,11 +342,77 @@ def test_preview_refuses_unauthorized_actor(
     monkeypatch.setattr(ops, "_read_only_db", lambda db: pytest.fail("the database was opened"))
     before = desk.stored()
 
-    assert desk.run(actor=actor) == 1
+    assert desk.run(*flags, actor=actor, command=command) == 1
 
-    assert tuple(capsys.readouterr()) == ("", "linear-split preview: unauthorized\n")
+    assert tuple(capsys.readouterr()) == ("", f"linear-split {command}: unauthorized\n")
     assert desk.sources == []
     assert desk.stored() == before
+
+
+@pytest.mark.parametrize("desk", ["github", "linear"], indirect=True)
+def test_accept_requires_the_exact_previewed_fingerprint(desk: PreviewDesk, capsys) -> None:
+    fingerprint = desk.previewed(capsys)
+    in_progress = desk.previewed(capsys, "In Progress")
+    refused = [
+        (fingerprint[:63], "Todo", 2), (fingerprint.upper(), "Todo", 2),
+        (OTHER, "Todo", 5), (in_progress, "Todo", 5), (fingerprint, "In Progress", 5),
+    ]
+    for given, state, code in refused:
+        desk.sources.clear()
+        before = desk.stored()
+        assert desk.accept(given, state) == code
+        assert desk.stored() == before
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert fingerprint not in err and in_progress not in err
+        assert ("fingerprint-mismatch" in err) == (code == 5)
+        assert bool(desk.sources) == (code == 5)
+        assert (desk.creates(), decisions(desk.flow)) == (0, [])
+    for missing in (["--child-state", "Todo"], ["--fingerprint", fingerprint]):
+        assert desk.run(*missing, command="accept") == 2
+    capsys.readouterr()
+
+    assert desk.accept(fingerprint) == 0
+
+    assert capsys.readouterr().out == "part-1 AUT-11 created\npart-2 AUT-12 created\n"
+    [(stored, decision_id, state, _, _)] = decisions(desk.flow)
+    assert (stored, state) == (fingerprint, "claimed")
+    assert decision_id.startswith("cli:")
+    with desk.flow.queue.connect() as connection:
+        [(decided_by,)] = connection.execute("SELECT decided_by FROM linear_split_decisions")
+    assert decided_by == "linear:owner"
+    markers = [marker for issue in desk.issues for marker in find_child_markers(issue["description"])[0]]
+    assert [(marker.fingerprint, marker.part_id) for marker in markers] == [
+        (fingerprint, "part-1"), (fingerprint, "part-2"),
+    ]
+    assert desk.relations == [[issue["id"] for issue in desk.issues]]
+
+
+@APPROVALS
+@pytest.mark.parametrize("order", ["resume-first", "accept-first"])
+def test_normal_resume_is_never_split_consent(
+    desk: PreviewDesk, monkeypatch: pytest.MonkeyPatch, capsys, order: str, author: str, body: str,
+) -> None:
+    fingerprint = desk.previewed(capsys)
+    desk.sources.clear()
+    if order == "resume-first":
+        with monkeypatch.context() as patch:
+            for name in ("create_linear_split_children", "claim_linear_split_decision"):
+                patch.setattr(ops, name, lambda *args, **kwargs: pytest.fail("a resume tried to split"))
+            patch.setattr(plan, "claim_linear_split_decision", ops.claim_linear_split_decision)
+            assert desk.resume(body, author) == "resumed-build"
+        assert (desk.sources, desk.issues, decisions(desk.flow)) == ([], [], [])
+        assert job_count(desk.flow.queue, "build") == 1
+        assert desk.accept(fingerprint) == 3
+        assert (desk.creates(), decisions(desk.flow)) == (0, [])
+    else:
+        assert desk.accept(fingerprint) == 0
+        before = decisions(desk.flow)
+        assert [row[2] for row in before] == ["claimed"]
+        assert desk.resume(body, author) == SIZE_APPROVAL_STALE
+        assert desk.state() == "waiting-max"
+        assert job_count(desk.flow.queue, "build") == 0
+        assert decisions(desk.flow) == before
 
 
 @APPROVALS

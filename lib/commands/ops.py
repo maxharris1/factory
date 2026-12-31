@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import sys
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import MISSING, asdict, fields, is_dataclass, replace
 from datetime import datetime, timezone
@@ -57,7 +58,7 @@ from lib.eval_report import (
     render_qa,
 )
 from lib.config_overlay import overlay_path
-from lib.dispatch.plan import parked_linear_plan
+from lib.dispatch.plan import claim_linear_split_decision, parked_linear_plan
 from lib.dispatch.types import TrackedTicket
 from lib.factory_md import FactoryConfig, FactoryContext, min_version_fault, parse_factory_md
 from lib.feeder.gates import gate_lines
@@ -68,9 +69,11 @@ from lib.linear_split import (
     LINEAR_ISSUE_ID_QUERY,
     LinearIssueSnapshot,
     LinearPlanSnapshot,
+    LinearSplitDecision,
     LinearSplitPreviewResult,
     LinearSplitTarget,
     SplitDefect,
+    create_linear_split_children,
     find_child_markers,
     preview_linear_split,
     render_private_preview,
@@ -79,6 +82,7 @@ from lib.orch_yml import Approvals, OrchConfig, Project, approvals as config_app
 from lib.poll.source import LivePollSource
 from lib.pr_title import read_sources
 from lib.project_identity import normalize_repo
+from lib.queue import BUSY_TIMEOUT_SECONDS
 from lib.release_coordination import ReleasePair, ReleaseSide, preview_release, render_preview
 from lib.remote import SshTransport
 from lib.state_backup import BackupError
@@ -1116,20 +1120,27 @@ def _decode(kind: Any, value: Any, **trusted: object) -> Any:
 
 
 def _linear_split(argv: list[str]) -> int:
-    """Preview the split of one parked Linear plan; reads it live and writes nothing.
+    """Preview the split of one parked Linear plan without writing, or accept its exact previewed fingerprint.
 
-    Exit codes: 0 proposal, 1 unauthorized, 2 usage or refused input, 3 no parked plan, 4 preview with defects only.
+    Exit codes: 0 proposal or accepted, 1 unauthorized, 2 usage or refused input, 3 no parked plan, 4 preview with
+    defects only, 5 fingerprint mismatch, 6 claim refused, 7 creation stopped.
     """
     parser = _Parser(prog="python3 -m lib.commands.ops linear-split", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     preview = commands.add_parser("preview", allow_abbrev=False)
-    preview.add_argument("--actor", required=True, metavar="linear:USER_ID")
-    preview.add_argument("--repo", required=True)
-    preview.add_argument("--ticket", required=True)
-    preview.add_argument("--child-state", help="the Linear state new children start in; the fingerprint covers it")
-    preview.add_argument("--orch", type=Path)
-    preview.add_argument("--db", type=Path)
+    accept = commands.add_parser("accept", allow_abbrev=False)
+    for command in (preview, accept):
+        command.add_argument("--actor", required=True, metavar="linear:USER_ID")
+        command.add_argument("--repo", required=True)
+        command.add_argument("--ticket", required=True)
+        command.add_argument(
+            "--child-state", required=command is accept,
+            help="the Linear state new children start in; the fingerprint covers it",
+        )
+        command.add_argument("--orch", type=Path)
+        command.add_argument("--db", type=Path)
     preview.add_argument("--json", action="store_true")
+    accept.add_argument("--fingerprint", required=True, help="the fingerprint the preview printed")
     try:
         args = parser.parse_args(argv)
     except SystemExit:
@@ -1138,12 +1149,14 @@ def _linear_split(argv: list[str]) -> int:
         return 2
 
     def fail(message: str, code: int) -> int:
-        print(f"linear-split preview: {message}", file=sys.stderr)
+        print(f"linear-split {args.command}: {message}", file=sys.stderr)
         return code
 
     config, _, approvals = _operator_config(config_home.orch_yml(args.orch, root=ROOT))
     if config is None or approvals is None or not approvals.may_approve_linear(args.actor):
         return fail("unauthorized", 1)
+    if args.command == "accept" and not re.fullmatch(r"[0-9a-f]{64}", args.fingerprint):
+        return fail("--fingerprint must be the 64-character lowercase hex value the preview printed", 2)
     try:
         repo = normalize_repo(args.repo)
         project = next((item for item in config.projects if item.repo.lower() == repo), None)
@@ -1166,15 +1179,33 @@ def _linear_split(argv: list[str]) -> int:
             on_github = parked.plan_comment_id.isdecimal()
             if on_github and linked_pr is None:
                 return fail(f"{args.ticket} has no linked pull request to read its plan from", 2)
-            result = _linear_split_result(*_linear_split_inputs(
-                client, factory, project, args.ticket, parked.plan_comment_id, linked_pr if on_github else None,
-                args.child_state,
-            ))
+            plan_pr = linked_pr if on_github else None
+            source, plan, target = _linear_split_inputs(
+                client, factory, project, args.ticket, parked.plan_comment_id, plan_pr, args.child_state,
+            )
+            result = _linear_split_result(source, plan, target)
+            if args.command == "accept" and result.proposal is not None:
+                if result.proposal.fingerprint != args.fingerprint:
+                    return fail("fingerprint-mismatch: the live split is not the one named; preview it again", 5)
+                decision = _claim_split(db, ticket, source.issue_id, parked.plan_comment_id, args.fingerprint, args.actor)
+                if isinstance(decision, str):
+                    return fail(f"{decision}: nothing was created", 3 if decision == "not-parked" else 6)
+                created = create_linear_split_children(
+                    result.proposal, decision, client=_PlanBoundClient(client, plan_pr), target=target,
+                    approvals=approvals, activate=True,
+                )
+                for child in created.children:
+                    print(f"{child.part_id} {child.identifier} {'adopted' if child.adopted else 'created'}")
+                if created.stopped is not None:
+                    from lib.redact import redact
+
+                    return fail(redact(f"stopped: {created.stopped.code}: {created.stopped.message}"), 7)
+                return 0
     except (RuntimeError, ValueError, OSError, WaitError, sqlite3.Error) as exc:
         from lib.redact import redact
 
         return fail(redact(" ".join(str(exc).split())), 2)
-    if args.json:
+    if args.command == "preview" and args.json:
         print(json.dumps({
             "schema": "factory-linear-split-preview/v1", "plan_comment_id": parked.plan_comment_id,
             "generation": parked.generation,
@@ -1184,6 +1215,40 @@ def _linear_split(argv: list[str]) -> int:
     else:
         print(render_private_preview(result), end="")
     return 4 if result.proposal is None else 0
+
+
+def _claim_split(
+    db: Path, ticket: TrackedTicket, issue_id: str, plan_comment_id: str, fingerprint: str, actor: str,
+) -> LinearSplitDecision | str:
+    with contextlib.closing(sqlite3.connect(db, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)) as connection:
+        outcome = claim_linear_split_decision(
+            connection, ticket, plan_comment_id=plan_comment_id, fingerprint=fingerprint, decided_by=actor,
+            decision_id=f"cli:{uuid.uuid4().hex}", now=time.time(),
+        )
+        if outcome not in ("claimed", "partial"):
+            return outcome
+        decided_by, decision_id, created_at = connection.execute(
+            """
+            SELECT decided_by, decision_id, created_at FROM linear_split_decisions
+            WHERE repo = ? AND ticket_id = ? AND plan_comment_id = ?
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, plan_comment_id),
+        ).fetchone()
+    decided_at = datetime.fromtimestamp(created_at, timezone.utc).isoformat()
+    return LinearSplitDecision(issue_id, plan_comment_id, fingerprint, decided_by, decision_id, decided_at)
+
+
+class _PlanBoundClient(LinearIntakeClient):
+    """Reads the plan from its own pull request on every recheck, which names only the comment."""
+
+    def __init__(self, client: LinearIntakeClient, plan_pr: str | None) -> None:
+        super().__init__(client.source, client.repo_for_project)
+        self._plan_pr = plan_pr
+
+    def linear_split_source(
+        self, issue_id: str, plan_comment_id: str, *, plan_pr: str | None = None,
+    ) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot]:
+        return super().linear_split_source(issue_id, plan_comment_id, plan_pr=plan_pr or self._plan_pr)
 
 
 @contextlib.contextmanager

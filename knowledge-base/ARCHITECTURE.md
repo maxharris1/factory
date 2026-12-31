@@ -124,6 +124,12 @@ The fingerprint covers `--child-state`, so an approval must name the same state.
 A ticket that is itself a split child gets no proposal
 ([preview tests](../tests/test_linear_split_handoff.py)).
 
+`linear-split accept --child-state STATE --fingerprint SHA256` is the separate consent.
+It repeats the preview's checks and live reads and refuses any other fingerprint
+without writing. Only then does it claim the decision and create the children in
+Linear, reading the source again before each write. The claimed plan stays parked
+([accept and resume tests](../tests/test_linear_split_handoff.py)).
+
 The [private Linear split receipt](../lib/max_actions.py) groups children and
 blocker relations by repository, parent issue, plan comment and fingerprint.
 The file retains verbatim branches. Use `LinearSplitReceipt.render()` for
