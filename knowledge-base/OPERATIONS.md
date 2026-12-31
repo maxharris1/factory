@@ -1341,8 +1341,9 @@ trusted ref before intake. See [regressions](../tests/test_draft_ci.py).
 
 GitHub starts no `pull_request` CI on a head that conflicts with its base. When such
 a head has no runnable CI, even if an optional check such as Bugbot reported, a waiting
-build or fix handoff gets one merge-only repair per head. Two consecutive repairs that
-leave the PR conflicting stop the ticket as `base-update-failed-2`. That stop, or a
+build or fix handoff gets one merge-only repair per head. Until that repair settles, the
+handoff starts no review or CI fix, even if CI or mergeability changes. Two consecutive
+repairs that leave the PR conflicting stop the ticket as `base-update-failed-2`. That stop, or a
 conflicting handoff that cannot be repaired automatically, raises one `ci-stale` item
 after two hours. See [repairs](../tests/test_conflicting_ready.py) and
 [escalation](../tests/test_ci_stale.py).

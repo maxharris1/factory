@@ -167,7 +167,10 @@ class MergeQueueMixin:
         state_clause = "state = 'done'" if done_only else "state != 'cancelled'"
         rows = connection.execute(
             f"""
-            SELECT id, dedupe_key, action, head, source_comment_id, state, detail FROM jobs
+            SELECT id, dedupe_key, action, head, source_comment_id, state, detail,
+                   state IN ('queued', 'running')
+                   OR (state = 'failed' AND failure_handled = 0) AS open
+            FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
               AND action IN ('fix', 'update-from-main')
               AND {state_clause}
@@ -188,6 +191,12 @@ class MergeQueueMixin:
             if _merge_only(loaded):
                 return candidate
         return None
+
+    def _conflict_repair_open(self, ticket: TrackedTicket, head: str) -> bool:
+        """A repair is replacing head, or failed and T6 has yet to settle it."""
+        with self._connect() as connection:
+            repair = self._existing_conflict_repair(connection, ticket, head)
+        return repair is not None and bool(repair["open"])
 
     def _consecutive_base_updates(
         self,

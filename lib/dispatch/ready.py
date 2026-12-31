@@ -436,6 +436,8 @@ class ReadyMixin:
                 wait_outcome="approved-ci-pending" if covering is not None else "ci-pending",
             )
             return outcome == "stuck-base-update-failed-2", outcome
+        if self._conflict_repair_open(ticket, head):
+            return False, "ci-pending-base-update"
         proof_rows: tuple[CheckRow, ...] | None = None
         if gate_red is None and covering is None:
             proved = self._main_fix_proof(ticket, head, result)

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from lib.dispatch.constants import CI_SILENT_SECONDS, CI_STALE_SECONDS
-from lib.dispatch.types import CheckRow, CIResult, RetryableStateError
+from lib.dispatch.types import CheckRow, CIResult, FailedCheck, RetryableStateError
 from lib.dispatcher import BASE_UPDATE_GRACE_SECONDS
 from lib.device_pool import DevicePool
 from lib.factory_md import HoldConfig
@@ -655,6 +655,7 @@ def test_same_head_dirty_ready_after_finished_repair_raises_dedupe_dropped(
 BUGBOT = CheckRow("Cursor Bugbot", "completed", "neutral")
 BUGBOT_ONLY = CIResult("pending", checks=(BUGBOT,))
 NON_GATING_ONLY = CIResult("pending", checks=(CheckRow("nightly", "completed", "failure", gates=False),))
+LINT_ONLY = CIResult("pending", checks=(CheckRow("lint", "completed", "success"),))
 REQUIRED = ("test (*)",)
 
 
@@ -698,7 +699,7 @@ def _ci_wait(board: Board) -> list[tuple[str, str]]:
         (BUGBOT_ONLY, ()),
         (BUGBOT_ONLY, REQUIRED),
         (NON_GATING_ONLY, ()),
-        (CIResult("pending", checks=(CheckRow("lint", "completed", "success"),)), REQUIRED),
+        (LINT_ONLY, REQUIRED),
     ],
     ids=["bugbot", "bugbot-required-missing", "gates-false", "required-missing"],
 )
@@ -799,3 +800,89 @@ def test_bugbot_only_repairs_stop_at_the_limit_and_stay_flagged(tmp_path: Path) 
     [(reason, detail)] = needs_attention(board)
     assert reason == "ci-stale"
     assert detail.startswith(f"CI base-update-failed-2 on {sha(3)[:12]}")
+
+
+CODE_RED = CIResult(
+    "failure",
+    log="test (1) failed",
+    failed=(FailedCheck("test (1)", cause="code"),),
+    checks=(CheckRow("lint", "completed", "success"), CheckRow("test (1)", "completed", "failure")),
+)
+
+
+@pytest.mark.parametrize(
+    ("state", "start_before_ci"), [("building", False), ("building", True), ("fixing", True)]
+)
+@pytest.mark.parametrize("repair", ["queued", "running", "link-dropped"])
+@pytest.mark.parametrize(
+    ("result", "mergeable_state"),
+    [
+        (CODE_RED, "dirty"),
+        (CIResult("success"), "clean"),
+        (LINT_ONLY, "unknown"),
+        (CIResult("pending", pending=("test (1)",)), "dirty"),
+    ],
+    ids=["red", "green", "unknown", "ci-started"],
+)
+def test_a_ready_waits_for_its_repair_whatever_ci_and_mergeability_read(
+    tmp_path: Path,
+    state: str,
+    start_before_ci: bool,
+    repair: str,
+    result: CIResult,
+    mergeable_state: str,
+) -> None:
+    board, pr, ready = _draft_waiting(tmp_path, state, LINT_ONLY, required=REQUIRED)
+    pr.conflict()
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+    [job] = _merge_only_jobs(board)
+    before = [row["id"] for row in board.jobs(number="42")]
+    board.factory = replace(board.factory, start_before_ci=start_before_ci)
+    if repair == "running":
+        board.claim("claude")
+    elif repair == "link-dropped":
+        config, findings = load_machines_yml(box_machines(tmp_path))
+        assert config is not None, findings
+        DevicePool(board.queue, config)
+        board.fail("claude")
+        with board.queue.connect() as connection:
+            record_job_event(connection, job["id"], LINK_DROP, "ssh link dropped", board.now[0])
+            connection.commit()
+
+    pr.ci[pr.head] = result
+    pr.mergeable_state = mergeable_state
+    for _ in range(2):
+        board.poll()
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert [row["id"] for row in board.jobs(number="42")] == before
+    assert board.outcome(ready) is None
+    assert board.state("42")["workflow_state"] == state
+
+
+@pytest.mark.parametrize(
+    ("result", "action", "outcome"),
+    [(CODE_RED, "fix", "queued-ci-fix"), (CIResult("success"), "review", "queued-review")],
+    ids=["red", "green"],
+)
+def test_a_ready_is_routed_once_its_repair_ends_on_the_same_head(
+    tmp_path: Path, result: CIResult, action: str, outcome: str
+) -> None:
+    board, pr, ready = _draft_waiting(tmp_path, "building", LINT_ONLY, required=REQUIRED)
+    pr.conflict()
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+    repair = board.claim("claude")
+    pr.ci[pr.head] = result
+    pr.mergeable, pr.mergeable_state = True, "clean"
+    board.poll()
+    assert [row["id"] for row in _active_harness_jobs(board)] == [repair.id]
+
+    board.queue.finish(repair.id, owner="claude", handoff_comment_id=ready)
+    board.poll()
+    board.poll()
+
+    assert board.outcome(ready) == outcome
+    assert [row["action"] for row in _active_harness_jobs(board)] == [action]
