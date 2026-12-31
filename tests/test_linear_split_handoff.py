@@ -22,6 +22,7 @@ from lib.intake_live import (
     LINEAR_BLOCKS_QUERY,
     LINEAR_ISSUE_CREATE_MUTATION,
     LINEAR_ISSUE_RELATION_CREATE_MUTATION,
+    LINEAR_RELATIONS_PAGE,
     LINEAR_RELATIONS_QUERY,
     LINEAR_SPLIT_ISSUE_QUERY,
     LINEAR_SPLIT_SOURCE_QUERY,
@@ -191,6 +192,11 @@ class PreviewDesk:
                 else:
                     self.store.source_reply = desk.reply
                     reply = self.store._linear_request(document)
+                if query == LINEAR_BLOCKS_QUERY:
+                    blocks = reply["data"]["issue"]["inverseRelations"]
+                    end = int(document["variables"]["after"] or 0) + LINEAR_RELATIONS_PAGE
+                    more = len(blocks["nodes"]) > end
+                    blocks.update(_page(*blocks["nodes"][end - LINEAR_RELATIONS_PAGE:end], more=more, cursor=str(end)))
                 return HTTPResult(desk.status, json.dumps(reply))
 
             def factory_context(self, project) -> FactoryContext:
@@ -220,6 +226,10 @@ class PreviewDesk:
                 connection, "owner/repo", ticket, slug="alice", state=state, source="feeder", now=1.0,
                 ticket_id=ticket, pr_number="42", linear_id=ISSUE_ID,
             )
+
+    def page_relations(self, pages: int) -> None:
+        self.relation_pages = pages
+        self.reply["issue"]["inverseRelations"]["pageInfo"] = {"hasNextPage": pages > 0, "endCursor": "1"}
 
     def database(self, statement: str, *values: object) -> None:
         with self.flow.queue.connect() as connection:
@@ -521,7 +531,7 @@ def assert_paced(events: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("parts", "blockers", "pages"), [(2, 0, 0), (3, 0, 0), (2, 13, 0), (3, 45, 0), (3, 0, 8), (2, 3, 12)],
+    ("parts", "blockers", "pages"), [(2, 0, 0), (3, 0, 0), (2, 13, 0), (3, 45, 0), (3, 0, 8), (2, 3, 12), (2, 0, 16), (2, 102, 15)],
 )
 def test_accept_finishes_a_split_larger_than_one_budget_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, parts: int, blockers: int, pages: int,
@@ -530,8 +540,7 @@ def test_accept_finishes_a_split_larger_than_one_budget_window(
     keys = [f"OPS-{number}" for number in range(1, blockers + 1)]
     desk.reply["issue"]["inverseRelations"] = _page(*map(_relation, keys))
     planned = desk.expected("Todo", "unstarted").proposal.blocker_edges
-    desk.relation_pages = pages
-    desk.reply["issue"]["inverseRelations"]["pageInfo"] = {"hasNextPage": pages > 0, "endCursor": "1"}
+    desk.page_relations(pages)
     fingerprint = desk.previewed(capsys)
     desk.events.clear()
 
@@ -544,6 +553,61 @@ def test_accept_finishes_a_split_larger_than_one_budget_window(
         assert "wait" not in desk.events
     else:
         assert_paced(desk.events)
+
+
+@pytest.mark.parametrize("home", ["github", "linear"])
+@pytest.mark.parametrize(("blockers", "pages"), [(0, 17), (102, 16)])
+def test_a_split_whose_write_cannot_fit_one_budget_window_gets_no_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, home: str, blockers: int, pages: int,
+) -> None:
+    desk = PreviewDesk(tmp_path, monkeypatch, home)
+    desk.reply["issue"]["inverseRelations"] = _page(*(_relation(f"OPS-{n}") for n in range(1, blockers + 1)))
+    fingerprint = desk.previewed(capsys)
+    desk.page_relations(pages)
+    before = desk.stored()
+
+    for flags in ([], ["--child-state", "Todo"]):
+        assert desk.run(*flags) == 4
+        out = capsys.readouterr().out
+        assert "split-exceeds-linear-budget" in out
+        assert "Fingerprint" not in out
+    assert desk.accept(fingerprint) == 4
+
+    assert "split-exceeds-linear-budget" in capsys.readouterr().out
+    assert desk.stored() == before
+    assert (desk.creates(), desk.issues, desk.relations, decisions(desk.flow)) == (0, [], [], [])
+    assert "wait" not in desk.events
+    if home == "linear":
+        assert desk.resume(GO.format(state="building"), MAX) == "resumed-build"
+
+
+def test_a_source_too_large_to_read_in_one_budget_window_is_refused(desk: PreviewDesk, capsys) -> None:
+    fingerprint = desk.previewed(capsys)
+    desk.page_relations(19)
+    before = desk.stored()
+
+    assert desk.run("--child-state", "Todo") == 2
+    assert desk.accept(fingerprint) == 2
+
+    assert "Fingerprint" not in capsys.readouterr().out
+    assert desk.stored() == before
+    assert (desk.creates(), decisions(desk.flow)) == (0, [])
+
+
+def test_accept_refuses_a_write_the_grown_source_left_no_budget_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    desk = PreviewDesk(tmp_path, monkeypatch, "github")
+    desk.page_relations(13)
+    fingerprint = desk.previewed(capsys)
+    desk.on_sleep = lambda: desk.page_relations(17)
+
+    assert desk.accept(fingerprint) == 7
+
+    err = capsys.readouterr().err
+    assert "write-refused" in err
+    assert "write-unconfirmed" not in err
+    assert (desk.creates(), desk.issues) == (0, [])
 
 
 def test_accept_rechecks_the_plan_after_a_budget_wait(

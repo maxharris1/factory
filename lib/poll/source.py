@@ -863,6 +863,11 @@ class LivePollSource:
         self._linear_complexity = 0
         self._linear_discovery_spent = 0
 
+    def linear_window_requests(self) -> int:
+        """How many issue-sized requests an unused budget window has room for."""
+        requests, complexity = self._linear_window_limits()
+        return min(requests, complexity // LINEAR_ISSUE_COMPLEXITY)
+
     def wait_for_linear(self, requests: int = 1) -> bool:
         """For a command outside the poll cycle: unless the budget window has room for this many more
         requests, sleep a whole window out and open the next. True when it slept, so what was read
@@ -2311,6 +2316,14 @@ class LivePollSource:
             raise PollSourceError("Linear returned a GraphQL error")
         return parsed
 
+    def _linear_window_limits(self) -> tuple[int, int]:
+        """The requests and the complexity one budget window allows."""
+        interval = self._linear_window_seconds
+        return (
+            int(LINEAR_REQUESTS_PER_HOUR * LINEAR_SHARE) * interval // 3600,
+            int(LINEAR_COMPLEXITY_PER_HOUR * LINEAR_SHARE) * interval // 3600,
+        )
+
     def _linear_request_available(
         self,
         query: object,
@@ -2319,13 +2332,7 @@ class LivePollSource:
     ) -> bool:
         if self._linear_backoff_active():
             return False
-        interval = self._linear_window_seconds
-        request_limit = int(
-            LINEAR_REQUESTS_PER_HOUR * LINEAR_SHARE
-        ) * interval // 3600
-        complexity_limit = int(
-            LINEAR_COMPLEXITY_PER_HOUR * LINEAR_SHARE
-        ) * interval // 3600
+        request_limit, complexity_limit = self._linear_window_limits()
         complexity = _linear_request_complexity(query)
         floor_left = max(
             0,

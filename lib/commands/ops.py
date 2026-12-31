@@ -20,6 +20,7 @@ import stat
 import sys
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import MISSING, asdict, fields, is_dataclass, replace
 from datetime import datetime, timezone
@@ -64,13 +65,20 @@ from lib.factory_md import FactoryConfig, FactoryContext, min_version_fault, par
 from lib.feeder.gates import gate_lines
 from lib.feeder.template import IntakeIssue
 from lib.feeder_gates import Ref, RefStatus
-from lib.intake_live import LinearIntakeClient, LinearWriteRefused, LinearWriteUnconfirmed
+from lib.intake_live import (
+    LINEAR_RELATIONS_PAGE,
+    LINEAR_SPLIT_CHILDREN_PAGE,
+    LinearIntakeClient,
+    LinearWriteRefused,
+    LinearWriteUnconfirmed,
+)
 from lib.linear_split import (
     LINEAR_ISSUE_ID_QUERY,
     LinearIssueSnapshot,
     LinearPlanSnapshot,
     LinearSplitDecision,
     LinearSplitPreviewResult,
+    LinearSplitProposal,
     LinearSplitTarget,
     SplitDefect,
     create_linear_split_children,
@@ -1186,10 +1194,12 @@ def _linear_split(argv: list[str]) -> int:
             if on_github and linked_pr is None:
                 return fail(f"{args.ticket} has no linked pull request to read its plan from", 2)
             plan_pr = linked_pr if on_github else None
-            source, plan, target = _linear_split_inputs(
+            source, plan, target, source_reads = _linear_split_inputs(
                 client, factory, project, args.ticket, parked.plan_comment_id, plan_pr, args.child_state,
             )
-            result = _linear_split_result(source, plan, target)
+            result = _linear_split_result(
+                source, plan, target, source_reads, client.source.linear_window_requests(),
+            )
             if args.command == "accept" and result.proposal is not None:
                 if result.proposal.fingerprint != args.fingerprint:
                     return fail("fingerprint-mismatch: the live split is not the one named; preview it again", 5)
@@ -1200,9 +1210,11 @@ def _linear_split(argv: list[str]) -> int:
                 decision = _claim_split(db, ticket, source.issue_id, parked.plan_comment_id, args.fingerprint, args.actor)
                 if isinstance(decision, str):
                     return fail(f"{decision}: nothing was created", 3 if decision == "not-parked" else 6)
+                writer = _SplitWriter(
+                    client, plan_pr, project.repo, args.ticket, _requests_per_write(result.proposal, source_reads),
+                )
                 created = create_linear_split_children(
-                    result.proposal, decision, client=_SplitWriter(client, plan_pr, project.repo, args.ticket),
-                    target=target, approvals=approvals, activate=True,
+                    result.proposal, decision, client=writer, target=target, approvals=approvals, activate=True,
                 )
                 for child in created.children:
                     print(f"{child.part_id} {child.identifier} {'adopted' if child.adopted else 'created'}")
@@ -1252,16 +1264,18 @@ class _SplitWriter(LinearIntakeClient):
     """Creates the children of one parent, for as many Linear budget windows as that takes.
 
     Every write is checked as the parent's by the write gate. A read may wait for the next window; a
-    write never does, and is refused when a wait came after the source recheck that allowed it."""
+    write never does, and is refused unsent when a wait came after the source recheck that allowed it
+    or the window has no room left."""
 
-    def __init__(self, client: LinearIntakeClient, plan_pr: str | None, repo: str, ticket: str) -> None:
+    def __init__(
+        self, client: LinearIntakeClient, plan_pr: str | None, repo: str, ticket: str, requests_per_write: int,
+    ) -> None:
         super().__init__(client.source, client.repo_for_project)
         self._plan_pr = plan_pr
         self._parent = (repo, ticket)
         self._rechecked = False
-        # The preview's reads were the issue's id, its source and its team. A recheck, the reads after it and
-        # the write take one request more, and one is spare for a second page of children or blockers.
-        self._recheck_and_write = client.source._linear_requests + 2
+        # One is spare, where a window has it, for a page the source or a child gains meanwhile.
+        self._recheck_and_write = min(requests_per_write + 1, client.source.linear_window_requests())
 
     def _wait(self, requests: int) -> None:
         if self.source.wait_for_linear(requests):
@@ -1274,7 +1288,7 @@ class _SplitWriter(LinearIntakeClient):
     def _mutate(
         self, name: str, query: str, variables: dict[str, object],
     ) -> dict[str, Any] | LinearWriteUnconfirmed | LinearWriteRefused:
-        if not self._rechecked:
+        if not self._rechecked or not self.source._linear_request_available(query):
             return LinearWriteRefused(name, "the Linear budget ran out after the source was reread; accept again")
         # ours: a blocker is a child just created or an outside issue, which no owned row names.
         with self.source.write_scope(*self._parent, ours=True):
@@ -1308,23 +1322,48 @@ def _linear_split_reader(
 def _linear_split_inputs(
     client: LinearIntakeClient, factory: FactoryConfig, project: Project, ticket: str, plan_comment_id: str,
     plan_pr: str | None, child_state: str | None,
-) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot, LinearSplitTarget]:
+) -> tuple[LinearIssueSnapshot, LinearPlanSnapshot, LinearSplitTarget, int]:
+    """The live source, plan and target, and how many Linear requests the source took."""
     issue = client._request(LINEAR_ISSUE_ID_QUERY, {"issue": ticket}).get("issue")
     if not isinstance(issue, dict):
         raise ValueError(f"Linear did not return issue {ticket}")
+    before = client.source._linear_requests
     source, plan = client.linear_split_source(str(issue.get("id")), plan_comment_id, plan_pr=plan_pr)
+    source_reads = client.source._linear_requests - before
     if source.identifier != ticket:
         raise ValueError(f"Linear returned {source.identifier}, not {ticket}")
     child_state_type = None
     if child_state is not None:
         _, child_state_type = client.linear_team_scope(source.team_id).state(child_state)
-    return source, plan, LinearSplitTarget(factory, project, child_state, child_state_type)
+    return source, plan, LinearSplitTarget(factory, project, child_state, child_state_type), source_reads
+
+
+def _requests_per_write(proposal: LinearSplitProposal, source_reads: int) -> int:
+    """The most Linear requests one write needs in a single budget window: the source recheck, the reads after it
+    and the write. A child write reads the team and the children, a relation write the blockers its child has."""
+    def pages(items: int, size: int) -> int:
+        return max(1, math.ceil(items / size))
+
+    blockers = Counter(edge.blocked_part_id for edge in proposal.blocker_edges)
+    child_reads = 1 + pages(len(proposal.children) - 1, LINEAR_SPLIT_CHILDREN_PAGE)
+    blocker_reads = pages(max(blockers.values(), default=0) - 1, LINEAR_RELATIONS_PAGE)
+    return source_reads + max(child_reads, blocker_reads) + 1
 
 
 def _linear_split_result(
-    source: LinearIssueSnapshot, plan: LinearPlanSnapshot, target: LinearSplitTarget,
+    source: LinearIssueSnapshot, plan: LinearPlanSnapshot, target: LinearSplitTarget, source_reads: int,
+    window_requests: int,
 ) -> LinearSplitPreviewResult:
     result = preview_linear_split(source, plan, target)
+    if result.proposal is not None:
+        needed = _requests_per_write(result.proposal, source_reads)
+        if needed > window_requests:
+            result = replace(result, ok=False, proposal=None, defects=(SplitDefect(
+                "split-exceeds-linear-budget",
+                f"one write needs {needed} Linear requests with its source recheck, and a budget window allows "
+                f"{window_requests}; remove relations from {source.identifier}",
+                field="blocked_by",
+            ),))
     if not any(find_child_markers(source.description)):
         return result
     nested = SplitDefect(

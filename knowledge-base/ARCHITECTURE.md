@@ -132,7 +132,9 @@ Linear, reading the source again before each write. The claimed plan stays parke
 In a shared repo, a ticket that is not this Factory's is refused before the claim, and
 the [write gate](../lib/write_gate.py) checks its ownership again at every write. A split
 that needs more Linear requests than one budget window allows waits for the next window
-and rereads the source before it writes again.
+and rereads the source before it writes again. One write and the source reread before it
+must fit a single window. When they cannot, because the source has too many relations,
+preview and accept report `split-exceeds-linear-budget`, with no fingerprint and no claim.
 
 The [private Linear split receipt](../lib/max_actions.py) groups children and
 blocker relations by repository, parent issue, plan comment and fingerprint.
