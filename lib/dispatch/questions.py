@@ -718,6 +718,8 @@ class QuestionsMixin:
             refused = self.plan.size_approval_refused(connection, ticket, comment.id)
         if refused:
             return True, SIZE_APPROVAL_STALE
+        if paused is not None and paused["workflow_state"] == "abandoned":
+            return True, "ticket-abandoned"
         if (
             paused is not None
             and resumed is not None
@@ -779,6 +781,9 @@ class QuestionsMixin:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
+            if current is not None and current["workflow_state"] == "abandoned":
+                connection.commit()
+                return True, "ticket-abandoned"
             if (
                 current is None
                 or current["workflow_state"] != "waiting-max"
