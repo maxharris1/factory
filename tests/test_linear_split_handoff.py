@@ -135,14 +135,16 @@ class LinkedFlow(SplitFlow):
 class PreviewDesk:
     def __init__(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: str, body: str = SOURCE_BODY, text: str = PLAN,
+        *, plan_id: str | None = None,
     ) -> None:
-        self.home, self.plan_id, self.text = home, PLAN_IDS[home], text
+        self.home, self.plan_id, self.text = home, plan_id or PLAN_IDS[home], text
         self.flow = LinkedFlow(tmp_path, tickets="linear")
         assert self.flow.plan(self.plan_id, "ac=met", text) == "waiting-max-size"
         self.db = self.flow.queue.path
         self.rename("42", TICKET)
         self.orch = tmp_path / "orch.yml"
         self.orch.write_text(orch_yml(), encoding="utf-8")
+        self.receipt_dir = tmp_path / "receipts"
         self.reply = _changed(SOURCE_REPLY, "issue.description", body)
         self.reply["issue"]["inverseRelations"] = _page()
         self.reply["comment"].update(id=self.plan_id, body=plan_header("ac=met") + text)
@@ -160,6 +162,8 @@ class PreviewDesk:
         self.events: list[str] = []  # each Linear query sent, and "wait" for each sleep
         self.on_sleep: Callable[[], None] = lambda: None
         self.on_request: Callable[[str], None] = lambda query: None
+        self.on_after_request: Callable[[str], None] = lambda query: None
+        self.branch_override: dict[str, str] = {}
         self.sources: list[LivePollSource] = []
         self.issues: list[dict] = []
         self.relations: list[list[str]] = []
@@ -202,11 +206,16 @@ class PreviewDesk:
                 else:
                     self.store.source_reply = desk.reply
                     reply = self.store._linear_request(document)
+                    if query == LINEAR_ISSUE_CREATE_MUTATION:
+                        created_issue = reply["data"]["issueCreate"]["issue"]
+                        if created_issue["identifier"] in desk.branch_override:
+                            created_issue["gitBranchName"] = desk.branch_override[created_issue["identifier"]]
                 if query == LINEAR_BLOCKS_QUERY:
                     blocks = reply["data"]["issue"]["inverseRelations"]
                     end = int(document["variables"]["after"] or 0) + LINEAR_RELATIONS_PAGE
                     more = len(blocks["nodes"]) > end
                     blocks.update(_page(*blocks["nodes"][end - LINEAR_RELATIONS_PAGE:end], more=more, cursor=str(end)))
+                desk.on_after_request(query)
                 return HTTPResult(desk.status, json.dumps(reply))
 
             def factory_context(self, project) -> FactoryContext:
@@ -252,8 +261,20 @@ class PreviewDesk:
             "--orch", str(self.orch), "--db", str(self.db), *flags,
         ])
 
-    def accept(self, fingerprint: str, state: str = "Todo", *, actor: str = "linear:owner") -> int:
-        return self.run("--child-state", state, "--fingerprint", fingerprint, command="accept", actor=actor)
+    def accept(
+        self, fingerprint: str, state: str = "Todo", *, actor: str = "linear:owner", receipt_dir: Path | None = None,
+    ) -> int:
+        return self.run(
+            "--child-state", state, "--fingerprint", fingerprint,
+            "--receipt-dir", str(receipt_dir or self.receipt_dir), command="accept", actor=actor,
+        )
+
+    def receipt(self, fingerprint: str, receipt_dir: Path | None = None) -> actions.LinearSplitReceipt | None:
+        key = actions.LinearSplitReceipt(
+            repo="Owner/Repo", parent_ticket_id=TICKET, plan_comment_id=self.plan_id,
+            fingerprint=fingerprint, decision_id="lookup", actor="lookup",
+        ).receipt_key
+        return actions.LinearSplitReceiptStore(receipt_dir or self.receipt_dir).read(key)
 
     def mutations(self) -> list[str]:
         return [q for q in self.events if q in (LINEAR_ISSUE_CREATE_MUTATION, LINEAR_ISSUE_RELATION_CREATE_MUTATION)]
@@ -274,7 +295,10 @@ class PreviewDesk:
         self.on_request = lambda query: None
         out, err = capsys.readouterr()
         assert "write-unconfirmed" in err
-        assert out == "part-1 AUT-11 created\n"
+        stored = self.receipt(fingerprint)
+        assert stored is not None
+        assert out == stored.render()
+        assert [(c.part_id, c.issue_key, c.status) for c in stored.children] == [("part-1", "AUT-11", "created")]
         assert self.events[-1] == LINEAR_SPLIT_CHILDREN_QUERY
         assert self.mutations() == [LINEAR_ISSUE_CREATE_MUTATION] * 2
         assert (len(self.issues), self.relations) == (1, [])
@@ -430,7 +454,10 @@ def test_preview_needs_only_the_linear_approver_list(desk: PreviewDesk, capsys, 
 def test_preview_refuses_unauthorized_actor(
     desk: PreviewDesk, monkeypatch: pytest.MonkeyPatch, capsys, case: str, command: str,
 ) -> None:
-    flags = ["--child-state", "Todo", "--fingerprint", FINGERPRINT] if command == "accept" else []
+    flags = (
+        ["--child-state", "Todo", "--fingerprint", FINGERPRINT, "--receipt-dir", str(desk.receipt_dir)]
+        if command == "accept" else []
+    )
     actor = {"github-login": "alice", "unlisted": "linear:stranger"}.get(case, "linear:owner")
     if case == "removed":
         assert desk.run() == 0
@@ -473,15 +500,25 @@ def test_accept_requires_the_exact_previewed_fingerprint(desk: PreviewDesk, caps
         assert ("fingerprint-mismatch" in err) == (code == 5)
         assert bool(desk.sources) == (code == 5)
         assert (desk.creates(), decisions(desk.flow)) == (0, [])
-    for missing in (["--child-state", "Todo"], ["--fingerprint", fingerprint]):
+    for missing in (
+        ["--child-state", "Todo", "--receipt-dir", str(desk.receipt_dir)],
+        ["--fingerprint", fingerprint, "--receipt-dir", str(desk.receipt_dir)],
+        ["--child-state", "Todo", "--fingerprint", fingerprint],
+    ):
         assert desk.run(*missing, command="accept") == 2
     capsys.readouterr()
 
     assert desk.accept(fingerprint) == 0
 
-    assert capsys.readouterr().out == "part-1 AUT-11 created\npart-2 AUT-12 created\n"
+    stored_receipt = desk.receipt(fingerprint)
+    assert stored_receipt is not None and stored_receipt.stopped is None
+    assert capsys.readouterr().out == stored_receipt.render()
+    assert [(c.part_id, c.issue_key, c.status) for c in stored_receipt.children] == [
+        ("part-1", "AUT-11", "created"), ("part-2", "AUT-12", "created"),
+    ]
     [(stored, decision_id, state, _, _)] = decisions(desk.flow)
-    assert (stored, state) == (fingerprint, "claimed")
+    assert (stored, state) == (fingerprint, "done")
+    assert desk.state() == "abandoned"
     assert decision_id.startswith("cli:")
     with desk.flow.queue.connect() as connection:
         [(decided_by,)] = connection.execute("SELECT decided_by FROM linear_split_decisions")
@@ -610,7 +647,8 @@ def test_accept_rechecks_authority_after_pull_body(desk: PreviewDesk, capsys, re
         assert desk.accept(fingerprint, actor="linear:other") == 7
         out, err = capsys.readouterr()
         assert "untrusted-decision-author" in err
-        assert (out, desk.mutations()) == ("", [])
+        assert "stopped: untrusted-decision-author" in out and "child:" not in out
+        assert desk.mutations() == []
     else:
         status = desk.accept(fingerprint)
         assert (status, decisions(desk.flow), desk.mutations()) == (1, [], [])
@@ -684,6 +722,7 @@ def test_competing_decisions_refused_with_go(desk: PreviewDesk, capsys, monkeypa
     post(flow, "501", GO.format(state="building"), MAX, flow.now[0])
     both_read = Barrier(2, timeout=10)
     committed = Event()
+    go_done = Event()
 
     def ordered(name, decide):
         def compete(*args, **kwargs):
@@ -692,11 +731,19 @@ def test_competing_decisions_refused_with_go(desk: PreviewDesk, capsys, monkeypa
                 assert committed.wait(10)
             result = decide(*args, **kwargs)
             committed.set()
+            if name == "go":
+                go_done.set()
             return result
 
         return compete
 
+    def complete_after_go(*args, **kwargs):
+        if first == "accept":
+            assert go_done.wait(10)
+        return plan.complete_linear_split_decision(*args, **kwargs)
+
     monkeypatch.setattr(ops, "claim_linear_split_decision", ordered("accept", plan.claim_linear_split_decision))
+    monkeypatch.setattr(ops, "complete_linear_split_decision", complete_after_go)
     monkeypatch.setattr(flow.dispatcher, "_resume_paused", ordered("go", flow.dispatcher._resume_paused))
     ticket = replace(flow.snapshot(), ticket_id=TICKET)
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -712,9 +759,9 @@ def test_competing_decisions_refused_with_go(desk: PreviewDesk, capsys, monkeypa
         assert code == 3 and "not-parked" in capsys.readouterr().err
         assert (decisions(flow), desk.mutations()) == ([], [])
     else:
-        assert (outcome, desk.state(), builds) == (SIZE_APPROVAL_STALE, "waiting-max", 0)
+        assert (outcome, desk.state(), builds) == (SIZE_APPROVAL_STALE, "abandoned", 0)
         assert code == 0
-        assert [row[0] for row in decisions(flow)] == [fingerprint]
+        assert [(row[0], row[2]) for row in decisions(flow)] == [(fingerprint, "done")]
         assert desk.relations == [["child-11", "child-12"]]
 
 
@@ -722,22 +769,30 @@ def test_partial_creation_resumes_through_reconciler(desk: PreviewDesk, capsys) 
     fingerprint = desk.previewed(capsys)
     desk.interrupt_second_create(fingerprint, capsys)
     [(stored, decision_id, state, created_at, _)] = decisions(desk.flow)
-    assert (stored, state) == (fingerprint, "claimed")
+    assert (stored, state) == (fingerprint, "partial")
     desk.orch.write_text(orch_yml("owner", "other"), encoding="utf-8")
 
     assert desk.accept(fingerprint, actor="linear:other") == 0
-    assert capsys.readouterr().out == "part-1 AUT-11 adopted\npart-2 AUT-12 created\n"
+    completed_receipt = desk.receipt(fingerprint)
+    assert completed_receipt is not None and completed_receipt.stopped is None
+    assert capsys.readouterr().out == completed_receipt.render()
+    assert [(c.part_id, c.issue_key, c.status) for c in completed_receipt.children] == [
+        ("part-1", "AUT-11", "adopted"), ("part-2", "AUT-12", "created"),
+    ]
     assert desk.mutations() == [LINEAR_ISSUE_CREATE_MUTATION, LINEAR_ISSUE_RELATION_CREATE_MUTATION]
     assert desk.relations == [["child-11", "child-12"]]
-    assert [row[:4] for row in decisions(desk.flow)] == [(fingerprint, decision_id, "partial", created_at)]
+    assert [row[:4] for row in decisions(desk.flow)] == [(fingerprint, decision_id, "done", created_at)]
+    assert desk.state() == "abandoned"
     with desk.flow.queue.connect() as connection:
         [(decided_by,)] = connection.execute("SELECT decided_by FROM linear_split_decisions")
     assert decided_by == "linear:owner"
 
     desk.events.clear()
     assert desk.accept(fingerprint) == 0
-    assert capsys.readouterr().out == "part-1 AUT-11 adopted\npart-2 AUT-12 adopted\n"
-    assert (desk.mutations(), len(desk.issues), desk.relations) == ([], 2, [["child-11", "child-12"]])
+    assert capsys.readouterr().out == completed_receipt.render()
+    assert (desk.events, desk.mutations(), len(desk.issues), desk.relations) == (
+        [], [], 2, [["child-11", "child-12"]],
+    )
 
 
 @pytest.mark.parametrize(
@@ -768,10 +823,16 @@ def test_accept_claims_and_writes_nothing_for_a_ticket_that_is_not_ours(desk: Pr
 def test_accept_splits_a_shared_ticket_that_is_ours(desk: PreviewDesk, capsys, state: ownership.State) -> None:
     desk.share(state)
     desk.pull_body = ownership.marker_line("alice")
+    fingerprint = desk.previewed(capsys)
 
-    assert desk.accept(desk.previewed(capsys)) == 0
+    assert desk.accept(fingerprint) == 0
 
-    assert capsys.readouterr().out == "part-1 AUT-11 created\npart-2 AUT-12 created\n"
+    stored = desk.receipt(fingerprint)
+    assert stored is not None and stored.stopped is None
+    assert capsys.readouterr().out == stored.render()
+    assert [(c.part_id, c.issue_key, c.status) for c in stored.children] == [
+        ("part-1", "AUT-11", "created"), ("part-2", "AUT-12", "created"),
+    ]
     assert desk.relations == [["child-11", "child-12"]]
 
 
@@ -952,9 +1013,9 @@ def test_normal_resume_is_never_split_consent(
     else:
         assert desk.accept(fingerprint) == 0
         before = decisions(desk.flow)
-        assert [row[2] for row in before] == ["claimed"]
-        assert desk.resume(body, author) == SIZE_APPROVAL_STALE
-        assert desk.state() == "waiting-max"
+        assert [row[2] for row in before] == ["done"]
+        assert desk.resume(body, author) == "ticket-abandoned"
+        assert desk.state() == "abandoned"
         assert job_count(desk.flow.queue, "build") == 0
         assert decisions(desk.flow) == before
 
@@ -1532,3 +1593,203 @@ def test_split_receipt_validates_schema_and_rows(receipt):
     ):
         with pytest.raises(ValueError):
             actions.LinearSplitReceipt.from_dict(invalid)
+
+
+def test_receipt_lists_every_child_and_blocker_privately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    branch_secret = "lin_api_" + "A" * 24
+    plan_secret = "ghp_" + "B" * 36
+    seeded_plan_id = f"plan-{plan_secret}"
+    seeded_branch = f"Max/AUT-11-{branch_secret}"
+    happy_dir = tmp_path / "happy"
+    happy_dir.mkdir()
+    desk = PreviewDesk(happy_dir, monkeypatch, "linear", plan_id=seeded_plan_id)
+    desk.reply["issue"]["inverseRelations"] = _page(_relation("OPS-1"))
+    desk.branch_override["AUT-11"] = seeded_branch
+    fingerprint = desk.previewed(capsys)
+
+    receipt_dir = happy_dir / "private-receipts"
+    assert desk.run("--receipt-dir", str(receipt_dir), command="preview") == 2
+    assert desk.run("--child-state", "Todo", "--fingerprint", fingerprint, command="accept") == 2
+    assert decisions(desk.flow) == []
+    capsys.readouterr()
+
+    desk.events.clear()
+    assert desk.run(
+        "--child-state", "Todo", "--fingerprint", fingerprint, "--receipt-dir", str(receipt_dir), command="accept",
+    ) == 0
+    out, err = capsys.readouterr()
+    assert "stopped:" not in err and branch_secret not in err and plan_secret not in err
+    assert stat.S_IMODE(receipt_dir.stat().st_mode) & ~stat.S_ISGID == 0o700
+    store = actions.LinearSplitReceiptStore(receipt_dir)
+    key = actions.LinearSplitReceipt(
+        repo="Owner/Repo", parent_ticket_id=TICKET, plan_comment_id=seeded_plan_id,
+        fingerprint=fingerprint, decision_id="lookup", actor="lookup",
+    ).receipt_key
+    receipt_path = receipt_dir / f"split-{key}.json"
+    assert stat.S_IMODE(receipt_path.stat().st_mode) == 0o600
+    stored = store.read(key)
+    assert stored is not None
+    assert json.loads(receipt_path.read_bytes()) == stored.as_dict()
+    assert stored.stopped is None
+    assert stored.children == (
+        actions.LinearSplitChildReceipt("part-1", "AUT-11", seeded_branch, "created"),
+        actions.LinearSplitChildReceipt("part-2", "AUT-12", "Max/AUT-12-part-2", "created"),
+    )
+    assert stored.blockers == (
+        actions.LinearSplitBlockerReceipt("OPS-1", "part-1", "added", ("relation-1",)),
+        actions.LinearSplitBlockerReceipt("part-1", "part-2", "added", ("relation-2",)),
+        actions.LinearSplitBlockerReceipt("OPS-1", "part-2", "added", ("relation-3",)),
+    )
+    assert out == stored.render()
+    assert branch_secret not in out and plan_secret not in out
+    assert "[redacted" in out
+    assert [(row[0], row[2]) for row in decisions(desk.flow)] == [(fingerprint, "done")]
+    assert desk.state() == "abandoned"
+
+    desk.events.clear()
+    assert desk.run(
+        "--child-state", "Todo", "--fingerprint", fingerprint, "--receipt-dir", str(receipt_dir), command="accept",
+    ) == 0
+    replay_out, replay_err = capsys.readouterr()
+    assert (replay_out, replay_err, desk.events, desk.mutations()) == (out, "", [], [])
+
+    empty_dir = happy_dir / "other-receipts"
+    empty_dir.mkdir(mode=0o700)
+    assert desk.run(
+        "--child-state", "Todo", "--fingerprint", fingerprint, "--receipt-dir", str(empty_dir), command="accept",
+    ) == 2
+    assert "receipt-dir:" in capsys.readouterr().err
+    assert desk.mutations() == []
+
+    assert desk.run(
+        "--child-state", "Todo", "--fingerprint", OTHER, "--receipt-dir", str(receipt_dir), command="accept",
+    ) == 6
+    assert "competing-decision: nothing was created" in capsys.readouterr().err
+    assert desk.mutations() == []
+
+    loose_case = tmp_path / "loose-case"
+    loose_case.mkdir()
+    loose_desk = PreviewDesk(loose_case, monkeypatch, "github")
+    loose_fp = loose_desk.previewed(capsys)
+    loose_dir = loose_case / "loose"
+    loose_dir.mkdir(mode=0o755)
+    loose_dir.chmod(0o755)
+    loose_desk.events.clear()
+    assert loose_desk.run(
+        "--child-state", "Todo", "--fingerprint", loose_fp, "--receipt-dir", str(loose_dir), command="accept",
+    ) == 2
+    assert "receipt-dir:" in capsys.readouterr().err
+    assert (decisions(loose_desk.flow), loose_desk.mutations(), loose_desk.state()) == ([], [], "waiting-max")
+
+    missing_case = tmp_path / "missing-case"
+    missing_case.mkdir()
+    missing_desk = PreviewDesk(missing_case, monkeypatch, "github")
+    missing_fp = missing_desk.previewed(capsys)
+    missing_receipts = missing_case / "receipts"
+
+    def drop_after_create(query: str) -> None:
+        if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+            missing_desk.relations.clear()
+
+    missing_desk.on_after_request = drop_after_create
+    assert missing_desk.run(
+        "--child-state", "Todo", "--fingerprint", missing_fp, "--receipt-dir", str(missing_receipts), command="accept",
+    ) == 7
+    missing_out, missing_err = capsys.readouterr()
+    missing_desk.on_after_request = lambda query: None
+    missing_store = actions.LinearSplitReceiptStore(missing_receipts)
+    missing_key = actions.LinearSplitReceipt(
+        repo="Owner/Repo", parent_ticket_id=TICKET, plan_comment_id=missing_desk.plan_id,
+        fingerprint=missing_fp, decision_id="lookup", actor="lookup",
+    ).receipt_key
+    missing_receipt = missing_store.read(missing_key)
+    assert missing_receipt is not None
+    assert missing_receipt.blockers == (actions.LinearSplitBlockerReceipt("part-1", "part-2", "missing"),)
+    assert missing_receipt.stopped is not None and "blocker-missing" in missing_receipt.stopped
+    assert missing_out == missing_receipt.render()
+    assert "blocker-missing" in missing_err
+    assert [(row[0], row[2]) for row in decisions(missing_desk.flow)] == [(missing_fp, "partial")]
+    assert missing_desk.state() == "waiting-max"
+
+    missing_desk.relations.append(["child-11", "child-12"])
+    assert missing_desk.run(
+        "--child-state", "Todo", "--fingerprint", missing_fp, "--receipt-dir", str(missing_receipts), command="accept",
+    ) == 0
+    resumed_out, resumed_err = capsys.readouterr()
+    resumed_receipt = missing_store.read(missing_key)
+    assert resumed_receipt is not None and resumed_receipt.stopped is None
+    assert resumed_receipt.blockers == (actions.LinearSplitBlockerReceipt("part-1", "part-2", "present"),)
+    assert [child.status for child in resumed_receipt.children] == ["adopted", "adopted"]
+    assert (resumed_out, resumed_err) == (resumed_receipt.render(), "")
+    assert [(row[0], row[2]) for row in decisions(missing_desk.flow)] == [(missing_fp, "done")]
+    assert missing_desk.state() == "abandoned"
+
+    for drift_kind, new_body, expected_gate in (
+        ("fingerprint", SOURCE_BODY.replace("Goal\nG", "Goal\nEdited"), "fingerprint-mismatch"),
+        ("coverage", SOURCE_BODY + "- Extra (req: o3) proof: unit\n", "coverage-gap"),
+    ):
+        drift_case = tmp_path / f"drift-{drift_kind}"
+        drift_case.mkdir()
+        drift_desk = PreviewDesk(drift_case, monkeypatch, "github")
+        drift_fp = drift_desk.previewed(capsys)
+        drift_receipts = drift_case / "receipts"
+
+        def edit_after_last_write(query: str, target_body: str = new_body, target_desk: PreviewDesk = drift_desk) -> None:
+            if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION:
+                target_desk.reply = _changed(target_desk.reply, "issue.description", target_body)
+
+        drift_desk.on_after_request = edit_after_last_write
+        assert drift_desk.run(
+            "--child-state", "Todo", "--fingerprint", drift_fp, "--receipt-dir", str(drift_receipts), command="accept",
+        ) == 7
+        drift_out, drift_err = capsys.readouterr()
+        drift_store = actions.LinearSplitReceiptStore(drift_receipts)
+        drift_key = actions.LinearSplitReceipt(
+            repo="Owner/Repo", parent_ticket_id=TICKET, plan_comment_id=drift_desk.plan_id,
+            fingerprint=drift_fp, decision_id="lookup", actor="lookup",
+        ).receipt_key
+        drift_receipt = drift_store.read(drift_key)
+        assert drift_receipt is not None
+        assert drift_receipt.stopped is not None and expected_gate in drift_receipt.stopped
+        assert drift_receipt.blockers == (
+            actions.LinearSplitBlockerReceipt("part-1", "part-2", "added", ("relation-1",)),
+        )
+        assert drift_out == drift_receipt.render()
+        assert expected_gate in drift_err
+        assert [(row[0], row[2]) for row in decisions(drift_desk.flow)] == [(drift_fp, "partial")]
+        assert drift_desk.state() == "waiting-max"
+
+    refused_case = tmp_path / "refused-case"
+    refused_case.mkdir()
+    refused_desk = PreviewDesk(refused_case, monkeypatch, "github")
+    refused_fp = refused_desk.previewed(capsys)
+    refused_receipts = refused_case / "receipts"
+    enqueued = False
+
+    def enqueue_late_work(query: str) -> None:
+        nonlocal enqueued
+        if query == LINEAR_ISSUE_RELATION_CREATE_MUTATION and not enqueued:
+            enqueued = True
+            refused_desk.flow.queue.enqueue(
+                JobRequest("Owner/Repo", TICKET, "qa", "qa", "200", 600), dedupe_key="late-qa",
+            )
+
+    refused_desk.on_after_request = enqueue_late_work
+    assert refused_desk.run(
+        "--child-state", "Todo", "--fingerprint", refused_fp, "--receipt-dir", str(refused_receipts), command="accept",
+    ) == 7
+    refused_out, refused_err = capsys.readouterr()
+    refused_store = actions.LinearSplitReceiptStore(refused_receipts)
+    refused_key = actions.LinearSplitReceipt(
+        repo="Owner/Repo", parent_ticket_id=TICKET, plan_comment_id=refused_desk.plan_id,
+        fingerprint=refused_fp, decision_id="lookup", actor="lookup",
+    ).receipt_key
+    refused_receipt = refused_store.read(refused_key)
+    assert refused_receipt is not None
+    assert refused_receipt.stopped is not None and "active-work" in refused_receipt.stopped
+    assert refused_out == refused_receipt.render()
+    assert "active-work" in refused_err
+    assert [(row[0], row[2]) for row in decisions(refused_desk.flow)] == [(refused_fp, "partial")]
+    assert refused_desk.state() == "waiting-max"

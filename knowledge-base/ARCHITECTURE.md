@@ -124,11 +124,20 @@ The fingerprint covers `--child-state`, so an approval must name the same state.
 A ticket that is itself a split child gets no proposal
 ([preview tests](../tests/test_linear_split_handoff.py)).
 
-`linear-split accept --child-state STATE --fingerprint SHA256` is the separate consent.
+`linear-split accept --child-state STATE --fingerprint SHA256 --receipt-dir PATH` is
+the separate consent.
 It repeats the preview's checks and live reads and refuses any other fingerprint
-without writing. Only then does it claim the decision and create the children in
-Linear, reading the source again before each write. The claimed plan stays parked
-([accept and resume tests](../tests/test_linear_split_handoff.py)).
+without writing. Before claiming, it validates and locks the private 0700 receipt
+directory, then creates the children in Linear while reading the source again before
+each write. After creation it re-previews the live source and re-reads `linear_blocks`
+for every blocked child, writes a private `LinearSplitReceipt` (recording each child
+and each blocker as `added`, `present` or `missing`) and prints its redacted render to
+stdout. The parent moves to `abandoned` and the decision to `done` only when creation,
+live re-preview (`coverage.ok` with matching fingerprint) and blocker re-read all pass;
+otherwise the decision is marked `partial` and the parent stays `waiting-max` so a
+later accept can resume. Replaying a completed split with the same fingerprint prints
+the stored receipt without writing, while a different fingerprint is refused
+([accept, receipt and resume tests](../tests/test_linear_split_handoff.py)).
 In a shared repo, a ticket that is not this Factory's is refused before the claim, and
 the [write gate](../lib/write_gate.py) checks its ownership again at every write. A split
 that needs more Linear requests than one budget window allows waits for the next window
