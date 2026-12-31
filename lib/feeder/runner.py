@@ -681,7 +681,7 @@ class Feeder:
         self._unread: set[str] = set()  # repos whose intake this poll could not list
         self._linear_branch_holds: dict[tuple[str, str], str] = {}
         self._linear_pulls_unread: set[tuple[str, str]] = set()
-        # Tickets whose issue read as closed, with no confirmation or no row written yet.
+        # Tickets whose issue read as closed, until a read finds otherwise or the row retires.
         self.unsettled_closures: set[tuple[str, str]] = set()
         self.ledger: LockLedger | None = None
         with self.queue.connect() as connection:
@@ -2898,33 +2898,42 @@ class Feeder:
         closed: dict[Ref, tuple[Ref, str]] = {}
         reopening = self._own_closing({rows[ref].ticket for ref in watched if rows[ref].ticket})
         listed_open = {c.ref for c in candidates}
-        self.unsettled_closures &= {
-            rows[ref].ticket for ref in watched if ref not in listed_open and ref not in statuses
-        }
+        self.unsettled_closures &= {rows[ref].ticket for ref in watched if ref not in listed_open}
         for ref, pull in sorted(watched.items()):
+            ticket = rows[ref].ticket
+            if (
+                ticket is not None
+                and ref in sources
+                and _progress(statuses, ref) in (Progress.DONE, Progress.UNFINISHED)
+                and _progress(statuses, pull) is not Progress.DONE
+            ):
+                self.unsettled_closures.add(ticket)
             if (status := statuses.get(pull)) is not None and status.abandoned:
                 labelled.append(ref)
             elif (
                 not rows[ref].released
-                and rows[ref].ticket not in reopening
+                and ticket not in reopening
                 and _progress(statuses, pull) in (Progress.DONE, Progress.UNFINISHED)
             ):
                 released.append(ref)
             elif (
                 ref in sources
-                # A cached status can still show the factory's own close; the confirmation reads the PR.
-                and closed_under_open_pull(
-                    statuses.get(ref),
-                    RefStatus(Progress.OPEN, is_pull=True) if rows[ref].ticket in reopening else status,
+                # Cached statuses can predate the closure or still show the factory's own close;
+                # the confirmation reads both again.
+                and (
+                    closed_under_open_pull(
+                        statuses.get(ref),
+                        RefStatus(Progress.OPEN, is_pull=True) if ticket in reopening else status,
+                    )
+                    or (ticket in self.unsettled_closures and _progress(statuses, ref) is Progress.OPEN)
                 )
-                and (marker := self._confirm_closed_source(ref, pull, rows[ref].ticket)) is not None
+                and (marker := self._confirm_closed_source(ref, pull, ticket)) is not None
             ):
                 closed[ref] = (pull, marker)
         ended = {*released, *labelled}
         if self._end_holds(released, labelled, closed):
             ended |= closed.keys()
-        else:
-            self.unsettled_closures |= {rows[ref].ticket for ref in closed if rows[ref].ticket}
+            self.unsettled_closures -= {rows[ref].ticket for ref in closed}
         recovery = self._in_flight_go(rows, ended, candidates)
         holders = {
             ref: row
@@ -3185,18 +3194,23 @@ class Feeder:
     def _confirm_closed_source(self, ref: Ref, pull: Ref, ticket: tuple[str, str] | None) -> str | None:
         """Why the row retires, or None. Reads both again: the batched statuses can be
         cached, and report an open issue as done once any PR linked to it merges.
-        A failed read leaves the ticket's closure unsettled, so its PR cannot ship."""
+        An open issue, a merged PR or a completed split parent settles the ticket's closure.
+        A failed read or a closed PR, which can reopen, leaves it unsettled, so it cannot ship."""
         project = self._project_of(ref)
         try:
             record = self.github.issue_record(project.repo, int(ref.key))
-            if record.state != "closed" or self.github.pull_state(project.repo, int(pull.key)) != "open":
-                return None
-            if record.reason == "completed" and self._is_split_parent(project, record, int(pull.key)):
-                return None
+            state = self.github.pull_state(project.repo, int(pull.key)) if record.state == "closed" else None
+            settled = state in (None, "merged") or (
+                state == "open"
+                and record.reason == "completed"
+                and self._is_split_parent(project, record, int(pull.key))
+            )
         except Exception as exc:
             self.log(f"feeder: cannot confirm {ref.repo}#{ref.key} closed: {safe_ship_error(exc)}")
-            if ticket is not None:
-                self.unsettled_closures.add(ticket)
+            return None
+        if settled:
+            self.unsettled_closures.discard(ticket)
+        if settled or state != "open":
             return None
         return source_issue_closed_reason(ref.key, pull.key, record.reason)
 

@@ -253,8 +253,9 @@ When a fed GitHub issue closes while its pull request is open and unmerged, the
 queues one driver wake naming the issue and the PR. It never closes the PR, and reopening
 the issue does not feed it again. A split parent closed as completed is left alone. If the
 issue, its PR or the repository's intake cannot be read, or a locked `orch.db` defers
-the retirement, the row keeps its paths. A failed confirmation or a deferred retirement also
-stops the PR from shipping until a later poll settles the closure
+the retirement, the row keeps its paths. Once the issue has read as closed, an incomplete read,
+a failed confirmation or a deferred retirement also stops the PR from shipping until a later
+poll settles the closure
 ([retirement tests](../tests/test_feeder_retire.py),
 [split-parent test](../tests/test_split_parent_close.py)).
 In the same poll the [dispatcher](../lib/dispatch/merge_queue.py) marks the PR's ticket

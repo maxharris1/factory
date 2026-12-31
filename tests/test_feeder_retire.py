@@ -659,9 +659,15 @@ def _fail_next(github, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
         github.fail.update({failure: 1})
 
 
+MISSING = RefStatus(Progress.MISSING)
+
+
+@pytest.mark.parametrize("reread", [
+    None, {501: MISSING}, {1: MISSING}, {1: MISSING, 501: MISSING}, {501: CLOSED_PULL},
+], ids=["unread", "pull-missing", "issue-missing", "both-missing", "pull-cached-closed"])
 @pytest.mark.parametrize("failure", ["issue_record", "pull_state", "split_children", "locked"])
 def test_a_closure_the_feeder_could_not_settle_stops_the_merge_until_it_is(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, reread: dict[int, RefStatus] | None
 ) -> None:
     board, pr, github = _approved_board(tmp_path)
     _close_source(github, "completed", COMPLETED)
@@ -673,12 +679,17 @@ def test_a_closure_the_feeder_could_not_settle_stops_the_merge_until_it_is(
     assert rows(tmp_path / "orch.db")["1"]["released"] == 0
     assert (board.actions.merges, _closure_wakes(board)) == ([], [])
 
-    github.fail.update(statuses=1)
+    complete = dict(github.statuses)
+    if reread is None:
+        github.fail.update(statuses=1)
+    else:
+        github.statuses.update({ref(number): status for number, status in reread.items()})
     board.poll()
 
-    assert rows(tmp_path / "orch.db")["1"]["released"] == 0
+    assert rows(tmp_path / "orch.db")["1"]["released"] == int(github.statuses[ref(501)] == CLOSED_PULL)
     assert board.actions.merges == []
 
+    github.statuses = complete
     board.poll()
 
     assert board.actions.merges == []
@@ -686,9 +697,92 @@ def test_a_closure_the_feeder_could_not_settle_stops_the_merge_until_it_is(
     assert _closure_wakes(board) == ["501"]
 
 
+@pytest.mark.parametrize("pull_status", [MISSING, CLOSED_PULL], ids=["missing", "cached-closed"])
+def test_a_closure_first_read_without_an_open_pr_status_stops_the_merge(
+    tmp_path: Path, pull_status: RefStatus
+) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    _close_source(github, "not_planned")
+    github.statuses[ref(501)] = pull_status
+    _mergeable(pr)
+
+    board.poll()
+
+    assert (board.actions.merges, _closure_wakes(board)) == ([], [])
+
+    github.statuses[ref(501)] = OPEN_PULL
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("501", HOME)["workflow_state"] == "abandoned"
+    assert _closure_wakes(board) == ["501"]
+
+
+def test_a_cached_open_status_does_not_settle_a_closure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    _close_source(github, "not_planned")
+    _fail_next(github, monkeypatch, "locked")
+    _mergeable(pr)
+    board.poll()
+
+    github.statuses[ref(1)] = RefStatus(Progress.OPEN)
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("501", HOME)["workflow_state"] == "abandoned"
+    assert _closure_wakes(board) == ["501"]
+
+
+def test_a_closed_pr_does_not_settle_a_closure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    _close_source(github, "not_planned")
+    complete = dict(github.statuses)
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "pull_state", lambda repo, number: "closed")
+        board.poll()
+
+    github.statuses[ref(1)] = MISSING
+    _mergeable(pr)
+    board.poll()
+
+    assert board.actions.merges == []
+
+    github.statuses = complete
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("501", HOME)["workflow_state"] == "abandoned"
+    assert _closure_wakes(board) == ["501"]
+
+
+def test_a_retirement_that_raises_leaves_the_closure_unsettled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board, pr, github = _approved_board(tmp_path)
+    _close_source(github, "not_planned")
+    _mergeable(pr)
+
+    def broken(*args) -> bool:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(board.dispatcher.feeder, "_end_holds", broken)
+        board.poll()
+
+    assert board.actions.merges == []
+
+    board.poll()
+
+    assert board.actions.merges == []
+    assert board.state("501", HOME)["workflow_state"] == "abandoned"
+
+
+@pytest.mark.parametrize("pull_status", [OPEN_PULL, MISSING], ids=["pull-open", "pull-missing"])
 @pytest.mark.parametrize("listed", [True, False])
 def test_an_unsettled_closure_whose_issue_is_open_again_merges(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listed: bool, pull_status: RefStatus
 ) -> None:
     board, pr, github = _approved_board(tmp_path)
     source = github.issues[HOME][0]
@@ -699,7 +793,7 @@ def test_an_unsettled_closure_whose_issue_is_open_again_merges(
     assert board.actions.merges == []
 
     github.filed[(HOME, 1)].update(state="open", reason=None)
-    github.statuses[ref(1)] = RefStatus(Progress.OPEN)
+    github.statuses.update({ref(1): RefStatus(Progress.OPEN), ref(501): pull_status})
     if listed:
         github.issues[HOME].append(source)
     board.poll()
