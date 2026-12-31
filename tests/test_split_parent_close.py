@@ -13,7 +13,7 @@ from lib.dispatch import bookkeeping
 from lib.dispatch.bookkeeping import LockLedger
 from lib.feeder import IntakeIssue, IssueRecord, _pull_body
 from lib.intake_live import GitHubIntakeClient
-from tests.test_feeder import FakeGitHub, issue, make_feeder, rows
+from tests.test_feeder import FakeGitHub, FeederSource, dispatcher_for, issue, make_feeder, rows
 from tests.test_feeder_gates import OPEN_PULL, ref
 from tests.test_feeder_retire import COMPLETED, NOT_PLANNED, closed_issue_wakes
 from tests.test_poll_lock_defer import hold_lock
@@ -898,11 +898,14 @@ def test_a_replaced_part_with_an_undecided_split_keeps_the_grandparent_open(tmp_
 
 
 @pytest.mark.parametrize(
-    ("reason", "status", "held"),
-    [("completed", COMPLETED, ("done", 0)), ("not_planned", NOT_PLANNED, ("abandoned", 1))],
+    ("reason", "status", "held", "ticket"),
+    [
+        ("completed", COMPLETED, ("done", 0), "review"),
+        ("not_planned", NOT_PLANNED, ("abandoned", 1), "abandoned"),
+    ],
 )
 def test_a_split_parent_closed_as_completed_keeps_its_path(
-    tmp_path: Path, reason: str, status, held: tuple[str, int]
+    tmp_path: Path, reason: str, status, held: tuple[str, int], ticket: str
 ) -> None:
     feeder, queue, github, clock = board(tmp_path, {11: split_from(PARENT)})
     with queue.connect() as connection:
@@ -925,4 +928,21 @@ def test_a_split_parent_closed_as_completed_keeps_its_path(
     found = rows(tmp_path / "orch.db")
     assert (found[str(PARENT)]["state"], found[str(PARENT)]["released"]) == held
     assert found["11"]["state"] == "fed"
+    assert len(closed_issue_wakes(tmp_path)) == held[1]
+
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    with queue.connect() as connection:
+        connection.execute("INSERT OR IGNORE INTO tracked_tickets VALUES (?, '490', 'github', 1)", (REPO,))
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, gate_count, stuck)"
+            " VALUES (?, '490', 'review', 0, 0)", (REPO,),
+        )
+    for _ in range(2):
+        clock[0] += 60
+        dispatcher.poll_once(FeederSource(github))
+
+    with queue.connect() as connection:
+        assert connection.execute(
+            "SELECT workflow_state FROM ticket_state WHERE ticket_id = '490'"
+        ).fetchone()[0] == ticket
     assert len(closed_issue_wakes(tmp_path)) == held[1]

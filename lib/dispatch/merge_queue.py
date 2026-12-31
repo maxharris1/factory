@@ -19,6 +19,8 @@ from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
     CI_BEHIND_BASE_WORKFLOW,
     PRE_READY_WAITING,
+    SETTLE_CLEARS,
+    STACK_PARENT_CLOSED,
     STALE_UPDATES_TO_STOP,
     TERMINAL_STATES,
     UPDATE_CI_WAIT_REASON,
@@ -40,6 +42,7 @@ from lib.dispatch.helpers import (
     _stack_wait,
     own_close_at_head,
     own_close_holds,
+    source_issue_closed,
     trusted_bots,
 )
 from lib.dispatch.retry import _harness_job_active
@@ -2238,7 +2241,7 @@ class MergeQueueMixin:
         )
 
     def _abandon_closed(self, ticket: TrackedTicket) -> None:
-        if self.plan.closing_split(ticket):
+        if ticket.closed and self.plan.closing_split(ticket):
             self.plan.finish_auto_split(ticket)
             return
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -2251,15 +2254,20 @@ class MergeQueueMixin:
                 "abandoned",
                 source="closed-unmerged",
                 at=self.queue.now(),
-                also={"closed_at": ticket.closed_at},
+                also=(
+                    {"closed_at": ticket.closed_at}
+                    if ticket.closed
+                    else {**SETTLE_CLEARS, "closed_at": None}
+                ),
                 guard=_NOT_FINISHED,
             )
             if not written:
                 connection.rollback()
                 return
-            self.clear_attention(
-                ticket.repo, ticket.ticket_id, "ship-failed", connection=connection
-            )
+            for reason in ("ship-failed", STACK_PARENT_CLOSED):
+                self.clear_attention(
+                    ticket.repo, ticket.ticket_id, reason, connection=connection
+                )
             for job in connection.execute(
                 """
                 SELECT id FROM jobs
@@ -2271,7 +2279,8 @@ class MergeQueueMixin:
                 self.queue.cancel(str(job["id"]), "closed", connection=connection)
             connection.commit()
         if self.log is not None:
-            self.log(f"abandoned: {ticket.repo}#{ticket.ticket_id} closed unmerged")
+            cause = "closed unmerged" if ticket.closed else "source issue closed while PR open"
+            self.log(f"abandoned: {ticket.repo}#{ticket.ticket_id} {cause}")
         try:
             self._write_state_label(ticket, "abandoned")
         except RetryableStateError:
@@ -2519,9 +2528,11 @@ class MergeQueueMixin:
             return own_connection.execute(query, params).fetchone() is not None
 
     def _closed_unfinished(self, ticket: TrackedTicket) -> bool:
-        if not ticket.closed:
+        if ticket.merged and not ticket.closed:
             return False
         with self._connect() as connection:
+            if not ticket.closed and not source_issue_closed(connection, ticket):
+                return False
             row = connection.execute(
                 """
                 SELECT workflow_state, approved_head FROM ticket_state
@@ -2532,6 +2543,8 @@ class MergeQueueMixin:
             own_closing = own_close_holds(own_close_at_head(connection, ticket), self.queue.now())
         if row is None or row["workflow_state"] in TERMINAL_STATES or own_closing:
             return False
+        if not ticket.closed:
+            return not self.plan.closing_split(ticket)
         # GitHub auto-closes a PR whose branch has no commits beyond base (#705).
         if ticket.pr_commits == 0:
             return row["approved_head"] is not None and not self._emptied_by_running_job(ticket)

@@ -26,6 +26,7 @@ from lib.dispatch.helpers import (
     _round_number,
     _scope,
     ship_mode,
+    source_issue_closed,
 )
 from lib.dispatch.ok_note import HeldStop, LatestVerdict, no_hold_body, ok_marker, other_head_body
 from lib.dispatch.qa import HoldView, QaCoordinator
@@ -446,12 +447,19 @@ class HoldCoordinator:
     def require_fresh_pins(
         self, ticket: TrackedTicket, claim: Callable[[sqlite3.Connection], None] | None = None
     ) -> None:
-        """Raise, before a ship writes anything, when a verified pin refuses it or the
-        database does. claim records the send, so its record exists only once nothing refused."""
+        """Raise, before a ship writes anything, when its source issue closed or the feeder
+        has yet to settle whether it did, a verified pin refuses it or the database does.
+        claim records the send, so its record exists only once nothing refused."""
+        feeder = self.port.feeder
+        if feeder is not None and (ticket.repo.lower(), ticket.ticket_id) in feeder.unsettled_closures:
+            raise UnclaimedShipError("the source issue reads as closed and is not settled yet")
         try:
+            with self.connect() as connection:
+                if source_issue_closed(connection, ticket):
+                    raise UnclaimedShipError("the source issue closed while the PR was open")
             refused = self.refuse_stale_pins(ticket, claim)
         except sqlite3.Error as exc:
-            raise UnclaimedShipError(f"verified pins unchecked: {type(exc).__name__}") from exc
+            raise UnclaimedShipError(f"ship refusals unchecked: {type(exc).__name__}") from exc
         if refused:
             raise VerifiedPinStaleError("verified-pin-stale")
 

@@ -31,7 +31,12 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import DEFAULT_CAPABILITY_MAX_AGE_SECONDS, FactoryConfig, family_findings
-from lib.feeder_gates import GateLines, matches_at_or_under, parse_gate_lines
+from lib.feeder_gates import (
+    GateLines,
+    is_source_issue_closed_reason,
+    matches_at_or_under,
+    parse_gate_lines,
+)
 from lib.handoff import HandoffError, matching_head as _matching_head, parse_comment, repeat_id
 from lib.queue import RECIPIENTS, Job, job_venue
 from lib.role_router import (
@@ -203,6 +208,22 @@ def action_pull_number(ticket: TrackedTicket) -> str | None:
     if number is None and ticket.factory.tickets == "github":
         number = ticket.ticket_id
     return number
+
+
+def source_issue_closed(connection: sqlite3.Connection, ticket: TrackedTicket) -> bool:
+    """Whether the feeder retired this ticket's row because its issue closed under the open PR."""
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feeder_items'"
+    ).fetchone():
+        return False
+    row = connection.execute(
+        """
+        SELECT waiting_reason FROM feeder_items
+        WHERE repo = ? AND ticket_id = ? AND tracker = 'github' AND state = 'abandoned'
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchone()
+    return row is not None and is_source_issue_closed_reason(row["waiting_reason"] or "")
 
 
 def own_close_at_head(

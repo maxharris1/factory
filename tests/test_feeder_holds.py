@@ -28,6 +28,7 @@ from lib.github_actions import GhResult, GitHubAdapterError
 from lib.handoff import Handoff, format_comment
 from lib.intake_live import OPEN_PULL_COMMITS_QUERY, GitHubIntakeClient
 from lib.poll_source import LivePollSource
+from lib.queue import JobRequest
 from tests.test_feeder import (
     LINEAR_FACTORY_MD,
     LINEAR_ORCH,
@@ -1201,3 +1202,53 @@ def test_closed_under_open_pull_needs_a_closed_issue_and_an_open_unlabelled_pr(
     source: RefStatus | None, pull: RefStatus | None, closed: bool
 ) -> None:
     assert closed_under_open_pull(source, pull) is closed
+
+
+@pytest.mark.parametrize(
+    ("state", "item", "wake", "split_closing", "merged", "unfinished"),
+    [
+        ("review", {}, "done", False, False, True),
+        ("waiting-max", {}, "failed", False, False, True),
+        ("review", {}, "done", False, True, False),
+        ("abandoned", {}, "done", False, False, False),
+        ("review", None, "done", False, False, False),
+        ("review", {"waiting_reason": "PR labelled orch:state/abandoned"}, "done", False, False, False),
+        ("review", {"tracker": "linear"}, "done", False, False, False),
+        ("review", {"state": "done"}, "done", False, False, False),
+        ("review", {}, "queued", False, False, True),
+        ("plan-check", {}, "done", True, False, False),
+    ],
+    ids=["closed-source", "failed-wake", "merged", "terminal", "no-row", "other-reason", "linear",
+         "row-not-retired", "wake-queued", "split-closing"],
+)
+def test_open_pr_abandon_needs_a_retired_closed_source_row(
+    tmp_path: Path, state: str, item: dict | None, wake: str, split_closing: bool,
+    merged: bool, unfinished: bool,
+) -> None:
+    _, queue, _, _ = make_feeder(tmp_path)
+    dispatcher = dispatcher_for(tmp_path, queue)
+    dispatcher.plan.closing_split = lambda ticket: split_closing
+    job = queue.enqueue(
+        JobRequest(repo=HOME, ticket_id="77", action="blocked", recipient="grok",
+                   source_comment_id="feeder-closed-issue:205:77", timeout_seconds=600),
+        dedupe_key="wake",
+    )
+    row = {"tracker": "github", "state": "abandoned",
+           "waiting_reason": source_issue_closed_reason(205, 77, "not_planned"), **(item or {})}
+    with queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = ? WHERE id = ?", (wake, job.id))
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, gate_count, stuck)"
+            " VALUES (?, '77', ?, 0, 0)", (HOME, state),
+        )
+        if item is not None:
+            connection.execute(
+                "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk,"
+                " issue_created_at, pr_number, ticket_id, first_seen_at, seen_at, waiting_reason)"
+                " VALUES (?, '205', ?, 't', 'claude', ?, 'low', 1, '77', '77', 1, 1, ?)",
+                (HOME, row["tracker"], row["state"], row["waiting_reason"]),
+            )
+    ticket = TrackedTicket(repo=HOME, ticket_id="77", factory=factory(), pr_number="77",
+                           comments=(), current_head=A, ci={}, risk="low", merged=merged)
+
+    assert dispatcher._closed_unfinished(ticket) is unfinished

@@ -253,9 +253,19 @@ When a fed GitHub issue closes while its pull request is open and unmerged, the
 queues one driver wake naming the issue and the PR. It never closes the PR, and reopening
 the issue does not feed it again. A split parent closed as completed is left alone. If the
 issue, its PR or the repository's intake cannot be read, or a locked `orch.db` defers
-the retirement, the row keeps its paths
+the retirement, the row keeps its paths. Once the issue has read as closed, an incomplete read,
+a failed confirmation or a deferred retirement also stops the PR from shipping until a later
+poll settles the closure
 ([retirement tests](../tests/test_feeder_retire.py),
 [split-parent test](../tests/test_split_parent_close.py)).
+In the same poll the [dispatcher](../lib/dispatch/merge_queue.py) marks the PR's ticket
+`abandoned` and cancels its queued jobs, even when a closed stack parent holds it. That wake
+is still delivered. The PR stays open and [nothing ships it](../lib/dispatch/holds.py). While
+the factory's own close and reopen of the PR settles, the row still retires at once, and the
+ticket is marked when that ends. A stuck or stopped ticket is marked at its next read, up
+to five minutes later
+([dispatcher tests](../tests/test_feeder_retire.py),
+[stacked child test](../tests/test_stack_retarget_transition.py)).
 
 When a poll cannot read a repository's `factory.md` or list its intake, the
 [feeder](../lib/feeder/runner.py) keeps that repository's `feeder_items` rows as they
