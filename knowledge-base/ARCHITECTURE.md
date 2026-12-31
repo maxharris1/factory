@@ -248,6 +248,15 @@ edge. Lineage stays within one repository and covers GitHub tickets only, not
 Linear. Work already fed is never re-gated. The new rule applies only to new
 admissions ([lineage tests](../tests/test_feeder_gates.py)).
 
+When a fed GitHub issue closes while its pull request is open and unmerged, the
+[feeder](../lib/feeder/runner.py) retires the row to `abandoned`, releases its paths and
+queues one driver wake naming the issue and the PR. It never closes the PR, and reopening
+the issue does not feed it again. A split parent closed as completed is left alone. If the
+issue, its PR or the repository's intake cannot be read, or a locked `orch.db` defers
+the retirement, the row keeps its paths
+([retirement tests](../tests/test_feeder_retire.py),
+[split-parent test](../tests/test_split_parent_close.py)).
+
 When a poll cannot read a repository's `factory.md` or list its intake, the
 [feeder](../lib/feeder/runner.py) keeps that repository's `feeder_items` rows as they
 were. A ticket whose feed never began is kept as a record, not a signal: it cannot

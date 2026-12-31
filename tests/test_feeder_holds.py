@@ -13,7 +13,16 @@ from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.brief.common import detail_of, facts_of, job_section
 from lib.dispatcher import CIResult, Comment, Dispatcher, TrackedTicket
 from lib.feeder.template import HELD_MARKER
-from lib.feeder_gates import Progress, RefStatus, blocker_waits, github_ref, parse_gate_lines
+from lib.feeder_gates import (
+    Progress,
+    RefStatus,
+    blocker_waits,
+    closed_under_open_pull,
+    github_ref,
+    is_source_issue_closed_reason,
+    parse_gate_lines,
+    source_issue_closed_reason,
+)
 from lib.followups import has_marker
 from lib.github_actions import GhResult, GitHubAdapterError
 from lib.handoff import Handoff, format_comment
@@ -1151,3 +1160,44 @@ def test_branch_reads_refuse_a_name_github_refuses(name: str) -> None:
         client.branch_sha(HOME, name)
     with pytest.raises(GitHubAdapterError, match="not safe"):
         client.pull_commits(HOME, name, A)
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        ("not_planned", "source issue #631 closed as not_planned while PR #676 open"),
+        (None, "source issue #631 closed while PR #676 open"),
+    ],
+)
+def test_source_issue_closed_marker_round_trips(reason: str | None, text: str) -> None:
+    assert source_issue_closed_reason(631, 676, reason) == text
+    assert is_source_issue_closed_reason(text)
+    assert not is_source_issue_closed_reason(f"{text}, says a comment")
+    assert not is_source_issue_closed_reason(f"{text}\n")
+    assert not is_source_issue_closed_reason("PR labelled orch:state/abandoned")
+
+
+CLOSED_ISSUE = RefStatus(Progress.UNFINISHED)
+OPEN_PR = RefStatus(Progress.OPEN, is_pull=True)
+
+
+@pytest.mark.parametrize(
+    ("source", "pull", "closed"),
+    [
+        (CLOSED_ISSUE, OPEN_PR, True),
+        (RefStatus(Progress.DONE), OPEN_PR, True),
+        (RefStatus(Progress.OPEN), OPEN_PR, False),
+        (RefStatus(Progress.MISSING), OPEN_PR, False),
+        (None, OPEN_PR, False),
+        (replace(CLOSED_ISSUE, is_pull=True), OPEN_PR, False),
+        (CLOSED_ISSUE, None, False),
+        (CLOSED_ISSUE, RefStatus(Progress.OPEN), False),
+        (CLOSED_ISSUE, replace(OPEN_PR, abandoned=True), False),
+        (CLOSED_ISSUE, RefStatus(Progress.DONE, is_pull=True), False),
+        (CLOSED_ISSUE, RefStatus(Progress.UNFINISHED, is_pull=True), False),
+    ],
+)
+def test_closed_under_open_pull_needs_a_closed_issue_and_an_open_unlabelled_pr(
+    source: RefStatus | None, pull: RefStatus | None, closed: bool
+) -> None:
+    assert closed_under_open_pull(source, pull) is closed
