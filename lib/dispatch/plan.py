@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkab
 
 from lib import job_detail
 from lib.dispatch.bookkeeping import LockLedger, locked_write
-from lib.dispatch.constants import SIZE_APPROVAL_STALE
+from lib.dispatch.constants import PAUSE_CLEARS, SIZE_APPROVAL_STALE
 from lib.dispatch.helpers import (
     _comment_link,
     _planner_harness,
@@ -468,7 +468,17 @@ def parked_linear_plan(connection: sqlite3.Connection, ticket: TrackedTicket) ->
     return None if row is None else ParkedLinearPlan(*row)
 
 
-DecisionClaim = Literal["claimed", "partial", "competing-decision", "not-parked", "superseded", "active-work"]
+SplitBasisRefusal = Literal["not-parked", "superseded", "active-work"]
+DecisionClaim = Literal["claimed", "partial", "competing-decision"] | SplitBasisRefusal
+DecisionCompletion = Literal["done", "not-claimed"] | SplitBasisRefusal
+
+
+class CompletedLinearSplit(NamedTuple):
+    plan_comment_id: str
+    fingerprint: str
+    decided_by: str
+    decision_id: str
+    created_at: float
 
 
 def _ensure_split_decisions(connection: sqlite3.Connection) -> None:
@@ -495,6 +505,45 @@ def _split_decision_fingerprint(connection: sqlite3.Connection, key: tuple[str, 
     return None if row is None else row[0]
 
 
+def _newest_plan_comment(connection: sqlite3.Connection, key: tuple[str, str]) -> str | None:
+    row = connection.execute(
+        """
+        SELECT comment_id FROM plan_events
+        WHERE repo = ? AND ticket_id = ? AND outcome != ?
+        ORDER BY rowid DESC LIMIT 1
+        """,
+        (*key, SIZE_APPROVAL_STALE),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def _split_work_active(connection: sqlite3.Connection, key: tuple[str, str]) -> bool:
+    from lib.dispatch.retry import _cancelled_slot_held
+
+    active = connection.execute(
+        """
+        SELECT 1 FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND recipient != 'grok'
+          AND state IN ('queued', 'running')
+        LIMIT 1
+        """,
+        key,
+    ).fetchone()
+    return active is not None or _cancelled_slot_held(connection, key, harness_only=True)
+
+
+def _split_basis_refusal(
+    connection: sqlite3.Connection, ticket: TrackedTicket, plan_comment_id: str,
+) -> SplitBasisRefusal | None:
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    parked = parked_linear_plan(connection, ticket)
+    if parked is None or parked.plan_comment_id != plan_comment_id:
+        return "not-parked"
+    if _newest_plan_comment(connection, key) != plan_comment_id:
+        return "superseded"
+    return "active-work" if _split_work_active(connection, key) else None
+
+
 def claim_linear_split_decision(
     connection: sqlite3.Connection,
     ticket: TrackedTicket,
@@ -505,38 +554,14 @@ def claim_linear_split_decision(
     decision_id: str,
     now: float,
 ) -> DecisionClaim:
-    from lib.dispatch.retry import _cancelled_slot_held
     from lib.wait_brief import immediate
 
     if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
         raise ValueError("expected a 64-character lowercase hex fingerprint")
-    key = (ticket.repo.lower(), ticket.ticket_id)
-    plan_key = (*key, plan_comment_id)
+    plan_key = (ticket.repo.lower(), ticket.ticket_id, plan_comment_id)
     with immediate(connection):
-        parked = parked_linear_plan(connection, ticket)
-        if parked is None or parked.plan_comment_id != plan_comment_id:
-            return "not-parked"
-        newest = connection.execute(
-            """
-            SELECT comment_id FROM plan_events
-            WHERE repo = ? AND ticket_id = ? AND outcome != ?
-            ORDER BY rowid DESC LIMIT 1
-            """,
-            (*key, SIZE_APPROVAL_STALE),
-        ).fetchone()
-        if newest[0] != plan_comment_id:
-            return "superseded"
-        active = connection.execute(
-            """
-            SELECT 1 FROM jobs
-            WHERE lower(repo) = ? AND ticket_id = ? AND recipient != 'grok'
-              AND state IN ('queued', 'running')
-            LIMIT 1
-            """,
-            key,
-        ).fetchone()
-        if active is not None or _cancelled_slot_held(connection, key, harness_only=True):
-            return "active-work"
+        if (refusal := _split_basis_refusal(connection, ticket, plan_comment_id)) is not None:
+            return refusal
         prior = _split_decision_fingerprint(connection, plan_key)
         if prior is not None:
             if prior != fingerprint:
@@ -559,6 +584,100 @@ def claim_linear_split_decision(
             (*plan_key, fingerprint, decided_by, decision_id, now, now),
         )
         return "claimed"
+
+
+def _advance_split_decision(
+    connection: sqlite3.Connection,
+    key: tuple[str, str, str],
+    fingerprint: str,
+    state: Literal["partial", "done"],
+    now: float,
+) -> bool:
+    if not _table_exists(connection, "linear_split_decisions"):
+        return False
+    return connection.execute(
+        """
+        UPDATE linear_split_decisions SET state = ?, updated_at = ?
+        WHERE repo = ? AND ticket_id = ? AND plan_comment_id = ? AND fingerprint = ?
+          AND state IN ('claimed', 'partial')
+        """,
+        (state, now, *key, fingerprint),
+    ).rowcount == 1
+
+
+def mark_linear_split_partial(
+    connection: sqlite3.Connection, ticket: TrackedTicket, *, plan_comment_id: str, fingerprint: str, now: float,
+) -> bool:
+    from lib.wait_brief import immediate
+
+    plan_key = (ticket.repo.lower(), ticket.ticket_id, plan_comment_id)
+    with immediate(connection):
+        return _advance_split_decision(connection, plan_key, fingerprint, "partial", now)
+
+
+def _close_queued_jobs(connection: sqlite3.Connection, key: tuple[str, str], now: float) -> None:
+    from lib.job_state import record_job_event
+
+    queued = connection.execute(
+        "SELECT id FROM jobs WHERE lower(repo) = ? AND ticket_id = ? AND state = 'queued' ORDER BY created_at, id",
+        key,
+    ).fetchall()
+    for (job_id,) in queued:
+        connection.execute(
+            """
+            UPDATE jobs SET state = 'failed', failure_handled = 1, finished_at = ?, last_activity_at = ?
+            WHERE id = ?
+            """,
+            (now, now, job_id),
+        )
+        record_job_event(connection, job_id, "abandoned", "the Linear plan was split; nothing more starts for it", now)
+
+
+def complete_linear_split_decision(
+    connection: sqlite3.Connection, ticket: TrackedTicket, *, plan_comment_id: str, fingerprint: str, now: float,
+) -> DecisionCompletion:
+    from lib.wait_brief import immediate
+
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    row_factory = connection.row_factory
+    connection.row_factory = sqlite3.Row
+    try:
+        with immediate(connection):
+            if (refusal := _split_basis_refusal(connection, ticket, plan_comment_id)) is not None:
+                return refusal
+            if not _advance_split_decision(connection, (*key, plan_comment_id), fingerprint, "done", now):
+                return "not-claimed"
+            if not write_workflow_state(
+                connection, *key, "abandoned", source="plan-linear-split", at=now,
+                guard="workflow_state = 'waiting-max' AND paused_question_id = ? AND COALESCE(stuck, 0) = 0",
+                guard_args=(plan_comment_id,), also=PAUSE_CLEARS,
+            ):
+                raise RuntimeError(f"{ticket.repo}#{ticket.ticket_id} left the parked plan during completion")
+            _close_queued_jobs(connection, key, now)
+            return "done"
+    finally:
+        connection.row_factory = row_factory
+
+
+def completed_linear_split_decision(
+    connection: sqlite3.Connection, ticket: TrackedTicket,
+) -> CompletedLinearSplit | None:
+    if ticket.factory.tickets != "linear" or not all(
+        _table_exists(connection, table) for table in ("ticket_state", "plan_events", "linear_split_decisions")
+    ):
+        return None
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    row = connection.execute(
+        """
+        SELECT plan_comment_id, fingerprint, decided_by, decision_id, decision.created_at
+        FROM linear_split_decisions AS decision
+        JOIN ticket_state AS state ON state.repo = decision.repo AND state.ticket_id = decision.ticket_id
+        WHERE decision.repo = ? AND decision.ticket_id = ? AND plan_comment_id = ?
+          AND decision.state = 'done' AND state.workflow_state = 'abandoned'
+        """,
+        (*key, _newest_plan_comment(connection, key)),
+    ).fetchone()
+    return None if row is None else CompletedLinearSplit(*row)
 
 
 def source_issue_number(ticket: TrackedTicket) -> int | None:

@@ -5,6 +5,7 @@ import stat
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event
@@ -15,7 +16,7 @@ from lib import max_actions as actions
 from lib import ownership
 from lib.dispatch import plan
 from lib.commands import ops
-from lib.dispatch.constants import SIZE_APPROVAL_STALE
+from lib.dispatch.constants import MAIN_FIX_PROOF_UNAVAILABLE, PAUSE_CLEARS, SIZE_APPROVAL_STALE
 from lib.factory_md import FactoryContext
 from lib.github_actions import GhResult
 from lib.intake_live import (
@@ -1140,6 +1141,157 @@ def test_claim_requires_a_lowercase_sha256(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="fingerprint"):
             claim(flow, invalid)
     assert decisions(flow) == []
+
+
+def mark_partial(flow: SplitFlow, fingerprint: str = FINGERPRINT) -> bool:
+    with flow.queue.connect() as connection:
+        marked = plan.mark_linear_split_partial(
+            connection, flow.snapshot(), plan_comment_id="500", fingerprint=fingerprint, now=flow.now[0],
+        )
+        assert not connection.in_transaction
+        return marked
+
+
+def complete(flow: SplitFlow, fingerprint: str = FINGERPRINT) -> str:
+    with flow.queue.connect() as connection:
+        outcome = plan.complete_linear_split_decision(
+            connection, flow.snapshot(), plan_comment_id="500", fingerprint=fingerprint, now=flow.now[0],
+        )
+        assert not connection.in_transaction
+        return outcome
+
+
+def completed(flow: SplitFlow) -> plan.CompletedLinearSplit | None:
+    with flow.queue.connect() as connection:
+        return plan.completed_linear_split_decision(connection, flow.snapshot())
+
+
+def ledger(flow: SplitFlow) -> dict[str, list[tuple]]:
+    with flow.queue.connect() as connection:
+        return {
+            table: [tuple(row) for row in connection.execute(f"SELECT * FROM {table}")]
+            for table in ("ticket_state", "ticket_transitions", "jobs", "job_events")
+        } | {"decisions": decisions(flow)}
+
+
+def test_linear_split_parent_completion_ledger(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    claimed_at = flow.now[0]
+    assert claim(flow) == "claimed"
+    assert completed(flow) is None
+
+    flow.now[0] += 10
+    assert mark_partial(flow)
+    assert decisions(flow) == [(FINGERPRINT, "first", "partial", claimed_at, flow.now[0])]
+    assert (flow.state()["workflow_state"], flow.state()["paused_question_id"]) == ("waiting-max", "500")
+    assert completed(flow) is None
+
+    flow.now[0] += 10
+    assert complete(flow) == "done"
+    state = flow.state()
+    assert state["workflow_state"] == "abandoned"
+    assert {column: state[column] for column in PAUSE_CLEARS} == PAUSE_CLEARS
+    assert flow.transitions("abandoned") == [("waiting-max", "plan-linear-split")]
+    with flow.queue.connect() as connection:
+        [wake] = connection.execute(
+            """
+            SELECT jobs.state, failure_handled, finished_at, event.event FROM jobs
+            JOIN job_events AS event ON event.job_id = jobs.id AND event.event = 'abandoned'
+            WHERE jobs.action = 'clarify' AND jobs.recipient = 'grok'
+            """
+        )
+    assert tuple(wake) == ("failed", 1, flow.now[0], "abandoned")
+    assert job_count(flow.queue, "build") == 0
+    assert decisions(flow) == [(FINGERPRINT, "first", "done", claimed_at, flow.now[0])]
+    assert completed(flow) == plan.CompletedLinearSplit("500", FINGERPRINT, MAX, "first", claimed_at)
+
+    after = ledger(flow)
+    flow.now[0] += 10
+    assert complete(flow) == "not-parked"
+    assert not mark_partial(flow)
+    assert ledger(flow) == after
+
+
+@pytest.mark.parametrize("case", ["active-work", "superseded", "wrong-fingerprint", "no-claim", "already-done"])
+def test_linear_split_parent_completion_ledger_refuses_a_changed_basis(tmp_path: Path, case: str) -> None:
+    flow = parked(tmp_path)
+    if case != "no-claim":
+        assert claim(flow) == "claimed"
+    if case == "active-work":
+        flow.queue.enqueue(JobRequest("Owner/Repo", "42", "qa", "qa", "200", 600), dedupe_key="late-qa")
+    if case == "superseded":
+        with flow.queue.connect() as connection:
+            connection.execute("INSERT INTO plan_events VALUES ('owner/repo', '42', 'newer', 'queued-plan-build')")
+    if case == "already-done":
+        with flow.queue.connect() as connection:
+            connection.execute("UPDATE linear_split_decisions SET state = 'done'")
+    fingerprint = OTHER if case == "wrong-fingerprint" else FINGERPRINT
+    before = ledger(flow)
+    flow.now[0] += 10
+    assert complete(flow, fingerprint) == (case if case in ("active-work", "superseded") else "not-claimed")
+    if case in ("wrong-fingerprint", "no-claim", "already-done"):
+        assert not mark_partial(flow, fingerprint)
+    assert ledger(flow) == before
+    assert completed(flow) is None
+
+
+def test_linear_split_parent_completion_ledger_is_atomic(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    assert claim(flow) == "claimed"
+    before = ledger(flow)
+    with flow.queue.connect() as connection:
+        connection.execute(
+            """
+            CREATE TEMP TRIGGER fail_event AFTER INSERT ON job_events
+            BEGIN SELECT RAISE(FAIL, 'write failed'); END
+            """
+        )
+        statements: list[str] = []
+        connection.set_trace_callback(statements.append)
+        with pytest.raises(sqlite3.IntegrityError, match="write failed"):
+            plan.complete_linear_split_decision(
+                connection, flow.snapshot(), plan_comment_id="500", fingerprint=FINGERPRINT, now=flow.now[0],
+            )
+        connection.set_trace_callback(None)
+        for table in ("ticket_state", "linear_split_decisions", "jobs"):
+            assert any(f"UPDATE {table} SET" in statement for statement in statements)
+        assert not connection.in_transaction
+    assert ledger(flow) == before
+    assert complete(flow) == "done"
+
+
+def test_linear_split_parent_completion_ledger_on_a_plain_connection(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    assert claim(flow) == "claimed"
+    flow.queue.enqueue(
+        JobRequest("Owner/Repo", "42", MAIN_FIX_PROOF_UNAVAILABLE, "grok", "200", 600, head="a" * 40),
+        dedupe_key="proof",
+    )
+    with flow.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'done' WHERE action = ?", (MAIN_FIX_PROOF_UNAVAILABLE,))
+    with closing(sqlite3.connect(flow.queue.path, isolation_level=None)) as connection:
+        assert plan.complete_linear_split_decision(
+            connection, flow.snapshot(), plan_comment_id="500", fingerprint=FINGERPRINT, now=flow.now[0],
+        ) == "done"
+        assert connection.row_factory is None
+        replay = plan.completed_linear_split_decision(connection, flow.snapshot())
+    assert replay == plan.CompletedLinearSplit("500", FINGERPRINT, MAX, "first", flow.now[0])
+
+
+def test_linear_split_parent_completion_ledger_reads_nothing_for_other_tickets(tmp_path: Path) -> None:
+    flow = parked(tmp_path)
+    assert claim(flow) == "claimed"
+    assert complete(flow) == "done"
+    assert completed(flow) is not None
+    flow.factory = replace(flow.factory, tickets="github")
+    assert completed(flow) is None
+    fresh = SQLiteJobQueue(tmp_path / "fresh.db", clock=lambda: 1000)
+    with fresh.connect() as connection:
+        ticket = replace(flow.snapshot(), factory=replace(flow.factory, tickets="linear"))
+        assert plan.completed_linear_split_decision(connection, ticket) is None
+        assert not plan.mark_linear_split_partial(
+            connection, ticket, plan_comment_id="500", fingerprint=FINGERPRINT, now=1000,
+        )
 
 
 BRANCH = "Max/eng-101-store-private-linear-split-receipt"
