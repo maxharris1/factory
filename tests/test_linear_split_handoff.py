@@ -581,15 +581,18 @@ def test_a_split_whose_write_cannot_fit_one_budget_window_gets_no_fingerprint(
         assert desk.resume(GO.format(state="building"), MAX) == "resumed-build"
 
 
-def test_a_source_too_large_to_read_in_one_budget_window_is_refused(desk: PreviewDesk, capsys) -> None:
+@pytest.mark.parametrize("desk", ["github", "linear"], indirect=True)
+@pytest.mark.parametrize("pages", [18, 19])
+def test_a_source_too_large_to_read_in_one_budget_window_is_refused(desk: PreviewDesk, capsys, pages: int) -> None:
     fingerprint = desk.previewed(capsys)
-    desk.page_relations(19)
+    desk.page_relations(pages)
     before = desk.stored()
 
-    assert desk.run("--child-state", "Todo") == 2
+    assert desk.run("--child-state", "Todo", "--json") == 2
+    assert capsys.readouterr() == ("", "linear-split preview: Linear poll budget is exhausted\n")
     assert desk.accept(fingerprint) == 2
+    assert capsys.readouterr() == ("", "linear-split accept: Linear poll budget is exhausted\n")
 
-    assert "Fingerprint" not in capsys.readouterr().out
     assert desk.stored() == before
     assert (desk.creates(), decisions(desk.flow)) == (0, [])
 
@@ -608,6 +611,7 @@ def test_accept_refuses_a_write_the_grown_source_left_no_budget_for(
     assert "write-refused" in err
     assert "write-unconfirmed" not in err
     assert (desk.creates(), desk.issues) == (0, [])
+    assert [row[0] for row in decisions(desk.flow)] == [fingerprint]
 
 
 def test_accept_rechecks_the_plan_after_a_budget_wait(

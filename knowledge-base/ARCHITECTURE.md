@@ -133,8 +133,14 @@ In a shared repo, a ticket that is not this Factory's is refused before the clai
 the [write gate](../lib/write_gate.py) checks its ownership again at every write. A split
 that needs more Linear requests than one budget window allows waits for the next window
 and rereads the source before it writes again. One write and the source reread before it
-must fit a single window. When they cannot, because the source has too many relations,
-preview and accept report `split-exceeds-linear-budget`, with no fingerprint and no claim.
+must fit a single window. When the initial reads succeed but show that a write cannot fit,
+because the source has too many relations, preview and accept exit 4 with
+`split-exceeds-linear-budget`. With still more relations, the initial reads themselves
+overrun the window, and both exit 2 with `Linear poll budget is exhausted` on stderr.
+Either way there is no fingerprint and no new claim, and the operator must remove relations
+from the source. If the source outgrows the window after the claim, accept exits 7 with
+`write-refused` and the claim stays
+([budget tests](../tests/test_linear_split_handoff.py)).
 
 The [private Linear split receipt](../lib/max_actions.py) groups children and
 blocker relations by repository, parent issue, plan comment and fingerprint.
