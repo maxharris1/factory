@@ -115,12 +115,15 @@ def orch_yml(approver: str = "owner", *others: str) -> str:
 
 
 ASSIGNEE = "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b"
-SHARED_ORCH = "factory_owner: alice\n" + orch_yml().replace(
-    "    linear_project_ids: [project-uuid-1]\n",
-    "    linear_project_ids: [project-uuid-1]\n    shared_repo: true\n"
-    f"    intake:\n      linear_state: Backlog\n      linear_assignees: {{project-uuid-1: [{ASSIGNEE}]}}\n",
-)
 PLAN_IDS = {"github": "500", "linear": "5f0c1d3e-8a57-4c39-9d5e-0b6a7c2f1e44"}
+
+
+def shared_orch(*users: str) -> str:
+    return "factory_owner: alice\n" + orch_yml(*users).replace(
+        "    linear_project_ids: [project-uuid-1]\n",
+        "    linear_project_ids: [project-uuid-1]\n    shared_repo: true\n"
+        f"    intake:\n      linear_state: Backlog\n      linear_assignees: {{project-uuid-1: [{ASSIGNEE}]}}\n",
+    )
 
 
 class LinkedFlow(SplitFlow):
@@ -160,6 +163,7 @@ class PreviewDesk:
         self.issues: list[dict] = []
         self.relations: list[list[str]] = []
         self.gh_calls: list[list[str]] = []
+        self.on_pull_body: Callable[[], None] = lambda: None
         monkeypatch.setenv("ORCH_STATE_DIR", str(tmp_path / "state"))
         desk = self
 
@@ -212,6 +216,7 @@ class PreviewDesk:
     def gh(self, argv, timeout: float) -> GhResult:
         call = list(argv[argv.index("api") + 1:])
         if call[-1].endswith("/pulls/42"):
+            self.on_pull_body()
             return GhResult(0, json.dumps({"body": self.pull_body}), "")
         self.gh_calls.append(call)
         return GhResult(0, json.dumps([{**self.pull_comment, "id": 499}, self.pull_comment]), "")
@@ -224,7 +229,7 @@ class PreviewDesk:
     def share(self, state: ownership.State = "owned", ticket: str = TICKET) -> None:
         """Share the repo, with the ticket recorded in this Factory's database."""
         self.reply["issue"]["assignee"] = {"id": ASSIGNEE}
-        self.orch.write_text(SHARED_ORCH, encoding="utf-8")
+        self.orch.write_text(shared_orch(), encoding="utf-8")
         with self.flow.queue.connect() as connection:
             ownership.bind(connection, "alice", 1.0)
             ownership.put(
@@ -585,6 +590,32 @@ def test_accept_refuses_stale_authority(desk: PreviewDesk, capsys, when: str) ->
         assert "write-refused" in capsys.readouterr().err
         assert [row[0] for row in decisions(desk.flow)] == [fingerprint]
     assert desk.mutations() == ([LINEAR_ISSUE_CREATE_MUTATION] * 2 if when == "blocker" else [])
+
+
+@pytest.mark.parametrize("desk", ["github", "linear"], indirect=True)
+@pytest.mark.parametrize("replay", [False, True], ids=["claim", "replay"])
+def test_accept_rechecks_authority_after_pull_body(desk: PreviewDesk, capsys, replay: bool) -> None:
+    desk.share()
+    fingerprint = desk.previewed(capsys)
+    if replay:
+        desk.interrupt_second_create(fingerprint, capsys)
+    desk.orch.write_text(shared_orch("owner", "other"), encoding="utf-8")
+
+    def revoke() -> None:
+        desk.orch.write_text(shared_orch("other"), encoding="utf-8")
+
+    desk.on_pull_body = revoke
+    if replay:
+        assert desk.accept(fingerprint, actor="linear:other") == 7
+        out, err = capsys.readouterr()
+        assert "untrusted-decision-author" in err
+        assert (out, desk.mutations()) == ("", [])
+    else:
+        status = desk.accept(fingerprint)
+        assert (status, decisions(desk.flow), desk.mutations()) == (1, [], [])
+        assert capsys.readouterr() == ("", "linear-split accept: unauthorized\n")
+        assert desk.accept(fingerprint, actor="linear:other") == 0
+        assert desk.relations == [["child-11", "child-12"]]
 
 
 @pytest.mark.parametrize("when", ["before", "reading", "decider-removed", "actor-removed", "invalid-config"])

@@ -1211,18 +1211,20 @@ def _linear_split(argv: list[str]) -> int:
             result = _linear_split_result(
                 source, plan, target, source_reads, client.source.linear_window_requests(),
             )
-            if args.command == "accept":
-                authority = _split_authority(orch_path, args.actor)
-                if authority is None:
-                    return fail("unauthorized", 1)
+            if args.command == "accept" and _split_authority(orch_path, args.actor) is None:
+                return fail("unauthorized", 1)
             if args.command == "accept" and result.proposal is not None:
-                _, approvals = authority
                 if result.proposal.fingerprint != args.fingerprint:
                     return fail("fingerprint-mismatch: the live split is not the one named; preview it again", 5)
                 try:
                     gate.ticket(project.repo, args.ticket)
                 except ForeignTicketError:
                     return fail("not-owned: nothing was created", 6)
+                # The ownership check can fetch the linked PR body while approvers change.
+                authority = _split_authority(orch_path, args.actor)
+                if authority is None:
+                    return fail("unauthorized", 1)
+                _, approvals = authority
                 decision = _claim_split(db, ticket, source.issue_id, parked.plan_comment_id, args.fingerprint, args.actor)
                 if isinstance(decision, str):
                     return fail(f"{decision}: nothing was created", 3 if decision == "not-parked" else 6)
