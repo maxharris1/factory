@@ -443,6 +443,7 @@ def run(
                 account=pair.account,
                 own_login=pair.own_login,
                 source=parsed.source,
+                now=now,
             )
         after_readings = _readings_by_pair(usage_readings.stored(connection) or ()) if stored else prior_readings
         connection.execute(_STATUS_SCHEMA)

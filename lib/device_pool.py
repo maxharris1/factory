@@ -747,6 +747,7 @@ class DevicePool:
                 WHERE job_id IN (SELECT id FROM jobs WHERE state = 'queued')
                 """
             )
+            usage_readings.sweep_ended_jobs(connection, now)
             proof_placement.settle_unstarted(connection, now)
             blocked = placement_blocked(connection, now, config, self.head())
             used = _used(connection, config)
@@ -855,6 +856,16 @@ class DevicePool:
                 f"DELETE FROM {PLACEMENTS_TABLE} WHERE placed_at < ?",
                 (now - BALANCE_WINDOW_SECONDS,),
             )
+            usage_readings.record_job_start(
+                connection,
+                job_id=candidate.id,
+                kind="device",
+                account=account,
+                harness=harness,
+                action=candidate.action,
+                project=candidate.repo,
+                started_at=now,
+            )
             proof_placement.record_claim(
                 connection, candidate.id, harness, account, device.name, now, required=key in requirements
             )
@@ -894,7 +905,9 @@ class DevicePool:
                 raise QueueError(
                     f"slot for job {job_id} belongs to {row['harness']}, not {owner}"
                 )
-            proof_placement.settle_released(connection, job_id, self.queue.now())
+            now = self.queue.now()
+            proof_placement.settle_released(connection, job_id, now)
+            usage_readings.record_job_end(connection, job_id, now)
             connection.execute(
                 f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?",
                 (job_id,),
@@ -1569,6 +1582,7 @@ def orphan_slot(connection: sqlite3.Connection, job_id: str, now: float) -> None
         """,
         (now, job_id),
     )
+    usage_readings.record_job_end(connection, job_id, now)
     connection.execute(f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?", (job_id,))
 
 

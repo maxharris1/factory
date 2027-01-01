@@ -45,7 +45,7 @@ from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal, Protocol
 
-from lib import attention, exposure, job_detail, job_times, job_token, lane_limit, ownership
+from lib import attention, exposure, job_detail, job_times, job_token, lane_limit, ownership, usage_readings
 from lib.handoff import STATES as WORKFLOW_STATES
 from lib.handoff import HandoffError, parse_comment
 from lib.schema import HARNESSES
@@ -496,7 +496,7 @@ class SQLiteJobQueue:
                 connection.commit()
                 return None
             if release_link_drop:
-                release_link_dropped(connection, failed_job_id)
+                release_link_dropped(connection, failed_job_id, now=self.now())
             before = connection.total_changes
             job = self.enqueue_in_transaction(
                 connection,
@@ -1810,7 +1810,9 @@ def claim_order(
 
 def release_unstarted_claim(connection: sqlite3.Connection, job_id: str) -> None:
     """Undo a claim that never started. Its claim token goes too, so T6 never
-    counts the released claim as a check that ran (_may_settle_evidence_check)."""
+    counts the released claim as a check that ran (_may_settle_evidence_check),
+    and so does its usage run, so it is charged none of the account's usage."""
+    usage_readings.discard_job(connection, job_id)
     columns = _columns(connection, "jobs")
     if "claim_token_hash" in columns:
         connection.execute("UPDATE jobs SET claim_token_hash = NULL WHERE id = ?", (job_id,))

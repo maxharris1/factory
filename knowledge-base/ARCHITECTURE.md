@@ -805,6 +805,14 @@ restart, using the highest floor across recorded sources ([live settings tests](
 [Its tests](../tests/test_trace.py) check that the examples match real trace output and that the
 `queue` object holds no ids, machine details or raw provider text.
 
+Each rise in an account's usage is split between the device jobs that ran on it since the last
+reading, by overlapping seconds ([usage history](../lib/usage_readings.py)). A job counts from its
+claim until its slot is freed. A claim that never started counts for nothing: any share it already
+took goes back to the jobs charged for the same rise. A usage drop or a window reset charges nobody and
+marks those jobs. Samples last 14 days and ended jobs 30, except that each account window keeps its
+newest sample, so a replayed reading is never charged twice
+([history tests](../tests/test_headroom_placement.py)).
+
 The dispatcher reads from the ticket's jobs every harness that started writing it, a stopped cloud
 run included. No writer's model family reviews it: routing picks another reviewer even when a `go`
 named that one, an APPROVE from a writer is refused, and a finished build with no reviewer left goes stuck
