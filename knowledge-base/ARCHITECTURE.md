@@ -811,7 +811,15 @@ claim until its slot is freed. A claim that never started counts for nothing: an
 took goes back to the jobs charged for the same rise. A usage drop or a window reset charges nobody and
 marks those jobs. Samples last 14 days and ended jobs 30, except that each account window keeps its
 newest sample, so a replayed reading is never charged twice
-([history tests](../tests/test_headroom_placement.py)).
+([history tests](../tests/test_headroom_placement.py)). Each claim stores a per-window nearest-rank
+p75 cost estimate from ended, non-reset runs inside that 30-day window, falling back from
+`(account, harness, action, project)` through `(account, harness, action)`, `(harness, action)`,
+and `(harness)` when fewer than five samples remain to the default `0.02`
+(`test_the_p75_estimate_comes_from_attributed_history`,
+`test_expired_runs_do_not_count_toward_claim_estimates`). Placement charges each live running job's
+remaining cost `max(0, estimate - attributed)` per window instead of a flat pending charge
+(`test_a_running_job_counts_only_its_remaining_cost` in
+[headroom placement tests](../tests/test_headroom_placement.py)).
 
 The dispatcher reads from the ticket's jobs every harness that started writing it, a stopped cloud
 run included. No writer's model family reviews it: routing picks another reviewer even when a `go`

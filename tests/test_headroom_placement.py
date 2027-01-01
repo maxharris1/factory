@@ -798,13 +798,17 @@ def seed_ended_run(
     cost: float | None,
     crossed_reset: int = 0,
     ended: bool = True,
+    started_at: float | None = None,
+    ended_at: float | None = None,
 ) -> int:
+    start_ts = NOW - 120 if started_at is None else started_at
+    end_ts = None if not ended else (NOW - 60 if ended_at is None else ended_at)
     with queue.connect() as connection:
         usage_readings.ensure_history_tables(connection)
         cur = connection.execute(
             "INSERT INTO usage_jobs (job_id, kind, account, harness, action, project, started_at, ended_at)"
             " VALUES (?, 'device', ?, ?, ?, ?, ?, ?)",
-            (job_id, account, harness, action, project.lower(), NOW - 120, NOW - 60 if ended else None),
+            (job_id, account, harness, action, project.lower(), start_ts, end_ts),
         )
         run_id = int(cur.lastrowid)
         if cost is not None:
@@ -1030,3 +1034,64 @@ def test_the_flat_pending_charge_is_gone(tmp_path: Path) -> None:
         )
         loads = account_loads(connection, config, NOW)
     assert loads.committed["claude-b"]["seven_day"] == pytest.approx(0.12 + usage_readings.DEFAULT_COST)
+
+
+def test_expired_runs_do_not_count_toward_claim_estimates(tmp_path: Path) -> None:
+    resets = {"five_hour": int(NOW) + 5 * HOUR, "seven_day": int(NOW) + 7 * DAY}
+
+    def run_case(subdir: str, fifth_ended_at: float) -> tuple[list[tuple[str, str]], float]:
+        pool, queue, _ = build(tmp_path / subdir, [NOW])
+        for i in range(4):
+            seed_ended_run(
+                queue, job_id=f"fresh-{i}", account="claude-a", harness="claude", action="build",
+                project="owner/repo", window="seven_day", cost=0.12,
+            )
+        seed_ended_run(
+            queue, job_id="edge-run", account="claude-a", harness="claude", action="build",
+            project="owner/repo", window="seven_day", cost=0.12,
+            started_at=fifth_ended_at - 60, ended_at=fifth_ended_at,
+        )
+        observe_windows(queue, "claude-a", {"five_hour": 0.0, "seven_day": 0.0}, NOW - 30, resets)
+        observe_windows(queue, "claude-b", {"five_hour": 0.0, "seven_day": 0.05}, NOW - 30, resets)
+        placed = claims(pool, queue, 2)
+        [(raw_estimate,)] = rows(
+            queue, "SELECT estimate FROM usage_jobs WHERE ended_at IS NULL ORDER BY id LIMIT 1"
+        )
+        return placed, float(json.loads(str(raw_estimate))["seven_day"])
+
+    (tmp_path / "expired").mkdir()
+    expired_placed, expired_estimate = run_case("expired", NOW - 30 * DAY - 1)
+    assert expired_estimate == pytest.approx(usage_readings.DEFAULT_COST)
+    assert expired_placed == [("box", "claude-a"), ("box", "claude-a")]
+
+    (tmp_path / "boundary").mkdir()
+    boundary_placed, boundary_estimate = run_case("boundary", NOW - 30 * DAY)
+    assert boundary_estimate == pytest.approx(0.12)
+    assert boundary_placed == [("box", "claude-a"), ("box", "claude-b")]
+
+    (tmp_path / "fallback").mkdir()
+    _, queue, _ = build(tmp_path / "fallback", [NOW], ONE_ACCOUNT)
+    for i in range(4):
+        seed_ended_run(
+            queue, job_id=f"exact-{i}", account="claude-a", harness="claude", action="build",
+            project="owner/repo", window="seven_day", cost=0.04,
+        )
+    seed_ended_run(
+        queue, job_id="expired-exact", account="claude-a", harness="claude", action="build",
+        project="owner/repo", window="seven_day", cost=0.90,
+        started_at=NOW - 30 * DAY - 61, ended_at=NOW - 30 * DAY - 1,
+    )
+    for i in range(5):
+        seed_ended_run(
+            queue, job_id=f"broader-{i}", account="claude-a", harness="claude", action="build",
+            project="owner/other", window="seven_day", cost=0.06,
+        )
+    with queue.connect() as connection:
+        cost = usage_readings.estimate(
+            connection, account="claude-a", harness="claude", action="build",
+            project="owner/repo", window="seven_day", now=NOW,
+        )
+    assert cost.bucket == "account,harness,action"
+    assert cost.samples == 9
+    assert cost.value == pytest.approx(0.06)
+    assert rows(queue, "SELECT COUNT(*) FROM usage_jobs") == [(10,)], "estimate stays read-only"

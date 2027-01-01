@@ -881,6 +881,7 @@ class DevicePool:
                     action=candidate.action,
                     project=candidate.repo,
                     window=window,
+                    now=now,
                 ).value
                 for window in usage_readings.WINDOWS
             }

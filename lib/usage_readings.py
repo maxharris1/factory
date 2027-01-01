@@ -471,12 +471,19 @@ def estimate(
     action: str,
     project: str,
     window: str,
+    now: float | None = None,
 ) -> Cost:
-    """Nearest-rank p75 cost for one window from ended, non-reset runs."""
+    """Nearest-rank p75 cost for one window from ended, non-reset runs.
+
+    When `now` is given, only runs inside `JOBS_RETENTION_SECONDS` count,
+    matching `_prune_history`.
+    """
     present = tables(connection)
     if JOBS_TABLE not in present or JOB_WINDOWS_TABLE not in present:
         return Cost(DEFAULT_COST, 0, "default")
     normalized_project = project.lower()
+    cutoff_sql = " AND j.ended_at >= ?" if now is not None else ""
+    cutoff_params = (now - JOBS_RETENTION_SECONDS,) if now is not None else ()
     params_by_bucket = (
         (account, harness, action, normalized_project),
         (account, harness, action),
@@ -491,10 +498,10 @@ def estimate(
                 SELECT w.cost
                 FROM {JOBS_TABLE} AS j
                 JOIN {JOB_WINDOWS_TABLE} AS w ON w.usage_job_id = j.id
-                WHERE j.ended_at IS NOT NULL AND w.window = ? AND w.crossed_reset = 0 AND {where}
+                WHERE j.ended_at IS NOT NULL{cutoff_sql} AND w.window = ? AND w.crossed_reset = 0 AND {where}
                 ORDER BY w.cost
                 """,
-                (window, *params),
+                (*cutoff_params, window, *params),
             )
         ]
         if len(costs) >= MIN_BUCKET_SAMPLES:
