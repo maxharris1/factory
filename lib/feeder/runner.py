@@ -22,6 +22,8 @@ from lib.branch_stack import (
     OpenPull,
     abandoned_stack_detail,
     classify_blocker,
+    is_recoverable,
+    predecessors,
     stack_wait,
     stacked_pulls,
 )
@@ -4175,7 +4177,12 @@ class Feeder:
             return None
         return str(row[0])
 
-    def review_base_unless_stacked(self, ticket: TrackedTicket, head: str) -> str | None:
+    def review_base_unless_stacked(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        recover: Callable[[tuple[Blocker, ...]], bool] | None = None,
+    ) -> str | None:
         number = int(ticket.pr_number) if ticket.pr_number else None
         base = ticket.factory.base_branch
         if number is not None:
@@ -4198,6 +4205,7 @@ class Feeder:
             project_bot=ticket.grok_bot, ticket_url=ticket.ticket_url,
             held=f"{ticket.source_issue or '#' + ticket.ticket_id} was not sent to review",
             until="review starts",
+            recover=recover, source_issue=ticket.source_issue,
         )
         return None if wait is not None else base
 
@@ -4293,12 +4301,63 @@ class Feeder:
                 (repo.lower(), *sources),
             ):
                 sources[pr].append((tracker, issue))
-
-        def on_error(number: int, exc: Exception) -> None:
-            self.log(f"feeder: cannot read stack source {repo}#{number}: {safe_ship_error(exc)}")
-
         read_issue = partial(self.github.issue_record, repo)
+        on_error = partial(self._log_stack_read, repo)
         return tuple(classify_blocker(pr, sources[str(pr)], read_issue, on_error) for pr in pulls)
+
+    def _log_stack_read(self, repo: str, number: int, exc: Exception) -> None:
+        self.log(f"feeder: cannot read stack source {repo}#{number}: {safe_ship_error(exc)}")
+
+    def _replacement_lineage(self, repo: str, ticket_id: str, source_issue: str | None) -> frozenset[int]:
+        trusted = self._trusted_authors(self._project_of(github_ref(repo, 1)))
+
+        def read_body(number: int) -> str | None:
+            record = self.github.issue_record(repo, number)
+            return record.body if (record.author or "").lower() in trusted else None
+
+        with self.queue.connect() as connection:
+
+            def sources(where: str, *keys: str) -> list[tuple[str, str]]:
+                return connection.execute(
+                    f"SELECT tracker, issue FROM {FEEDER_TABLE} WHERE repo = ? AND {where}",
+                    (repo.lower(), *keys),
+                ).fetchall()
+
+            def pr_sources(number: int) -> tuple[int, ...]:
+                return tuple(
+                    int(key) for tracker, key in sources("pr_number = ?", str(number))
+                    if tracker == "github" and key.isdecimal()
+                )
+
+            def split_parent_of(number: int) -> int | None:
+                return next((a.parent_issue for a in read_split_ancestors(connection, repo, number)[:1]), None)
+
+            own = sources("(ticket_id = ? OR pr_number = ?)", ticket_id, ticket_id)
+            if not own and source_issue is not None and source_issue.startswith("#"):
+                own = [("github", source_issue[1:])]
+            if any(tracker != "github" or not key.isdecimal() for tracker, key in own):
+                return frozenset()
+            on_error = partial(self._log_stack_read, repo)
+            return frozenset().union(*(
+                predecessors(int(key), read_body, split_parent_of, pr_sources, on_error) for _, key in own
+            ))
+
+    def _recovery_queued(
+        self,
+        repo: str,
+        ticket_id: str,
+        tip: str,
+        source_issue: str | None,
+        blockers: tuple[Blocker, ...],
+        queued_key: str,
+        recover: Callable[[tuple[Blocker, ...]], bool],
+    ) -> bool:
+        with self.queue.connect() as connection:
+            queued = connection.execute("SELECT head FROM jobs WHERE dedupe_key = ?", (queued_key,)).fetchone()
+        if queued is not None:
+            return queued[0] == tip
+        lineage = self._replacement_lineage(repo, ticket_id, source_issue)
+        return is_recoverable(blockers, lineage) and recover(blockers)
 
     def _stack_hold(
         self,
@@ -4313,6 +4372,8 @@ class Feeder:
         ticket_url: str | None,
         held: str,
         until: str,
+        recover: Callable[[tuple[Blocker, ...]], bool] | None = None,
+        source_issue: str | None = None,
     ) -> Wait | None:
         pulls = stacked_pulls(self.github, repo, base, tip, own)
         if not pulls:
@@ -4326,10 +4387,18 @@ class Feeder:
             "ticket_url": ticket_url,
             "pulls": list(pulls),
         }
+        wake_head = None
         if abandoned:
             prefix = ABANDONED_STACK_WAKE
             stack = ",".join(str(b.pr) for b in abandoned)
             outcome: Literal["decision", "queued"] = "decision"
+            queued_key = f"{prefix}{repo.lower()}:{ticket_id}:{stack}:queued"
+            if (
+                recover is not None
+                and len(abandoned) == len(blockers)
+                and self._recovery_queued(repo, ticket_id, tip, source_issue, blockers, queued_key, recover)
+            ):
+                outcome, wake_head = "queued", tip
             identity = f"{ticket_id}:{stack}:{outcome}"
             detail.update(
                 detail=abandoned_stack_detail(held, wait, blockers, outcome),
@@ -4349,6 +4418,7 @@ class Feeder:
                 recipient="grok",
                 source_comment_id=f"{prefix}{identity}",
                 timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
+                head=wake_head,
                 detail=json.dumps(detail, sort_keys=True),
             ),
             dedupe_key=f"{prefix}{repo.lower()}:{identity}",

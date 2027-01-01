@@ -158,8 +158,14 @@ commits of another open PR holds the ticket until that PR merges or closes.
 The feeder counts a blocker as abandoned only when fresh `issue_record`
 reads confirm every source mapped in `feeder_items` is a GitHub issue closed
 as `not_planned`. Grok gets one `feeder-stack-abandoned:` wake per set of
-abandoned blockers. With none confirmed, Grok gets the usual `blocked` wake
-per stack. Both paths keep the hold.
+abandoned blockers and outcome. With none confirmed, Grok gets the usual
+`blocked` wake per stack. Both paths keep the hold. Before review, when every
+blocker is abandoned and the ticket replaces each one, the feeder calls the
+`recover` hook if its caller passed one, and the wake says recovery was queued
+if the hook returns True. Replacement comes from `replaces #n` in issues a
+trusted login wrote, followed as a chain; a split part inherits what its parent
+replaces. Once queued, the same blocker set is never recovered again: a later
+head that still carries it needs a decision.
 
 Priority order (#258, #1050, lib/queue.py rank): a ticket's tier first, then
 urgent, then bug, then how many of this poll's candidates it unblocks

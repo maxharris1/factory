@@ -1,12 +1,24 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+import re
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from lib.feeder_gates import Wait, github_ref
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
+
+from lib.feeder_gates import Wait, github_ref, limit_references
+from lib.followups import split_parent
 
 ABANDONED_STACK_WAKE = "feeder-stack-abandoned:"
+_MARKDOWN = limit_references(MarkdownIt("commonmark").enable("strikethrough"))
+_REF = r"(?:(?:PR|pull request|issue)s?\s+)?#[1-9]\d{0,17}\b"
+_REPLACES = re.compile(
+    rf"\breplaces:?\s+{_REF}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_REF})*", re.IGNORECASE
+)
+_NUMBER = re.compile(r"#(\d+)")
+_SENTENCE_END = re.compile(r"[.!?;\n]")
 
 
 class IssueStatus(Protocol):
@@ -50,6 +62,82 @@ def classify_blocker(
                 on_error(number, exc)
             abandoned = False
     return Blocker(pr, issues, abandoned)
+
+
+def _prose_with_nul_for_other_spans(tokens: Iterable[Token]) -> str:
+    text = []
+    cut = 0
+    for token in tokens:
+        if token.type in ("s_open", "s_close", "link_open", "link_close"):
+            cut += token.nesting
+        elif token.type in ("softbreak", "hardbreak"):
+            text.append("\n")
+        elif token.type == "text" and not cut:
+            text.append(token.content)
+        elif not token.nesting:
+            text.append("\0")
+    return "".join(text)
+
+
+def _sentence_has_another_subject(text: str, verb: int) -> bool:
+    return _NUMBER.search(_SENTENCE_END.split(text[:verb])[-1]) is not None
+
+
+def replaces_refs(body: str) -> tuple[int, ...]:
+    found: list[int] = []
+    quoted = 0
+    for token in _MARKDOWN.parse(body):
+        if token.type in ("blockquote_open", "blockquote_close"):
+            quoted += token.nesting
+        elif token.type == "inline" and not quoted:
+            text = _prose_with_nul_for_other_spans(token.children or ())
+            for match in _REPLACES.finditer(text):
+                if not _sentence_has_another_subject(text, match.start()):
+                    found += map(int, _NUMBER.findall(match.group()))
+    return tuple(dict.fromkeys(found))
+
+
+def predecessors(
+    ticket: int,
+    read_body: Callable[[int], str | None],
+    split_parent_of: Callable[[int], int | None],
+    pr_sources: Callable[[int], Collection[int]],
+    on_error: Callable[[int, Exception], None],
+    *,
+    max_depth: int = 16,
+) -> frozenset[int]:
+    """The issues and PRs the ticket replaces, directly or through a chain of up to max_depth steps.
+
+    A split part inherits what its parent replaces; the parent itself is not replaced.
+    """
+    found: set[int] = set()
+    seen = {ticket}
+    level = [ticket]
+    for _ in range(max_depth):
+        reached: list[int] = []
+        for number in level:
+            try:
+                body = read_body(number) or ""
+            except Exception as exc:
+                on_error(number, exc)
+                body = ""
+            for ref in replaces_refs(body):
+                sources = pr_sources(ref)
+                found.update((ref, *sources))
+                reached += sources or (ref,)
+            parent = split_parent_of(number) or split_parent(body)
+            if parent is not None:
+                reached.append(parent)
+        level = [number for number in dict.fromkeys(reached) if number not in seen]
+        seen.update(level)
+    return frozenset(found - {ticket})
+
+
+def is_recoverable(blockers: Sequence[Blocker], lineage: Collection[int]) -> bool:
+    return bool(blockers) and all(
+        blocker.abandoned and not {blocker.pr, *blocker.source_issues}.isdisjoint(lineage)
+        for blocker in blockers
+    )
 
 
 def abandoned_stack_detail(
