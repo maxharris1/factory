@@ -151,13 +151,15 @@ way, but leaves the natural label on, which releases nothing. The ancestry is re
 on every poll until the feed begins, and a ticket whose ancestry cannot be read waits for
 the next poll.
 
-Stacked branches (#205, lib/branch_stack.py): a ticket whose branch already
-exists and carries commits of another open PR is `waiting-blocked` until
-that PR merges, with one Grok `blocked` wake per set of such PRs. The branch
-is read at intake when it already exists, and again before a builder's
-ready queues review, so a branch stacked during its build waits there too.
-The branch is compared against its open PR's base, or against the recorded
-base when it has no PR.
+Stacked branches (#205, #8199, lib/branch_stack.py)
+The feeder checks an existing branch at intake and again before review,
+against its open PR's base or the recorded base if it has no PR. Carrying
+commits of another open PR holds the ticket until that PR merges or closes.
+The feeder counts a blocker as abandoned only when fresh `issue_record`
+reads confirm every source mapped in `feeder_items` is a GitHub issue closed
+as `not_planned`. Grok gets one `feeder-stack-abandoned:` wake per set of
+abandoned blockers. With none confirmed, Grok gets the usual `blocked` wake
+per stack. Both paths keep the hold.
 
 Priority order (#258, #1050, lib/queue.py rank): a ticket's tier first, then
 urgent, then bug, then how many of this poll's candidates it unblocks

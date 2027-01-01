@@ -95,12 +95,16 @@ def test_a_branch_carrying_an_open_prs_commits_waits_with_one_wake(tmp_path: Pat
     assert "#113" in detail["detail"] and BRANCH in detail["detail"]
 
 
-def test_the_held_ticket_feeds_on_its_own_branch_once_the_pr_merges(tmp_path: Path) -> None:
-    feeder, _, github, _ = make_feeder(tmp_path, github=stacked_github())
+@pytest.mark.parametrize("merged", [True, False])
+def test_blocker_merged_or_closed_releases_the_hold_at_intake(tmp_path: Path, merged: bool) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path, github=stacked_github())
+    map_blocker(queue, 113, "108", state="fed")
+    github.filed[HOME, 108] = {"state": "open", "body": "", "labels": ()}
     assert feeder.feed_once().fed == ()
+    assert rows(tmp_path / "orch.db")["205"]["state"] == "waiting-blocked"
+    assert grok_wakes(tmp_path)[0]["source_comment_id"] == "feeder-stack:205:113"
 
-    github.pulls[(HOME, 113)]["merged"] = True
-    github.pulls[(HOME, 113)]["state"] = "closed"
+    github.pulls[HOME, 113].update(merged=merged, state="closed")
     report = feeder.feed_once()
 
     assert len(report.fed) == 1
@@ -663,8 +667,160 @@ def reviews(queue) -> list:
     return [job for job in queue.outstanding() if job.request.action == "review"]
 
 
-def test_a_branch_stacked_during_its_build_is_held_before_review(tmp_path: Path) -> None:
+def map_blocker(queue, pr: int, issue: str, tracker: str = "github", state: str = "abandoned") -> None:
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk,"
+            " issue_created_at, pr_number, first_seen_at, seen_at)"
+            " VALUES (?, ?, ?, 't', 'claude', ?, 'low', 1, ?, 1, 1)",
+            (HOME, issue, tracker, state, str(pr)),
+        )
+
+
+@pytest.mark.parametrize("sources", [
+    [("open", "reopened")],
+    [("open", "not_planned")],
+    [("closed", "completed")],
+    [("closed", None)],
+    [],
+    [("closed", "not_planned"), ("open", None)],
+], ids=["reopened", "stale-reason", "completed", "unknown", "missing", "mixed"])
+def test_reopened_completed_or_missing_blocker_issue_keeps_generic_hold(tmp_path: Path, sources) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path, github=stacked_github())
+    for number, (state, reason) in enumerate(sources, start=108):
+        map_blocker(queue, 113, str(number))
+        github.filed[HOME, number] = {"state": state, "reason": reason, "body": ""}
+
+    assert feeder.feed_once().blocked == 1
+    assert [call for call in github.calls if call.startswith("issue-record:")] == [
+        f"issue-record:{HOME}#{number}" for number in range(108, 108 + len(sources))
+    ]
+    assert rows(tmp_path / "orch.db")["205"]["waiting_reason"] == (
+        f"waiting on #113 (branch {BRANCH} carries its commits)"
+    )
+    [wake] = grok_wakes(tmp_path)
+    assert wake["source_comment_id"] == "feeder-stack:205:113"
+    assert "it feeds once that merges." in json.loads(wake["detail"])["detail"]
+
+
+def test_unreadable_blocker_issue_keeps_generic_hold_until_confirmed(tmp_path: Path) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path, github=stacked_github())
+    map_blocker(queue, 113, "108")
+    github.filed[HOME, 108] = {"state": "closed", "reason": "not_planned", "body": ""}
+    read = github.issue_record
+
+    def unavailable(repo, number):
+        raise GitHubAdapterError("issue read failed")
+
+    github.issue_record = unavailable
+    assert feeder.feed_once().blocked == 1
+    [wake] = grok_wakes(tmp_path)
+    assert wake["source_comment_id"] == "feeder-stack:205:113"
+
+    github.issue_record = read
+    assert feeder.feed_once().blocked == 1
+    assert {wake["source_comment_id"] for wake in grok_wakes(tmp_path)} == {
+        "feeder-stack:205:113", "feeder-stack-abandoned:205:113:decision",
+    }
+
+
+def test_abandoned_blocker_wake_on_first_poll_then_reopened_issue(tmp_path: Path) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path, github=stacked_github())
+    map_blocker(queue, 113, "108")
+    github.filed[HOME, 108] = {"state": "closed", "reason": "not_planned", "body": ""}
+    assert feeder.feed_once().blocked == 1
+    [wake] = grok_wakes(tmp_path)
+    assert wake["source_comment_id"] == "feeder-stack-abandoned:205:113:decision"
+
+    github.filed[HOME, 108].update(state="open", reason="reopened")
+    assert feeder.feed_once().blocked == 1
+    assert {wake["source_comment_id"] for wake in grok_wakes(tmp_path)} == {
+        "feeder-stack:205:113", "feeder-stack-abandoned:205:113:decision",
+    }
+
+
+@pytest.mark.parametrize("tracker,key,mixed", [
+    ("linear", "AUT-7", False), ("linear", "108", True), ("github", "0", True), ("github", "invalid", True),
+])
+def test_abandoned_linear_ticket_or_invalid_mapping_skips_issue_read(
+    tmp_path: Path, tracker: str, key: str, mixed: bool,
+) -> None:
+    feeder, queue, github, _ = make_feeder(tmp_path, github=stacked_github())
+    map_blocker(queue, 113, key, tracker)
+    if mixed:
+        map_blocker(queue, 113, "107")
+        github.filed[HOME, 107] = {"state": "closed", "reason": "not_planned", "body": ""}
+
+    assert feeder.feed_once().blocked == 1
+    assert not any(call.startswith("issue-record:") for call in github.calls)
+    [wake] = grok_wakes(tmp_path)
+    assert wake["source_comment_id"] == "feeder-stack:205:113"
+
+
+@pytest.mark.parametrize("stage", ["intake", "review"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_abandoned_blocker_wake_is_distinct_sent_once_and_after_a_generic_wake(
+    tmp_path: Path, stage: str, mixed: bool,
+) -> None:
+    if stage == "review":
+        dispatcher, queue, github, source = build_ready(tmp_path)
+        ticket = "501"
+
+        def poll_held():
+            dispatcher.poll_once(source)
+            assert reviews(queue) == []
+    else:
+        feeder, queue, github, _ = make_feeder(tmp_path, github=stacked_github())
+        dispatcher = dispatcher_for(tmp_path, queue)
+        ticket = "205"
+
+        def poll_held():
+            assert feeder.feed_once().blocked == 1
+            dispatcher._deliver_grok_jobs(set())
+
+    github.branches[HOME, "other"] = B
+    github.pulls[HOME, 982] = dict(github.pulls[HOME, 113], head="other")
+    for pr, number in [(113, 925), (113, 926), (982, 980)]:
+        map_blocker(queue, pr, str(number), state="done" if pr == 982 else "abandoned")
+        github.filed[HOME, number] = {"state": "open", "body": "", "labels": ()}
+
+    poll_held()
+    delivery = dispatcher.grok_delivery
+    [generic] = delivery.jobs
+    assert generic.request.source_comment_id == f"feeder-stack:{ticket}:113,982"
+    assert generic.dedupe_key == f"feeder-stack:{HOME}:{ticket}:113,982"
+    for number in ([925, 926] if mixed else [925, 926, 980]):
+        github.filed[HOME, number].update(state="closed", reason="not_planned")
+    poll_held()
+    if mixed:
+        github.pulls[HOME, 982]["state"] = "closed"
+    poll_held()
+
+    assert len(grok_wakes(tmp_path)) == len(delivery.jobs) == len(set(delivery.logical_keys)) == 2
+    wake = delivery.jobs[1]
+    abandoned = "113" if mixed else "113,982"
+    assert wake.request.source_comment_id == f"feeder-stack-abandoned:{ticket}:{abandoned}:decision"
+    assert wake.dedupe_key == f"feeder-stack-abandoned:{HOME}:{ticket}:{abandoned}:decision"
+    detail = json.loads(wake.request.detail)
+    assert detail["pulls"] == [113, 982]
+    assert detail["outcome"] == "decision"
+    assert detail["active"] == ([982] if mixed else [])
+    expected = [{"pr": 113, "issues": [925, 926]}]
+    if not mixed:
+        expected.append({"pr": 982, "issues": [980]})
+    assert detail["abandoned"] == expected
+    message = detail["detail"]
+    assert "#113 (issues #925, #926)" in message
+    assert ("Still blocked by #982" if mixed else "#982 (issue #980)") in message
+    assert "not_planned" in message and "will not merge" in message
+    assert message.endswith("A decision is needed.")
+
+
+@pytest.mark.parametrize("merged", [True, False])
+def test_blocker_merged_or_closed_releases_the_hold_before_review(tmp_path: Path, merged: bool) -> None:
     dispatcher, queue, github, source = build_ready(tmp_path)
+    map_blocker(queue, 113, "108", state="fed")
+    github.filed[HOME, 108] = {"state": "open", "body": "", "labels": ()}
 
     dispatcher.poll_once(source)
     dispatcher.poll_once(source)
@@ -673,8 +829,9 @@ def test_a_branch_stacked_during_its_build_is_held_before_review(tmp_path: Path)
     wakes = grok_wakes(tmp_path)
     assert len(wakes) == 1, "one wake however many polls hold it"
     assert json.loads(wakes[0]["detail"])["pulls"] == [113]
+    assert wakes[0]["source_comment_id"] == "feeder-stack:501:113"
 
-    github.pulls[(HOME, 113)].update(merged=True, state="closed")
+    github.pulls[HOME, 113].update(merged=merged, state="closed")
     dispatcher.poll_once(source)
 
     assert [job.request.head for job in reviews(queue)] == [C]
