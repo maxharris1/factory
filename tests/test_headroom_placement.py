@@ -625,6 +625,54 @@ def test_discarded_shares_go_to_the_jobs_that_overlapped_each_interval(tmp_path:
     assert rows(queue, "SELECT COUNT(*) FROM usage_job_windows") == [(2,)], "usage only they overlapped is idle"
 
 
+@pytest.mark.parametrize("path", ["DevicePool", "job_state"])
+@pytest.mark.parametrize("delivered", [58, 70], ids=["before the claim", "after the requeue"])
+def test_a_claim_made_after_a_reading_was_split_gives_nothing_back(tmp_path: Path, delivered: int, path: str) -> None:
+    """The reading is dated 60, so the claim at 59 seems to overlap it even when it came at 58."""
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    rollout(queue, "claude-a", 10, NOW, NOW, now=NOW)
+    running = start(pool, queue, "running")
+    occupy(queue, running, 20, 30)
+    if delivered == 58:
+        rollout(queue, "claude-a", 30, NOW + 60, NOW + 58, now=NOW + 58)
+    now[0] = NOW + 59
+    unstarted = start(pool, queue, "unstarted")
+    occupy(queue, unstarted, 21)
+    now[0] = NOW + 65
+    if path == "DevicePool":
+        assert pool.requeue_unstarted(unstarted, owner="claude", runner=21, reason="gone")
+    else:
+        requeue_unstarted(queue, unstarted, 21, NOW + 65)
+    if delivered == 70:
+        rollout(queue, "claude-a", 30, NOW + 60, NOW + 70, now=NOW + 70)
+    rollout(queue, "claude-a", 40, NOW + 120, NOW + 120, now=NOW + 120)
+    now[0] = NOW + 120
+    assert pool.release(running, owner="claude")
+
+    assert attributed(queue, running) == pytest.approx((0.10, 0.40, 0.30, 0))
+
+
+def test_a_discarded_share_is_the_one_charged_before_another_job_ended_or_started(tmp_path: Path) -> None:
+    """A reading dated 60 comes at 57: three open jobs split it, then one ends at 58 and another starts at 59."""
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    rollout(queue, "claude-a", 10, NOW, NOW, now=NOW)
+    first, ended, unstarted = (start(pool, queue, name) for name in ("first", "ended", "unstarted"))
+    occupy(queue, unstarted, 21)
+    rollout(queue, "claude-a", 40, NOW + 60, NOW + 57, now=NOW + 57)
+    now[0] = NOW + 58
+    assert pool.release(ended, owner="claude")
+    now[0] = NOW + 59
+    late = start(pool, queue, "late")
+    requeue_unstarted(queue, unstarted, 21, NOW + 65)
+
+    assert attributed(queue, first) == pytest.approx((0.10, 0.40, 0.15, 0))
+    assert attributed(queue, ended) == pytest.approx((0.10, 0.40, 0.15, 0))
+    assert rows(queue, "SELECT job_id FROM usage_jobs ORDER BY id") == [(first,), (ended,), (late,)]
+    assert rows(queue, "SELECT COUNT(*) FROM usage_job_windows") == [(2,)], "the late job was not there to share it"
+
+
 def test_discarding_a_claim_leaves_a_reset_uncharged(tmp_path: Path) -> None:
     now = [NOW]
     pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)

@@ -72,8 +72,9 @@ code, is `<harness>-default`.
 `usage_samples` row, and its rise over the account's last sample is split
 between the `usage_jobs` runs that overlap the two, by overlapping seconds,
 into `usage_job_windows.cost`. A rise across a window reset or a drop in usage
-is discarded and marks those runs `crossed_reset`. A claim that never started
-gives its shares back to the runs that overlapped them (`discard_job`).
+is discarded and marks those runs `crossed_reset`. The sample's `shares` keeps
+what each run was charged, so a claim that never started gives exactly its own
+shares back to the runs it split them with (`discard_job`).
 Retention runs on every claim and every `store`. It keeps each account window's
 newest sample at any age, so a replayed reading is never charged twice.
 
@@ -91,7 +92,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from itertools import pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -222,6 +222,7 @@ _HISTORY_DDL = (
         used REAL NOT NULL,
         resets_at INTEGER,
         observed_at REAL NOT NULL,
+        shares TEXT NOT NULL DEFAULT '{{}}',
         PRIMARY KEY (account, window, observed_at)
     )
     """,
@@ -450,26 +451,33 @@ def record_job_end(connection: sqlite3.Connection, job_id: str, ended_at: float)
 
 
 def discard_job(connection: sqlite3.Connection, job_id: str) -> None:
-    """Forget job_id's open run, giving its shares back to the runs that
-    overlapped them; its ended runs stay."""
+    """Forget job_id's open run, giving each share it was charged to the runs
+    charged for the same rise, in proportion; its ended runs stay."""
     if JOBS_TABLE not in tables(connection):
         return
     for run, account, started_at in connection.execute(
         f"SELECT id, account, started_at FROM {JOBS_TABLE} WHERE job_id = ? AND ended_at IS NULL", (job_id,)
     ).fetchall():
         for window in WINDOWS:
-            samples = connection.execute(
-                f"""
-                SELECT used, resets_at, observed_at FROM {SAMPLES_TABLE}
-                WHERE account = ? AND window = ? AND observed_at >= COALESCE(
-                    (SELECT MAX(observed_at) FROM {SAMPLES_TABLE} WHERE account = ? AND window = ? AND observed_at <= ?), 0
+            for sample_at, charged in connection.execute(
+                f"SELECT observed_at, shares FROM {SAMPLES_TABLE} WHERE account = ? AND window = ? AND observed_at > ?",
+                (account, window, started_at),
+            ).fetchall():
+                shares = json.loads(charged)
+                freed = shares.pop(str(run), None)
+                if freed is None:
+                    continue
+                total = sum(shares.values())
+                extra = {other: freed * cost / total for other, cost in shares.items()}
+                kept = json.dumps({other: cost + extra[other] for other, cost in shares.items()})
+                connection.executemany(
+                    f"UPDATE {JOB_WINDOWS_TABLE} SET cost = cost + ? WHERE usage_job_id = ? AND window = ?",
+                    [(cost, int(other), window) for other, cost in extra.items()],
                 )
-                ORDER BY observed_at
-                """,
-                (account, window, account, window, started_at),
-            ).fetchall()
-            for previous, sample in pairwise(samples):
-                _split_rise(connection, account, window, tuple(previous), tuple(sample), discarded=run)
+                connection.execute(
+                    f"UPDATE {SAMPLES_TABLE} SET shares = ? WHERE account = ? AND window = ? AND observed_at = ?",
+                    (kept, account, window, sample_at),
+                )
     _delete_jobs(connection, "job_id = ? AND ended_at IS NULL", job_id)
 
 
@@ -916,12 +924,13 @@ def _record_history(connection: sqlite3.Connection, account: str, readings: list
         ).fetchone()
         if previous is not None and sample_at <= previous[2]:
             continue
+        sample = (r.used, r.resets_at, sample_at)
+        shares = {} if previous is None else _split_rise(connection, account, r.window, tuple(previous), sample)
         connection.execute(
-            f"INSERT INTO {SAMPLES_TABLE} (account, window, used, resets_at, observed_at) VALUES (?, ?, ?, ?, ?)",
-            (account, r.window, r.used, r.resets_at, sample_at),
+            f"INSERT INTO {SAMPLES_TABLE} (account, window, used, resets_at, observed_at, shares)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (account, r.window, *sample, json.dumps(shares)),
         )
-        if previous is not None:
-            _split_rise(connection, account, r.window, tuple(previous), (r.used, r.resets_at, sample_at))
     _prune_history(connection, now)
 
 
@@ -931,10 +940,8 @@ def _split_rise(
     window: str,
     previous: tuple[float, int | None, float],
     sample: tuple[float, int | None, float],
-    discarded: int | None = None,
-) -> None:
-    """Split the rise between the runs that overlap it or, given a discarded
-    run, split only that run's share of it between the others."""
+) -> dict[int, float]:
+    """Charge the rise to the runs that overlap it; each charged run's share."""
     was_used, was_resets_at, was_at = previous
     used, resets_at, sample_at = sample
     overlaps = connection.execute(
@@ -953,17 +960,11 @@ def _split_rise(
     )
     rise = 0.0 if crossed else used - was_used
     total = sum(seconds for _, seconds in overlaps)
-    if discarded is not None:
-        kept = [(run, seconds) for run, seconds in overlaps if run != discarded]
-        kept_total = sum(seconds for _, seconds in kept)
-        if not kept:
-            return
-        rise *= (total - kept_total) / total
-        overlaps, total = kept, kept_total
+    shares = {run: rise * seconds / total for run, seconds in overlaps}
     connection.executemany(
-        _ADD_JOB_WINDOW,
-        [(run, window, was_used, used, rise * seconds / total, int(crossed)) for run, seconds in overlaps],
+        _ADD_JOB_WINDOW, [(run, window, was_used, used, share, int(crossed)) for run, share in shares.items()]
     )
+    return {run: share for run, share in shares.items() if share > 0}
 
 
 def _omissions(newest: list[tuple[float, int]]) -> int:
