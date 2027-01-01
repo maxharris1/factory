@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lib import usage_readings
+from lib import job_state, usage_readings
 from lib.device_pool import (
     PENDING_CHARGE,
     UNREAD_HEADROOM,
@@ -20,7 +21,7 @@ from lib.device_pool import (
 )
 from lib.dispatcher import Dispatcher
 from lib.machines_yml import MachinesConfig, load_machines_yml
-from lib.queue import JobRequest, SQLiteJobQueue
+from lib.queue import JobRequest, SQLiteJobQueue, _ensure_job_events
 from lib.usage_readings import parse_get_usage
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 from tests.test_pair_placement import claims, local, remote
@@ -477,3 +478,143 @@ def test_usage_history_is_pruned_and_unstarted_requeue_is_discarded(tmp_path: Pa
     observe(queue, 0.50, NOW + 31 * DAY)
     assert rows(queue, "SELECT started_at, ended_at FROM usage_jobs") == [(NOW + 60, None)], "an open job is kept"
     assert rows(queue, "SELECT COUNT(*) FROM usage_job_windows") == [(1,)]
+
+
+def rollout(
+    queue: SQLiteJobQueue, account: str, used_percent: float, at: float, seen: float, **stored: float
+) -> None:
+    event = {
+        "timestamp": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+        "rate_limits": {"primary": {"window_minutes": 300, "used_percent": used_percent, "resets_at": RESETS_AT}},
+    }
+    with queue.connect() as connection:
+        usage_readings.store(
+            connection,
+            harness="codex",
+            bot="codex-bot",
+            device="box",
+            job_id="probe",
+            readings=usage_readings.parse_codex(event, seen),
+            account=account,
+            **stored,
+        )
+
+
+def test_replayed_readings_stay_ignored_after_their_samples_are_pruned(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    job_id = start(pool, queue, "replayed")
+    for used, at in ((10, NOW), (20, NOW + 60), (30, NOW + 120)):
+        rollout(queue, "claude-a", used, at, at)
+    now[0] = NOW + 120
+    assert pool.release(job_id, owner="claude")
+    assert attributed(queue, job_id) == pytest.approx((0.10, 0.30, 0.20, 0))
+
+    later = NOW + 15 * DAY
+    rollout(queue, "codex-b", 5, later, later)
+    for used, at in ((10, NOW), (20, NOW + 60), (30, NOW + 120)):
+        rollout(queue, "claude-a", used, at, later)
+
+    assert attributed(queue, job_id) == pytest.approx((0.10, 0.30, 0.20, 0)), "a replay is never charged again"
+    assert rows(queue, "SELECT observed_at FROM usage_samples WHERE account = 'claude-a'") == [
+        (NOW + 120,),
+    ], "only the newest sample outlives retention"
+    rollout(queue, "claude-a", 40, NOW + 180, later)
+    assert rows(queue, "SELECT MAX(observed_at) FROM usage_samples WHERE account = 'claude-a'") == [(NOW + 180,)]
+
+
+@pytest.mark.parametrize("path", ["requeue_unstarted", "requeue_unreachable", "fail_lagging", "queue.release"])
+def test_a_claim_that_never_started_leaves_its_usage_to_the_running_job(tmp_path: Path, path: str) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    observe(queue, 0.10, NOW)
+    running, unstarted = start(pool, queue, "running"), start(pool, queue, "unstarted")
+    with queue.connect() as connection:
+        connection.execute("UPDATE device_slots SET runner_pid = 20, worker_pid = 30 WHERE job_id = ?", (running,))
+        connection.execute("UPDATE device_slots SET runner_pid = 21 WHERE job_id = ?", (unstarted,))
+
+    now[0] = NOW + 5
+    guard = {"reason": "gone", "slot_guard": "runner_pid = ? AND worker_pid IS NULL", "slot_params": (21,)}
+    with queue.connect() as connection:
+        if path == "requeue_unstarted":
+            assert job_state.requeue_unstarted(
+                connection, unstarted, now=now[0], event=job_state.RELEASED_UNSTARTED, **guard
+            )
+        elif path == "requeue_unreachable":
+            assert job_state.requeue_unreachable(connection, unstarted, device="box", now=now[0], **guard)
+        elif path == "fail_lagging":
+            assert job_state.fail_lagging(connection, unstarted, now=now[0], **guard)
+    if path == "queue.release":
+        queue.release(unstarted, owner="claude")
+
+    observe(queue, 0.30, NOW + 60)
+    assert attributed(queue, running) == pytest.approx((0.10, 0.30, 0.20, 0))
+    assert rows(queue, "SELECT job_id FROM usage_jobs") == [(running,)]
+
+
+@pytest.mark.parametrize("path", ["t6-retry", "requeue"])
+def test_a_link_dropped_run_is_charged_until_its_slot_is_freed(tmp_path: Path, path: str) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    rollout(queue, "claude-a", 10, NOW, NOW)
+    now[0] = NOW + 100
+    job_id = start(pool, queue, "dropped")
+    with queue.connect() as connection:
+        connection.execute("UPDATE device_slots SET worker_tag = 'tag' WHERE job_id = ?", (job_id,))
+        connection.execute("UPDATE jobs SET state = 'failed', failure_handled = 0 WHERE id = ?", (job_id,))
+        _ensure_job_events(connection)
+        detail = f"box: no certain answer{job_state.LINK_DROP_TAG}tag"
+        job_state.record_job_event(connection, job_id, job_state.LINK_DROP, detail, NOW + 200)
+
+    now[0] = NOW + 300
+    if path == "t6-retry":
+        retry = JobRequest("owner/repo", "dropped", "build", "claude", "go-retry", 5400, attempt=2)
+        assert queue.enqueue_retry(job_id, retry, dedupe_key="retry", release_link_drop=True)
+    else:
+        with queue.connect() as connection:
+            assert job_state.requeue_link_drop(connection, job_id, now=now[0], reason="link drop")
+    assert pool.placement(job_id) is None
+
+    rollout(queue, "claude-a", 15, NOW + 50, NOW + 310)
+    rollout(queue, "claude-a", 35, NOW + 300, NOW + 320)
+    assert rows(queue, "SELECT started_at, ended_at FROM usage_jobs") == [(NOW + 100, NOW + 300)]
+    assert attributed(queue, job_id) == pytest.approx((0.15, 0.35, 0.20, 0))
+
+
+def test_a_cached_reading_never_ends_a_freed_run_before_the_reading_was_stored(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    rollout(queue, "claude-a", 10, NOW, NOW, now=NOW)
+    now[0] = NOW + 100
+    job_id = start(pool, queue, "freed")
+    with queue.connect() as connection:
+        connection.execute("DELETE FROM device_slots WHERE job_id = ?", (job_id,))
+
+    rollout(queue, "claude-a", 15, NOW + 50, NOW + 310, now=NOW + 310)
+    rollout(queue, "claude-a", 35, NOW + 300, NOW + 320, now=NOW + 320)
+    assert rows(queue, "SELECT started_at, ended_at FROM usage_jobs") == [(NOW + 100, NOW + 310)]
+    assert attributed(queue, job_id) == pytest.approx((0.15, 0.35, 0.20, 0))
+
+
+@pytest.mark.parametrize("probed", [True, False], ids=["probe without a number", "no probe"])
+def test_ended_jobs_are_pruned_without_a_numeric_reading(tmp_path: Path, probed: bool) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    for day in range(92):
+        now[0] = NOW + day * DAY
+        job_id = start(pool, queue, f"day-{day}")
+        now[0] += 120
+        assert pool.release(job_id, owner="claude")
+        with queue.connect() as connection:
+            connection.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (job_id,))
+        if probed:
+            with queue.connect() as connection:
+                usage_readings.store(
+                    connection, harness="claude", bot="claude-bot", device="box", job_id="probe",
+                    readings=[usage_readings.missing("five_hour", now[0] + 60)], account="claude-a",
+                )
+
+    [(count, oldest)] = rows(queue, "SELECT COUNT(*), MIN(ended_at) FROM usage_jobs")
+    last_write = now[0] + 60 if probed else now[0] - 120
+    assert oldest >= last_write - 30 * DAY
+    assert count == (30 if probed else 31), "jobs inside the 30 days stay"

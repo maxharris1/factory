@@ -72,7 +72,9 @@ code, is `<harness>-default`.
 `usage_samples` row, and its rise over the account's last sample is split
 between the `usage_jobs` runs that overlap the two, by overlapping seconds,
 into `usage_job_windows.cost`. A rise across a window reset or a drop in usage
-is discarded and marks those runs `crossed_reset`.
+is discarded and marks those runs `crossed_reset`. Retention runs on every claim
+and every `store`. It keeps each account window's newest sample at any age, so a
+replayed reading is never charged twice.
 
 Nothing here opens a file or runs a process: readings come from parsed
 CLI output and orch.db rows only. The one exception is `migrate`, which has
@@ -426,6 +428,7 @@ def record_job_start(
     started_at: float,
 ) -> None:
     ensure_history_tables(connection)
+    _prune_history(connection, started_at)
     record_job_end(connection, job_id, started_at)
     connection.execute(
         f"""
@@ -455,6 +458,19 @@ def _delete_jobs(connection: sqlite3.Connection, where: str, value: str | float)
         f"DELETE FROM {JOB_WINDOWS_TABLE} WHERE usage_job_id IN (SELECT id FROM {JOBS_TABLE} WHERE {where})", (value,)
     )
     connection.execute(f"DELETE FROM {JOBS_TABLE} WHERE {where}", (value,))
+
+
+def _prune_history(connection: sqlite3.Connection, now: float) -> None:
+    connection.execute(
+        f"""
+        DELETE FROM {SAMPLES_TABLE} AS old WHERE observed_at < ? AND EXISTS (
+            SELECT 1 FROM {SAMPLES_TABLE} AS newer
+            WHERE newer.account = old.account AND newer.window = old.window AND newer.observed_at > old.observed_at
+        )
+        """,
+        (now - SAMPLES_RETENTION_SECONDS,),
+    )
+    _delete_jobs(connection, "ended_at < ?", now - JOBS_RETENTION_SECONDS)
 
 
 def sweep_ended_jobs(connection: sqlite3.Connection, now: float, account: str | None = None) -> None:
@@ -817,9 +833,11 @@ def store(
     account: str | None = None,
     own_login: bool = True,
     source: str | None = None,
+    now: float | None = None,
 ) -> None:
     """Store readings for account (None: `<harness>-default`), named by
-    source (None: the harness's SOURCES name). Only an
+    source (None: the harness's SOURCES name), at now (None: when the newest
+    was observed, which for a cached reading can be long ago). Only an
     own_login account's row goes in TABLE. Before the migration adds the
     account column, the row and its streak keep the harness-and-bot shape
     and a side account's readings are not stored. After it, every account's row goes in ACCOUNT_READINGS once
@@ -856,15 +874,15 @@ def store(
         connection.execute(statements.mark, (run, *scope))
         if by_account:
             connection.execute(_MARK_READINGS, (run, account, r.window))
-    _record_history(connection, account, readings)
+    _record_history(connection, account, readings, max(r.observed_at for r in readings) if now is None else now)
     from lib import lane_limit
 
     lane_limit.reevaluate(connection, account, readings)
 
 
-def _record_history(connection: sqlite3.Connection, account: str, readings: list[Reading]) -> None:
+def _record_history(connection: sqlite3.Connection, account: str, readings: list[Reading], now: float) -> None:
     ensure_history_tables(connection)
-    read_at = []
+    sweep_ended_jobs(connection, now, account)
     for r in readings:
         if r.used is None or r.window not in WINDOWS:
             continue
@@ -878,18 +896,13 @@ def _record_history(connection: sqlite3.Connection, account: str, readings: list
         ).fetchone()
         if previous is not None and sample_at <= previous[2]:
             continue
-        read_at.append(max(sample_at, r.observed_at))
-        sweep_ended_jobs(connection, read_at[-1], account)
         connection.execute(
             f"INSERT INTO {SAMPLES_TABLE} (account, window, used, resets_at, observed_at) VALUES (?, ?, ?, ?, ?)",
             (account, r.window, r.used, r.resets_at, sample_at),
         )
         if previous is not None:
             _split_rise(connection, account, r.window, tuple(previous), (r.used, r.resets_at, sample_at))
-    if read_at:
-        now = max(read_at)
-        connection.execute(f"DELETE FROM {SAMPLES_TABLE} WHERE observed_at < ?", (now - SAMPLES_RETENTION_SECONDS,))
-        _delete_jobs(connection, "ended_at < ?", now - JOBS_RETENTION_SECONDS)
+    _prune_history(connection, now)
 
 
 def _split_rise(

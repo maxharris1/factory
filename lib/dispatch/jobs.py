@@ -1978,7 +1978,7 @@ class JobsMixin:
         if link_drop is not None:
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                release_link_dropped(connection, job.id)
+                release_link_dropped(connection, job.id, now=self.queue.now())
                 connection.commit()
             if job.request.action == "review" and self._review_retry_waits(job):
                 return
@@ -2150,7 +2150,7 @@ class JobsMixin:
             self._record_job_event_once(job, "requeue-deferred", lane_limit.label(limit))
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            release_link_dropped(connection, job.id)
+            release_link_dropped(connection, job.id, now=self.queue.now())
             result = requeue_usage_limited(
                 connection, job.id, now=self.queue.now(), reason=detail
             )
@@ -2171,7 +2171,7 @@ class JobsMixin:
             return True
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            release_link_dropped(connection, job.id)
+            release_link_dropped(connection, job.id, now=self.queue.now())
             result = requeue_provider_outage(connection, job.id, now=self.queue.now(), reason=outage[0])
             connection.commit()
         if result is not None:
@@ -2187,7 +2187,7 @@ class JobsMixin:
             return True
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            release_link_dropped(connection, job.id)
+            release_link_dropped(connection, job.id, now=self.queue.now())
             result = requeue_signed_out_run(
                 connection, job.id, now=self.queue.now(), reason=detail
             )
@@ -2724,7 +2724,7 @@ class JobsMixin:
         now = self.queue.now()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            release_link_dropped(connection, job.id)
+            release_link_dropped(connection, job.id, now=now)
             changed = connection.execute(
                 """
                 UPDATE jobs SET failure_handled = 1
@@ -2834,7 +2834,7 @@ class JobsMixin:
             )
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                release_link_dropped(connection, job.id)
+                release_link_dropped(connection, job.id, now=self.queue.now())
                 connection.execute(
                     "UPDATE jobs SET failure_handled = 1 WHERE id = ? AND state = 'failed' AND failure_handled = 0",
                     (job.id,),
@@ -2860,7 +2860,7 @@ class JobsMixin:
             )
             with self._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                release_link_dropped(connection, job.id)
+                release_link_dropped(connection, job.id, now=self.queue.now())
                 connection.execute(
                     "UPDATE jobs SET failure_handled = 1 WHERE id = ? AND state = 'failed' AND failure_handled = 0",
                     (job.id,),

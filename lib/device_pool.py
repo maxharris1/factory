@@ -975,7 +975,6 @@ class DevicePool:
                         harness=owner,
                     )
             release_unstarted_claim(connection, job_id)
-            usage_readings.discard_job(connection, job_id)
             if retire_requeued(connection, job_id, reason, now=now) is None and _has_table(
                 connection, "job_events"
             ):

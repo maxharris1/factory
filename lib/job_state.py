@@ -57,7 +57,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from lib import account_doctor, epoch, qa_proof_placement
+from lib import account_doctor, epoch, qa_proof_placement, usage_readings
 from lib.device_pool import (
     LINK_DROP_TAG,
     UNREACHABLE_BACKOFF_SECONDS,
@@ -594,19 +594,21 @@ def link_drop_end(connection: sqlite3.Connection, job_id: str) -> tuple[str, flo
     return detail, float(row[2])
 
 
-def release_link_dropped(connection: sqlite3.Connection, job_id: str) -> None:
+def release_link_dropped(connection: sqlite3.Connection, job_id: str, *, now: float) -> None:
     """Free a failed, unhandled link-dropped row's slot in the caller's write
     transaction."""
     if link_drop_end(connection, job_id) is None:
         return
-    connection.execute(
+    freed = connection.execute(
         f"""
         DELETE FROM {SLOTS_TABLE} WHERE job_id = ? AND EXISTS (
             SELECT 1 FROM jobs WHERE id = ? AND state = 'failed' AND failure_handled = 0
         )
         """,
         (job_id, job_id),
-    )
+    ).rowcount
+    if freed:
+        usage_readings.record_job_end(connection, job_id, now)
 
 
 def link_drop_requeues(connection: sqlite3.Connection, job_id: str) -> int:
@@ -669,6 +671,7 @@ def _requeue_failed(
     ).rowcount
     if changed != 1:
         return None
+    usage_readings.record_job_end(connection, job_id, now)
     connection.execute(f"DELETE FROM {SLOTS_TABLE} WHERE job_id = ?", (job_id,))
     retired = retire_requeued(connection, job_id, reason, now=now)
     if retired is not None:

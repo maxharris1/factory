@@ -5930,6 +5930,7 @@ class Session:
                     readings=readings,
                     account=account,
                     own_login=own_login,
+                    now=at,
                 )
             self._record_limit(connection, finished=finished)
             self._record_signout(connection)
