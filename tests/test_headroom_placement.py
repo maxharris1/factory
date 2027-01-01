@@ -341,6 +341,11 @@ def test_an_account_near_its_reset_with_four_percent_left_is_chosen_at_the_defau
     with queue.connect() as connection:
         assert "claude-a" not in account_loads(connection, config, NOW).held
     assert claims(pool, queue, 1) == [("box", "claude-a")], "0.48 a day beats 0.162 at the default floor"
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW)
+    assert loads.score_of("claude-a") > loads.score_of("claude-b")
+    assert claims(pool, queue, 1) == [("box", "claude-b")], "running plus next is over the 0.04 left"
+    assert "claude-a" not in loads.held | loads.closed
 
     floored_dir = tmp_path / "floored"
     floored_dir.mkdir()
@@ -1210,3 +1215,102 @@ def test_forecast_admits_when_room_remains_and_splits_near_reset(tmp_path: Path)
     overdue = device_pool.forecast(loads, account, costs, NOW + 3900)
     assert overdue.windows["seven_day"].committed == pytest.approx(0.02)
     assert not overdue.admissible
+
+
+def seed_costs(queue: SQLiteJobQueue, account: str, *costs: float, project: str = "owner/repo") -> None:
+    for i, cost in enumerate(costs):
+        seed_ended_run(
+            queue, job_id=f"{project}-{i}", account=account, harness="claude", action="build", project=project,
+            window="seven_day", cost=cost,
+        )
+
+
+def set_remaining(queue: SQLiteJobQueue, jobs: list[str], cost: float) -> None:
+    with queue.connect() as connection:
+        connection.executemany(
+            "UPDATE usage_jobs SET estimate = ? WHERE job_id = ?",
+            [(json.dumps({"seven_day": cost}), job) for job in jobs],
+        )
+
+
+def loads_now(queue: SQLiteJobQueue, config: MachinesConfig) -> device_pool.AccountLoads:
+    with queue.connect() as connection:
+        return account_loads(connection, config, NOW)
+
+
+@pytest.mark.parametrize("running", [2, 3])
+def test_a_low_account_whose_running_jobs_use_its_rest_sends_the_next_job_to_the_roomy_account(
+    tmp_path: Path, running: int
+) -> None:
+    pool, queue, config, _ = forecast_pool(tmp_path, running)
+
+    assert claims(pool, queue, 1) == [("box", "claude-max-2")]
+    loads = loads_now(queue, config)
+    assert "claude-default" not in loads.held | loads.closed
+
+
+@pytest.mark.parametrize("lost_on_box", [False, True], ids=["first try", "retry after a dropped device"])
+def test_the_forecast_overrides_the_burn_rate_leader_until_capacity_frees(tmp_path: Path, lost_on_box: bool) -> None:
+    pool, queue, config, jobs = forecast_pool(tmp_path, 2)
+    set_remaining(queue, jobs, 0.008)
+    seed_costs(queue, "claude-default", *[0.045] * 5)
+    loads = loads_now(queue, config)
+    assert loads.score_of("claude-default") > loads.score_of("claude-max-2")
+
+    job = queue.enqueue(JobRequest("owner/repo", "next", "build", "claude", "go-next", 5400), dedupe_key="next").id
+    if lost_on_box:
+        with queue.connect() as connection:
+            _ensure_job_events(connection)
+            connection.execute(
+                "INSERT INTO job_events(job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)"
+                " VALUES (?, 'owner/repo', 'next', 'build', 'claude', 'link-drop', 'box: link lost', ?)",
+                (job, NOW),
+            )
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    assert claimed[1].account == "claude-max-2", "0.016 running and 0.045 next is over 0.06"
+    loads = loads_now(queue, config)
+    assert "claude-default" not in loads.held | loads.closed
+
+    assert pool.release(jobs.pop(), owner="claude")
+    assert claims(pool, queue, 1) == [("box", "claude-default")]
+
+
+def test_a_job_no_account_can_fit_stays_queued_while_a_smaller_one_runs(tmp_path: Path) -> None:
+    pool, queue, config, jobs = forecast_pool(tmp_path, 2)
+    week(queue, "claude-max-2", 1.0, 30.6 * HOUR, at=NOW - 30)
+    seed_costs(queue, "claude-default", *[0.02] * 5)
+    seed_costs(queue, "claude-default", *[0.002] * 5, project="owner/small")
+    waiting = queue.enqueue(
+        JobRequest("owner/repo", "waits", "build", "claude", "go-waits", 5400), dedupe_key="waits"
+    ).id
+
+    assert pool.claim("claude") is None
+    assert rows(queue, "SELECT state FROM jobs WHERE id = ?", waiting) == [("queued",)]
+    loads = loads_now(queue, config)
+    assert "claude-default" not in loads.held | loads.closed
+
+    small = start(pool, queue, "small", repo="owner/small")
+    assert small != waiting
+    for job in (small, jobs.pop()):
+        assert pool.release(job, owner="claude")
+    claimed = pool.claim("claude")
+    assert claimed is not None and (claimed[0].id, claimed[1].account) == (waiting, "claude-default")
+
+
+@pytest.mark.parametrize("remaining", [None, 0.01], ids=["nothing running", "one job nearly done"])
+def test_a_low_account_with_room_for_one_more_job_still_gets_it(tmp_path: Path, remaining: float | None) -> None:
+    pool, queue, _, jobs = forecast_pool(tmp_path, 0 if remaining is None else 1)
+    if remaining is not None:
+        set_remaining(queue, jobs, remaining)
+
+    assert claims(pool, queue, 1) == [("box", "claude-default")]
+
+
+def test_the_4538_case_is_unchanged_under_pacing(tmp_path: Path) -> None:
+    pool, queue, _ = build(tmp_path, [NOW])
+    week(queue, "claude-a", 0.0, 7 * DAY)
+    week(queue, "claude-b", 0.72, DAY)
+    seed_costs(queue, "claude-b", 0.02, 0.03, 0.03, 0.04, 0.05)
+
+    assert claims(pool, queue, 1) == [("box", "claude-b")]
