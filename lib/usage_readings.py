@@ -77,6 +77,12 @@ what each run was charged, so a claim that never started gives exactly its own
 shares back to the runs it split them with (`discard_job`).
 Retention runs on every claim and every `store`. It keeps each account window's
 newest sample at any age, so a replayed reading is never charged twice.
+`estimate` takes the nearest-rank p75 cost per window over ended, non-reset
+runs, walking `(account, harness, action, project)`, `(account, harness,
+action)`, `(harness, action)` and `(harness)` until a bucket has at least
+`MIN_BUCKET_SAMPLES` samples, else `DEFAULT_COST` (#8189). `live_commitments`
+sums each live open run's remaining cost `max(0, estimate[window] - cost)` per
+account and window, using `DEFAULT_COST` when a run stored no estimate.
 
 Nothing here opens a file or runs a process: readings come from parsed
 CLI output and orch.db rows only. The one exception is `migrate`, which has
@@ -214,6 +220,14 @@ JOBS_TABLE = "usage_jobs"
 JOB_WINDOWS_TABLE = "usage_job_windows"
 SAMPLES_RETENTION_SECONDS = 14 * DAY_SECONDS
 JOBS_RETENTION_SECONDS = 30 * DAY_SECONDS
+DEFAULT_COST = 0.02
+MIN_BUCKET_SAMPLES = 5
+_ESTIMATE_BUCKETS = (
+    ("account,harness,action,project", "j.account = ? AND j.harness = ? AND j.action = ? AND j.project = ?"),
+    ("account,harness,action", "j.account = ? AND j.harness = ? AND j.action = ?"),
+    ("harness,action", "j.harness = ? AND j.action = ?"),
+    ("harness", "j.harness = ?"),
+)
 _HISTORY_DDL = (
     f"""
     CREATE TABLE IF NOT EXISTS {SAMPLES_TABLE} (
@@ -392,6 +406,12 @@ class CursorReply(NamedTuple):
     why: str | None
 
 
+class Cost(NamedTuple):
+    value: float
+    samples: int
+    bucket: str
+
+
 def missing(window: str, observed_at: float, absent: int = 0, source_at: float | None = None) -> Reading:
     return Reading(window, None, None, observed_at, absent, source_at)
 
@@ -429,17 +449,120 @@ def record_job_start(
     action: str,
     project: str,
     started_at: float,
+    estimate: Mapping[str, float] | None = None,
 ) -> None:
     ensure_history_tables(connection)
     _prune_history(connection, started_at)
     record_job_end(connection, job_id, started_at)
     connection.execute(
         f"""
-        INSERT INTO {JOBS_TABLE} (job_id, kind, account, harness, action, project, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO {JOBS_TABLE} (job_id, kind, account, harness, action, project, started_at, estimate)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (job_id, kind, account, harness, action, project.lower(), started_at),
+        (job_id, kind, account, harness, action, project.lower(), started_at, json.dumps(dict(estimate or {}))),
     )
+
+
+def estimate(
+    connection: sqlite3.Connection,
+    *,
+    account: str,
+    harness: str,
+    action: str,
+    project: str,
+    window: str,
+    now: float | None = None,
+) -> Cost:
+    """Nearest-rank p75 cost for one window from ended, non-reset runs.
+
+    When `now` is given, only runs inside `JOBS_RETENTION_SECONDS` count,
+    matching `_prune_history`.
+    """
+    present = tables(connection)
+    if JOBS_TABLE not in present or JOB_WINDOWS_TABLE not in present:
+        return Cost(DEFAULT_COST, 0, "default")
+    normalized_project = project.lower()
+    cutoff_sql = " AND j.ended_at >= ?" if now is not None else ""
+    cutoff_params = (now - JOBS_RETENTION_SECONDS,) if now is not None else ()
+    params_by_bucket = (
+        (account, harness, action, normalized_project),
+        (account, harness, action),
+        (harness, action),
+        (harness,),
+    )
+    for (bucket, where), params in zip(_ESTIMATE_BUCKETS, params_by_bucket, strict=True):
+        costs = [
+            float(row[0])
+            for row in connection.execute(
+                f"""
+                SELECT w.cost
+                FROM {JOBS_TABLE} AS j
+                JOIN {JOB_WINDOWS_TABLE} AS w ON w.usage_job_id = j.id
+                WHERE j.ended_at IS NOT NULL{cutoff_sql} AND w.window = ? AND w.crossed_reset = 0 AND {where}
+                ORDER BY w.cost
+                """,
+                (*cutoff_params, window, *params),
+            )
+        ]
+        if len(costs) >= MIN_BUCKET_SAMPLES:
+            return Cost(costs[math.ceil(0.75 * len(costs)) - 1], len(costs), bucket)
+    return Cost(DEFAULT_COST, 0, "default")
+
+
+def _parse_estimate(raw: object) -> dict[str, float]:
+    if not isinstance(raw, str):
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    found: dict[str, float] = {}
+    for window in WINDOWS:
+        value = _number(data.get(window))
+        if value is not None and value >= 0:
+            found[window] = value
+    return found
+
+
+def live_commitments(connection: sqlite3.Connection) -> dict[str, dict[str, float]]:
+    """Remaining estimated cost per account and window across live open runs."""
+    present = tables(connection)
+    if JOBS_TABLE not in present:
+        return {}
+    live_clauses = [
+        f"(j.kind = '{kind}' AND j.job_id IN ({live}))"
+        for kind, (table, live) in _LIVE_JOBS.items()
+        if table in present
+    ]
+    if not live_clauses:
+        return {}
+    runs = connection.execute(
+        f"""
+        SELECT j.id, j.account, j.estimate
+        FROM {JOBS_TABLE} AS j
+        WHERE j.ended_at IS NULL AND ({" OR ".join(live_clauses)})
+        """
+    ).fetchall()
+    if not runs:
+        return {}
+    attributed: dict[tuple[int, str], float] = {}
+    if JOB_WINDOWS_TABLE in present:
+        ids = [int(row[0]) for row in runs]
+        marks = ", ".join("?" for _ in ids)
+        for run_id, window, cost in connection.execute(
+            f"SELECT usage_job_id, window, cost FROM {JOB_WINDOWS_TABLE} WHERE usage_job_id IN ({marks})",
+            ids,
+        ):
+            attributed[(int(run_id), str(window))] = float(cost)
+    totals: dict[str, dict[str, float]] = {}
+    for run_id, account, raw_estimate in runs:
+        est = _parse_estimate(raw_estimate)
+        windows = totals.setdefault(str(account), {w: 0.0 for w in WINDOWS})
+        for window in WINDOWS:
+            windows[window] += max(0.0, est.get(window, DEFAULT_COST) - attributed.get((int(run_id), window), 0.0))
+    return totals
 
 
 def record_job_end(connection: sqlite3.Connection, job_id: str, ended_at: float) -> None:
@@ -1092,12 +1215,22 @@ def headroom(readings: list[Reading], now: float) -> float | None:
     return round(min(fresh), 6) if fresh else None
 
 
-def burn_rate(readings: list[Reading], now: float, pending_charge: float = 0.0) -> float | None:
+def burn_rate(
+    readings: list[Reading],
+    now: float,
+    pending_charge: float | Mapping[str, float] = 0.0,
+) -> float | None:
     """The least share of a window left per day until it resets, after
-    `pending_charge`, over fresh windows, or None when none is fresh. A window
-    with no reset time counts its nominal length."""
+    `pending_charge` (scalar or per-window mapping), over fresh windows, or
+    None when none is fresh. A window with no reset time counts its nominal
+    length."""
     rates = [
-        max(0.0, 1.0 - r.used - pending_charge)
+        max(
+            0.0,
+            1.0
+            - r.used
+            - (pending_charge.get(r.window, 0.0) if isinstance(pending_charge, Mapping) else pending_charge),
+        )
         * DAY_SECONDS
         / max(
             MIN_HORIZON_SECONDS,

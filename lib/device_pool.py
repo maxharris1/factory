@@ -13,9 +13,9 @@ configured headroom floor (or at 0), the one with the highest score wins
 (then fewer running jobs, its
 best device, its id) and takes its best-ranked device. The score is the
 burn rate (usage_readings.burn_rate, #4538): the least share of a fresh window
-left per day until it resets, after PENDING_CHARGE per job placed since the
-account's newest numeric reading (#1316); with no fresh reading it is
-UNREAD_HEADROOM less those charges, spread over 7 days. A job of a project pinned
+left per day until it resets, after each live job's remaining estimated cost
+(usage_readings.live_commitments, #8189); with no fresh reading it is
+UNREAD_HEADROOM less the seven_day commitment, spread over 7 days. A job of a project pinned
 to devices (orch.yml projects[].devices, #1172) takes only a listed device;
 with none free it stays queued and the next job in claim order is tried.
 A job whose detail names `required_capabilities` (#7728) takes only a pair with
@@ -87,7 +87,6 @@ This module starts nothing and contacts no device.
 
 from __future__ import annotations
 
-import math
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
@@ -241,7 +240,6 @@ def run_account(config: MachinesConfig, placement: Placement) -> tuple[str, str 
     return account, config.account_home(placement.device, placement.harness, account)
 
 
-PENDING_CHARGE = 0.02
 UNREAD_HEADROOM = 0.5
 UNREAD_RATE = round(UNREAD_HEADROOM / 7, 6)
 
@@ -258,6 +256,7 @@ class AccountLoads:
     recent_placements: Mapping[str, int] = field(default_factory=dict)
     last_placed_at: Mapping[str, tuple[float, int]] = field(default_factory=dict)
     read: frozenset[str] = frozenset()
+    committed: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
 
     def signed_in_on(self, config: MachinesConfig, device: str, harness: str) -> list[str]:
         own = config.device(device)
@@ -328,7 +327,6 @@ def account_loads(
     connection: sqlite3.Connection, config: MachinesConfig | None, now: float
 ) -> AccountLoads:
     pairs = running_pairs(connection, config)
-    placed = [(pair.account, pair.placed_at) for pair in pairs]
     devices_of: dict[str, set[str]] = {}
     for pair in pairs:
         devices_of.setdefault(pair.account, set()).add(pair.device)
@@ -337,16 +335,34 @@ def account_loads(
         account: tuple(sorted(names, key=lambda name: (order.get(name, len(order)), name)))
         for account, names in devices_of.items()
     }
-    running = Counter(account for account, _ in placed)
+    running = Counter(pair.account for pair in pairs)
     newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [], now)
-    read_at = {account: usage_readings.measured_at(windows.values()) for account, windows in newest.items()}
-    pending = Counter(account for account, at in placed if at > (read_at.get(account) or -math.inf))
+    committed = usage_readings.live_commitments(connection)
+    if pairs:
+        tracked = (
+            {
+                str(row[0])
+                for row in connection.execute(
+                    f"SELECT job_id FROM {usage_readings.JOBS_TABLE} WHERE ended_at IS NULL AND kind = 'device'"
+                )
+            }
+            if _has_table(connection, usage_readings.JOBS_TABLE)
+            else set()
+        )
+        for pair in pairs:
+            if pair.job_id not in tracked:
+                windows = committed.setdefault(pair.account, {w: 0.0 for w in usage_readings.WINDOWS})
+                for window in usage_readings.WINDOWS:
+                    windows[window] += usage_readings.DEFAULT_COST
     fresh = {account: usage_readings.headroom(list(windows.values()), now) for account, windows in newest.items()}
     score: dict[str, float] = {}
-    for account in running.keys() | fresh.keys():
-        charge = PENDING_CHARGE * pending[account]
+    for account in running.keys() | fresh.keys() | committed.keys():
+        charge = committed.get(account, {})
         rate = usage_readings.burn_rate(list(newest.get(account, {}).values()), now, charge)
-        score[account] = round(max(0.0, UNREAD_HEADROOM - charge) / 7 if rate is None else rate, 6)
+        score[account] = round(
+            max(0.0, UNREAD_HEADROOM - charge.get("seven_day", 0.0)) / 7 if rate is None else rate,
+            6,
+        )
     floor = config.headroom_floor if config is not None else 0.0
     held = set(lane_limit.account_limits(connection, now))
     held.update(
@@ -395,6 +411,7 @@ def account_loads(
         recent_placements,
         last_placed_at,
         frozenset(account for account, left in fresh.items() if left is not None),
+        committed,
     )
 
 
@@ -856,6 +873,18 @@ class DevicePool:
                 f"DELETE FROM {PLACEMENTS_TABLE} WHERE placed_at < ?",
                 (now - BALANCE_WINDOW_SECONDS,),
             )
+            job_estimate = {
+                window: usage_readings.estimate(
+                    connection,
+                    account=account,
+                    harness=harness,
+                    action=candidate.action,
+                    project=candidate.repo,
+                    window=window,
+                    now=now,
+                ).value
+                for window in usage_readings.WINDOWS
+            }
             usage_readings.record_job_start(
                 connection,
                 job_id=candidate.id,
@@ -865,6 +894,7 @@ class DevicePool:
                 action=candidate.action,
                 project=candidate.repo,
                 started_at=now,
+                estimate=job_estimate,
             )
             proof_placement.record_claim(
                 connection, candidate.id, harness, account, device.name, now, required=key in requirements

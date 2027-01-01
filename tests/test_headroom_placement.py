@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7,9 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import job_state, usage_readings
+from lib import device_pool, job_state, usage_readings
 from lib.device_pool import (
-    PENDING_CHARGE,
     UNREAD_HEADROOM,
     UNREAD_RATE,
     DevicePool,
@@ -115,13 +115,25 @@ def test_a_burst_within_one_reading_alternates_between_two_equal_accounts(tmp_pa
 
 
 def test_a_new_reading_clears_the_pending_charge(tmp_path: Path) -> None:
-    pool, queue, _ = build(tmp_path, [NOW])
-    read(queue, "claude-a", 0.40, NOW - 60)
-    read(queue, "claude-b", 0.41, NOW - 60)
+    now = [NOW]
+    pool, queue, config = build(tmp_path, now)
+    resets = {w: int(NOW) + 3600 for w in usage_readings.WINDOWS}
+    observe_windows(queue, "claude-a", {"five_hour": 0.40, "seven_day": 0.40}, NOW - 60, resets)
+    observe_windows(queue, "claude-b", {"five_hour": 0.43, "seven_day": 0.43}, NOW - 60, resets)
     assert claims(pool, queue, 1) == [("box", "claude-a")]
 
-    read(queue, "claude-a", 0.40, NOW + 30)
-    assert claims(pool, queue, 1) == [("box", "claude-a")], "its job started before the new reading"
+    observe_windows(queue, "claude-a", {"five_hour": 0.40, "seven_day": 0.40}, NOW + 10, resets)
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW + 10)
+    assert loads.read == frozenset({"claude-a", "claude-b"})
+    assert loads.committed["claude-a"] == pytest.approx({"five_hour": 0.02, "seven_day": 0.02})
+
+    observe_windows(queue, "claude-a", {"five_hour": 0.42, "seven_day": 0.42}, NOW + 30, resets)
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW + 30)
+    assert loads.committed["claude-a"] == pytest.approx({"five_hour": 0.0, "seven_day": 0.0})
+    now[0] = NOW + 30
+    assert claims(pool, queue, 1) == [("box", "claude-a")], "the 0.02 rise covered the running job's estimate"
 
 
 def test_a_probe_with_no_number_keeps_the_pending_charge(tmp_path: Path) -> None:
@@ -148,7 +160,7 @@ def test_an_account_with_no_fresh_reading_ranks_at_the_unread_rate(tmp_path: Pat
     assert claims(pool, queue, 1) == [("box", "claude-a")], "0.057 a day is under the unread rate"
     with queue.connect() as connection:
         loads = account_loads(connection, config, NOW)
-        assert loads.score_of("claude-a") == round((UNREAD_HEADROOM - PENDING_CHARGE) / 7, 6)
+        assert loads.score_of("claude-a") == round((UNREAD_HEADROOM - usage_readings.DEFAULT_COST) / 7, 6)
         assert loads.score == account_loads(connection, config, NOW).score
 
     week(queue, "claude-b", 0.30, 7 * DAY, at=NOW - 30)
@@ -751,3 +763,335 @@ def test_ended_jobs_are_pruned_without_a_numeric_reading(tmp_path: Path, probed:
     last_write = now[0] + 60 if probed else now[0] - 120
     assert oldest >= last_write - 30 * DAY
     assert count == (30 if probed else 31), "jobs inside the 30 days stay"
+
+
+def observe_windows(
+    queue: SQLiteJobQueue,
+    account: str,
+    used_by_window: dict[str, float],
+    at: float,
+    resets: dict[str, int],
+) -> None:
+    with queue.connect() as connection:
+        connection.execute(usage_readings.ACCOUNT_READINGS_DDL)
+        usage_readings.store(
+            connection,
+            harness="claude",
+            bot="claude-bot",
+            device="box",
+            job_id="probe",
+            readings=[usage_readings.Reading(w, u, resets[w], at) for w, u in used_by_window.items()],
+            account=account,
+            own_login=(account == "claude-a"),
+        )
+
+
+def seed_ended_run(
+    queue: SQLiteJobQueue,
+    *,
+    job_id: str,
+    account: str,
+    harness: str,
+    action: str,
+    project: str,
+    window: str,
+    cost: float | None,
+    crossed_reset: int = 0,
+    ended: bool = True,
+    started_at: float | None = None,
+    ended_at: float | None = None,
+) -> int:
+    start_ts = NOW - 120 if started_at is None else started_at
+    end_ts = None if not ended else (NOW - 60 if ended_at is None else ended_at)
+    with queue.connect() as connection:
+        usage_readings.ensure_history_tables(connection)
+        cur = connection.execute(
+            "INSERT INTO usage_jobs (job_id, kind, account, harness, action, project, started_at, ended_at)"
+            " VALUES (?, 'device', ?, ?, ?, ?, ?, ?)",
+            (job_id, account, harness, action, project.lower(), start_ts, end_ts),
+        )
+        run_id = int(cur.lastrowid)
+        if cost is not None:
+            connection.execute(
+                "INSERT INTO usage_job_windows (usage_job_id, window, start_used, end_used, cost, crossed_reset)"
+                " VALUES (?, ?, 0.0, ?, ?, ?)",
+                (run_id, window, cost, cost, crossed_reset),
+            )
+    return run_id
+
+
+def test_the_p75_estimate_comes_from_attributed_history(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, config = build(tmp_path, now, ONE_ACCOUNT)
+    resets = {"five_hour": int(NOW) + 5 * HOUR, "seven_day": int(NOW) + 7 * DAY}
+    used = {"five_hour": 0.05, "seven_day": 0.02}
+    observe_windows(queue, "claude-a", used, now[0], resets)
+
+    deltas = [
+        (0.06, 0.02),
+        (0.02, 0.01),
+        (0.20, 0.08),
+        (0.04, 0.03),
+        (0.10, 0.05),
+    ]
+    for index, (five_delta, seven_delta) in enumerate(deltas):
+        now[0] += 10
+        job_id = start(pool, queue, f"hist-{index}")
+        now[0] += 50
+        used = {
+            "five_hour": round(used["five_hour"] + five_delta, 6),
+            "seven_day": round(used["seven_day"] + seven_delta, 6),
+        }
+        observe_windows(queue, "claude-a", used, now[0], resets)
+        assert pool.release(job_id, owner="claude")
+
+    now[0] += 10
+    next_job = start(pool, queue, "estimated")
+    [(raw_estimate,)] = rows(queue, "SELECT estimate FROM usage_jobs WHERE job_id = ?", next_job)
+    assert json.loads(str(raw_estimate)) == pytest.approx({"five_hour": 0.10, "seven_day": 0.05})
+
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, now[0])
+        readings = list(usage_readings.newest_by_account(usage_readings.stored(connection) or [], now[0])["claude-a"].values())
+    expected_rate = usage_readings.burn_rate(readings, now[0], {"five_hour": 0.10, "seven_day": 0.05})
+    assert loads.score_of("claude-a") == expected_rate
+    assert loads.committed["claude-a"] == pytest.approx({"five_hour": 0.10, "seven_day": 0.05})
+    assert usage_readings.burn_rate(readings, now[0], {"five_hour": 0.90, "seven_day": 0.0}) < expected_rate
+
+
+def test_estimates_fall_back_through_buckets_to_the_default(tmp_path: Path) -> None:
+    _, queue, _ = build(tmp_path, [NOW], ONE_ACCOUNT)
+    with queue.connect() as connection:
+        empty = usage_readings.estimate(
+            connection, account="claude-a", harness="claude", action="build", project="Owner/App", window="five_hour"
+        )
+        assert empty == usage_readings.Cost(usage_readings.DEFAULT_COST, 0, "default")
+        assert usage_readings.JOBS_TABLE not in usage_readings.tables(connection), "read-only when table is absent"
+
+    exact_ids = [
+        seed_ended_run(
+            queue, job_id=f"exact-{i}", account="claude-a", harness="claude", action="build", project="owner/app",
+            window="five_hour", cost=cost,
+        )
+        for i, cost in enumerate((0.10, 0.11, 0.12, 0.13, 0.14))
+    ]
+    seed_ended_run(
+        queue, job_id="crossed", account="claude-a", harness="claude", action="build", project="owner/app",
+        window="five_hour", cost=0.99, crossed_reset=1,
+    )
+    seed_ended_run(
+        queue, job_id="open-run", account="claude-a", harness="claude", action="build", project="owner/app",
+        window="five_hour", cost=0.99, ended=False,
+    )
+    seed_ended_run(
+        queue, job_id="unmeasured", account="claude-a", harness="claude", action="build", project="owner/app",
+        window="five_hour", cost=None,
+    )
+    acct_action_ids = [
+        seed_ended_run(
+            queue, job_id=f"acct-act-{i}", account="claude-a", harness="claude", action="build", project="owner/other",
+            window="five_hour", cost=cost,
+        )
+        for i, cost in enumerate((0.20, 0.21, 0.22, 0.23, 0.24))
+    ]
+    harness_action_ids = [
+        seed_ended_run(
+            queue, job_id=f"harn-act-{i}", account="claude-b", harness="claude", action="build", project="owner/third",
+            window="five_hour", cost=cost,
+        )
+        for i, cost in enumerate((0.30, 0.31, 0.32, 0.33, 0.34))
+    ]
+    harness_ids = [
+        seed_ended_run(
+            queue, job_id=f"harn-{i}", account="claude-b", harness="claude", action="review", project="owner/third",
+            window="five_hour", cost=cost,
+        )
+        for i, cost in enumerate((0.40, 0.41, 0.42, 0.43, 0.44))
+    ]
+
+    def current() -> usage_readings.Cost:
+        with queue.connect() as connection:
+            return usage_readings.estimate(
+                connection, account="claude-a", harness="claude", action="build", project="Owner/App", window="five_hour"
+            )
+
+    def drop(ids: list[int]) -> None:
+        with queue.connect() as connection:
+            connection.executemany("DELETE FROM usage_jobs WHERE id = ?", [(run_id,) for run_id in ids])
+
+    res = current()
+    assert res.bucket == "account,harness,action,project" and res.samples == 5 and res.value == pytest.approx(0.13)
+
+    drop(exact_ids[:1])
+    res = current()
+    assert res.bucket == "account,harness,action" and res.samples == 9 and res.value == pytest.approx(0.22)
+
+    drop(exact_ids[1:] + acct_action_ids[:1])
+    res = current()
+    assert res.bucket == "harness,action" and res.samples == 9 and res.value == pytest.approx(0.32)
+
+    drop(acct_action_ids[1:] + harness_action_ids[:1])
+    res = current()
+    assert res.bucket == "harness" and res.samples == 9 and res.value == pytest.approx(0.42)
+
+    drop(harness_action_ids[1:] + harness_ids[:1])
+    res = current()
+    assert res == usage_readings.Cost(usage_readings.DEFAULT_COST, 0, "default")
+
+
+def test_a_running_job_counts_only_its_remaining_cost(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, config = build(tmp_path, now, ONE_ACCOUNT)
+    for i in range(5):
+        seed_ended_run(
+            queue, job_id=f"seed-{i}", account="claude-a", harness="claude", action="build", project="owner/repo",
+            window="five_hour", cost=0.10,
+        )
+    resets = {"five_hour": int(NOW) + 5 * HOUR, "seven_day": int(NOW) + 7 * DAY}
+    observe_windows(queue, "claude-a", {"five_hour": 0.20, "seven_day": 0.10}, NOW, resets)
+
+    job_id = start(pool, queue, "inflight")
+
+    def check(expected_five_hour: float, at: float) -> None:
+        with queue.connect() as connection:
+            loads = account_loads(connection, config, at)
+            readings = list(usage_readings.newest_by_account(usage_readings.stored(connection) or [], at)["claude-a"].values())
+        assert loads.committed["claude-a"]["five_hour"] == pytest.approx(expected_five_hour)
+        assert loads.score_of("claude-a") == usage_readings.burn_rate(readings, at, loads.committed["claude-a"])
+
+    check(0.10, NOW)
+
+    now[0] = NOW + 60
+    observe_windows(queue, "claude-a", {"five_hour": 0.24, "seven_day": 0.10}, now[0], resets)
+    check(0.06, now[0])
+
+    now[0] = NOW + 120
+    observe_windows(queue, "claude-a", {"five_hour": 0.32, "seven_day": 0.10}, now[0], resets)
+    check(0.0, now[0])
+
+    assert pool.release(job_id, owner="claude")
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, now[0])
+        readings = list(usage_readings.newest_by_account(usage_readings.stored(connection) or [], now[0])["claude-a"].values())
+    assert "claude-a" not in loads.committed
+    assert loads.score_of("claude-a") == usage_readings.burn_rate(readings, now[0], 0.0)
+
+    legacy = start(pool, queue, "pre-upgrade")
+    with queue.connect() as connection:
+        connection.execute("UPDATE usage_jobs SET estimate = '{}' WHERE job_id = ?", (legacy,))
+        loads = account_loads(connection, config, now[0])
+        assert loads.committed["claude-a"] == pytest.approx(
+            {"five_hour": usage_readings.DEFAULT_COST, "seven_day": usage_readings.DEFAULT_COST}
+        )
+        connection.execute("DELETE FROM device_slots WHERE job_id = ?", (legacy,))
+        assert "claude-a" not in usage_readings.live_commitments(connection), "dead slot is ignored before sweep"
+
+    with queue.connect() as connection:
+        connection.execute("CREATE TABLE qa_lanes (job_id TEXT NOT NULL, state TEXT NOT NULL)")
+        connection.executemany(
+            "INSERT INTO qa_lanes (job_id, state) VALUES (?, ?)",
+            [("qa-live", "running"), ("qa-done", "done")],
+        )
+        for qa_id, est in (("qa-live", {"five_hour": 0.07, "seven_day": 0.04}), ("qa-done", {"five_hour": 0.50})):
+            usage_readings.record_job_start(
+                connection,
+                job_id=qa_id,
+                kind="qa",
+                account="claude-qa",
+                harness="claude",
+                action="qa",
+                project="owner/repo",
+                started_at=now[0],
+                estimate=est,
+            )
+        loads = account_loads(connection, config, now[0])
+    assert loads.committed["claude-qa"] == pytest.approx({"five_hour": 0.07, "seven_day": 0.04})
+    assert loads.score_of("claude-qa") == round((UNREAD_HEADROOM - 0.04) / 7, 6)
+
+
+def test_the_flat_pending_charge_is_gone(tmp_path: Path) -> None:
+    assert not hasattr(device_pool, "PENDING_CHARGE")
+    now = [NOW]
+    pool, queue, config = build(tmp_path, now)
+    for i in range(5):
+        seed_ended_run(
+            queue, job_id=f"heavy-{i}", account="claude-a", harness="claude", action="build", project="owner/repo",
+            window="seven_day", cost=0.12,
+        )
+    resets = {"five_hour": int(NOW) + 5 * HOUR, "seven_day": int(NOW) + 7 * DAY}
+    observe_windows(queue, "claude-a", {"five_hour": 0.0, "seven_day": 0.0}, NOW - 60, resets)
+    observe_windows(queue, "claude-b", {"five_hour": 0.0, "seven_day": 0.05}, NOW - 60, resets)
+
+    assert claims(pool, queue, 2) == [("box", "claude-a"), ("box", "claude-b")], (
+        "0.12 estimate drops claude-a below claude-b where 0.02 would have kept it ahead"
+    )
+
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO device_slots (job_id, device, harness, os_user, placed_at, account)"
+            " VALUES ('legacy-slot', 'box', 'claude', 'claude-bot', ?, 'claude-b')",
+            (NOW,),
+        )
+        loads = account_loads(connection, config, NOW)
+    assert loads.committed["claude-b"]["seven_day"] == pytest.approx(0.12 + usage_readings.DEFAULT_COST)
+
+
+def test_expired_runs_do_not_count_toward_claim_estimates(tmp_path: Path) -> None:
+    resets = {"five_hour": int(NOW) + 5 * HOUR, "seven_day": int(NOW) + 7 * DAY}
+
+    def run_case(subdir: str, fifth_ended_at: float) -> tuple[list[tuple[str, str]], float]:
+        pool, queue, _ = build(tmp_path / subdir, [NOW])
+        for i in range(4):
+            seed_ended_run(
+                queue, job_id=f"fresh-{i}", account="claude-a", harness="claude", action="build",
+                project="owner/repo", window="seven_day", cost=0.12,
+            )
+        seed_ended_run(
+            queue, job_id="edge-run", account="claude-a", harness="claude", action="build",
+            project="owner/repo", window="seven_day", cost=0.12,
+            started_at=fifth_ended_at - 60, ended_at=fifth_ended_at,
+        )
+        observe_windows(queue, "claude-a", {"five_hour": 0.0, "seven_day": 0.0}, NOW - 30, resets)
+        observe_windows(queue, "claude-b", {"five_hour": 0.0, "seven_day": 0.05}, NOW - 30, resets)
+        placed = claims(pool, queue, 2)
+        [(raw_estimate,)] = rows(
+            queue, "SELECT estimate FROM usage_jobs WHERE ended_at IS NULL ORDER BY id LIMIT 1"
+        )
+        return placed, float(json.loads(str(raw_estimate))["seven_day"])
+
+    (tmp_path / "expired").mkdir()
+    expired_placed, expired_estimate = run_case("expired", NOW - 30 * DAY - 1)
+    assert expired_estimate == pytest.approx(usage_readings.DEFAULT_COST)
+    assert expired_placed == [("box", "claude-a"), ("box", "claude-a")]
+
+    (tmp_path / "boundary").mkdir()
+    boundary_placed, boundary_estimate = run_case("boundary", NOW - 30 * DAY)
+    assert boundary_estimate == pytest.approx(0.12)
+    assert boundary_placed == [("box", "claude-a"), ("box", "claude-b")]
+
+    (tmp_path / "fallback").mkdir()
+    _, queue, _ = build(tmp_path / "fallback", [NOW], ONE_ACCOUNT)
+    for i in range(4):
+        seed_ended_run(
+            queue, job_id=f"exact-{i}", account="claude-a", harness="claude", action="build",
+            project="owner/repo", window="seven_day", cost=0.04,
+        )
+    seed_ended_run(
+        queue, job_id="expired-exact", account="claude-a", harness="claude", action="build",
+        project="owner/repo", window="seven_day", cost=0.90,
+        started_at=NOW - 30 * DAY - 61, ended_at=NOW - 30 * DAY - 1,
+    )
+    for i in range(5):
+        seed_ended_run(
+            queue, job_id=f"broader-{i}", account="claude-a", harness="claude", action="build",
+            project="owner/other", window="seven_day", cost=0.06,
+        )
+    with queue.connect() as connection:
+        cost = usage_readings.estimate(
+            connection, account="claude-a", harness="claude", action="build",
+            project="owner/repo", window="seven_day", now=NOW,
+        )
+    assert cost.bucket == "account,harness,action"
+    assert cost.samples == 9
+    assert cost.value == pytest.approx(0.06)
+    assert rows(queue, "SELECT COUNT(*) FROM usage_jobs") == [(10,)], "estimate stays read-only"
