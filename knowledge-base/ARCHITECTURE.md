@@ -80,6 +80,11 @@ Each prerequisite keeps the source criterion ID and requirement tag and names a
 check that can run on its own revision. The [split tests](../tests/test_dispatch_split.py)
 trace those obligations and the integration proof into the filed tickets.
 
+Planners and builders keep work from an abandoned PR by porting it onto the
+ticket's branch as new commits with [`bin/port-branch`](../bin/port-branch), never
+by merging or starting from the old head. Split parts repeat that rule in `Scope:`
+([porting tests](../tests/test_port_branch.py), [brief tests](../tests/test_brief.py)).
+
 A plan may add an optional `Breakdown:` line under its `Estimate:`. The
 [parser](../lib/followups.py) reads it only to explain a size stop in the private wake.
 The estimate, deletions and criteria alone decide the size
