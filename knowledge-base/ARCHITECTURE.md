@@ -267,6 +267,14 @@ to five minutes later
 ([dispatcher tests](../tests/test_feeder_retire.py),
 [stacked child test](../tests/test_stack_retarget_transition.py)).
 
+At intake and before review, a branch carrying another open PR's commits
+waits even if that PR's source issue was abandoned. The [feeder](../lib/feeder/runner.py)
+checks every source mapped to the PR in `feeder_items`. Only fresh GitHub reads
+confirming that all sources closed as `not_planned` trigger a decision wake.
+Grok gets one per dependent ticket and set of abandoned PRs, even after a
+generic stack wake. A merged or closed PR stops blocking the branch
+([stack hold tests](../tests/test_feeder_holds.py)).
+
 When a poll cannot read a repository's `factory.md` or list its intake, the
 [feeder](../lib/feeder/runner.py) keeps that repository's `feeder_items` rows as they
 were. A ticket whose feed never began is kept as a record, not a signal: it cannot
