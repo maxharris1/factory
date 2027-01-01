@@ -14,6 +14,7 @@ from lib.device_pool import (
     DevicePool,
     account_loads,
     free_slots,
+    orphan_slot,
     placement_blocks,
     used_slots,
 )
@@ -339,3 +340,140 @@ def test_an_account_near_its_reset_with_four_percent_left_is_chosen_at_the_defau
     with floored_queue.connect() as connection:
         assert "claude-a" in account_loads(connection, floored_config, NOW).held
     assert claims(floored_pool, floored_queue, 1) == [("box", "claude-b")], "0.04 left is under 0.05 floor"
+
+
+ONE_ACCOUNT = (
+    "accounts:\n"
+    "  - {id: claude-a, harness: claude}\n"
+    "devices:\n" + local(8, "{claude: {bot: claude-bot, account: claude-a}, codex: codex-bot}")
+)
+RESETS_AT = int(NOW) + 5 * HOUR
+
+
+def start(pool: DevicePool, queue: SQLiteJobQueue, name: str, repo: str = "owner/repo") -> str:
+    queue.enqueue(JobRequest(repo, name, "build", "claude", f"go-{name}", 5400), dedupe_key=name)
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    return claimed[0].id
+
+
+def observe(queue: SQLiteJobQueue, used: float, at: float, resets_at: int = RESETS_AT) -> None:
+    with queue.connect() as connection:
+        usage_readings.store(
+            connection,
+            harness="claude",
+            bot="claude-bot",
+            device="box",
+            job_id="probe",
+            readings=[usage_readings.Reading("five_hour", used, resets_at, at)],
+            account="claude-a",
+        )
+
+
+def rows(queue: SQLiteJobQueue, sql: str, *values: object) -> list[tuple[object, ...]]:
+    with queue.connect() as connection:
+        return [tuple(row) for row in connection.execute(sql, values)]
+
+
+def attributed(queue: SQLiteJobQueue, job_id: str) -> tuple[object, ...]:
+    (row,) = rows(
+        queue,
+        "SELECT start_used, end_used, cost, crossed_reset FROM usage_job_windows"
+        " JOIN usage_jobs ON id = usage_job_id WHERE job_id = ? AND window = 'five_hour'",
+        job_id,
+    )
+    return row
+
+
+def test_usage_deltas_are_split_between_concurrent_jobs_and_dropped_across_a_reset(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    observe(queue, 0.10, NOW)
+    first = start(pool, queue, "first")
+    now[0] = NOW + 60
+    second = start(pool, queue, "second")
+
+    observe(queue, 0.40, NOW + 120)
+    assert attributed(queue, first) == pytest.approx((0.10, 0.40, 0.20, 0)), "120 of 180 overlapping seconds"
+    assert attributed(queue, second) == pytest.approx((0.10, 0.40, 0.10, 0)), "60 of 180 overlapping seconds"
+
+    observe(queue, 0.90, NOW + 90)
+    observe(queue, 0.90, NOW + 120)
+    assert rows(queue, "SELECT used, observed_at FROM usage_samples ORDER BY observed_at") == [
+        (0.10, NOW), (0.40, NOW + 120),
+    ], "an out-of-order or repeated reading is ignored"
+
+    now[0] = NOW + 180
+    assert pool.release(first, owner="claude")
+    observe(queue, 0.49, NOW + 240)
+    assert attributed(queue, first) == pytest.approx((0.10, 0.49, 0.23, 0)), "it ran 60 of the 120 seconds"
+    assert attributed(queue, second) == pytest.approx((0.10, 0.49, 0.16, 0))
+
+    with queue.connect() as connection:
+        orphan_slot(connection, second, NOW + 240)
+    assert rows(queue, "SELECT job_id, ended_at FROM usage_jobs ORDER BY id") == [
+        (first, NOW + 180), (second, NOW + 240),
+    ]
+    observe(queue, 0.60, NOW + 300)
+    assert rows(queue, "SELECT SUM(cost) FROM usage_job_windows") == [(pytest.approx(0.39),)], "idle usage is no job's"
+
+    now[0] = NOW + 300
+    third = start(pool, queue, "third")
+    observe(queue, 0.65, NOW + 360)
+    observe(queue, 0.95, NOW + 420, RESETS_AT + 5 * HOUR)
+    assert attributed(queue, third) == pytest.approx((0.60, 0.95, 0.05, 1)), "a new window's usage is not a delta"
+    observe(queue, 0.97, NOW + 480, RESETS_AT + 5 * HOUR)
+    assert attributed(queue, third) == pytest.approx((0.60, 0.97, 0.07, 1)), "the mark outlives later deltas"
+
+    now[0] = NOW + 480
+    assert pool.release(third, owner="claude")
+    fourth = start(pool, queue, "fourth")
+    observe(queue, 0.50, NOW + 540, RESETS_AT + 5 * HOUR)
+    assert attributed(queue, fourth) == pytest.approx((0.97, 0.50, 0.0, 1)), "usage dropped"
+
+
+def test_a_job_whose_slot_was_freed_elsewhere_stops_taking_usage(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    observe(queue, 0.10, NOW)
+    job_id = start(pool, queue, "freed")
+    with queue.connect() as connection:
+        connection.execute("DELETE FROM device_slots WHERE job_id = ?", (job_id,))
+
+    observe(queue, 0.20, NOW + 60)
+    observe(queue, 0.50, NOW + 120)
+
+    assert rows(queue, "SELECT ended_at FROM usage_jobs") == [(NOW + 60,)]
+    assert attributed(queue, job_id) == pytest.approx((0.10, 0.20, 0.10, 0))
+
+
+def test_usage_history_is_pruned_and_unstarted_requeue_is_discarded(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    observe(queue, 0.10, NOW)
+    job_id = start(pool, queue, "retried", repo="Owner/Repo")
+    assert rows(
+        queue, "SELECT job_id, kind, account, harness, action, project, started_at, ended_at FROM usage_jobs"
+    ) == [(job_id, "device", "claude-a", "claude", "build", "owner/repo", NOW, None)]
+
+    observe(queue, 0.20, NOW + 60)
+    now[0] = NOW + 60
+    with queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'queued' WHERE id = ?", (job_id,))
+    assert pool.claim("claude")[0].id == job_id
+    observe(queue, 0.30, NOW + 120)
+    assert rows(queue, "SELECT COUNT(*) FROM usage_job_windows") == [(2,)]
+    with queue.connect() as connection:
+        connection.execute("UPDATE device_slots SET runner_pid = 77 WHERE job_id = ?", (job_id,))
+    assert pool.requeue_unstarted(job_id, owner="claude", runner=77, reason="start failed")
+    assert rows(queue, "SELECT job_id, ended_at FROM usage_jobs") == [(job_id, NOW + 60)], "the run before it stays"
+    assert rows(queue, "SELECT cost FROM usage_job_windows") == [(pytest.approx(0.10),)]
+
+    assert pool.claim("claude")[0].id == job_id
+    observe(queue, 0.40, NOW + 15 * DAY)
+    assert rows(queue, "SELECT observed_at FROM usage_samples") == [(NOW + 15 * DAY,)], "samples last 14 days"
+    assert rows(queue, "SELECT COUNT(*) FROM usage_jobs") == [(2,)], "ended jobs last 30 days"
+
+    observe(queue, 0.50, NOW + 31 * DAY)
+    assert rows(queue, "SELECT started_at, ended_at FROM usage_jobs") == [(NOW + 60, None)], "an open job is kept"
+    assert rows(queue, "SELECT COUNT(*) FROM usage_job_windows") == [(1,)]

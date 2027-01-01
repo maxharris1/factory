@@ -68,6 +68,12 @@ tables; a `usage_readings` row wins only when written later. Its
 and the not-on-plan streak key on it; a NULL account, written by older
 code, is `<harness>-default`.
 
+`store` also keeps a bounded history (#8188). Each newer numeric reading is a
+`usage_samples` row, and its rise over the account's last sample is split
+between the `usage_jobs` runs that overlap the two, by overlapping seconds,
+into `usage_job_windows.cost`. A rise across a window reset or a drop in usage
+is discarded and marks those runs `crossed_reset`.
+
 Nothing here opens a file or runs a process: readings come from parsed
 CLI output and orch.db rows only. The one exception is `migrate`, which has
 lib/state_backup.py copy the database before any write.
@@ -197,6 +203,65 @@ CREATE TABLE IF NOT EXISTS {ACCOUNT_OBSERVATIONS} (
     absent INTEGER NOT NULL,
     PRIMARY KEY (account, window, source_at)
 )
+"""
+
+SAMPLES_TABLE = "usage_samples"
+JOBS_TABLE = "usage_jobs"
+JOB_WINDOWS_TABLE = "usage_job_windows"
+SAMPLES_RETENTION_SECONDS = 14 * DAY_SECONDS
+JOBS_RETENTION_SECONDS = 30 * DAY_SECONDS
+_HISTORY_DDL = (
+    f"""
+    CREATE TABLE IF NOT EXISTS {SAMPLES_TABLE} (
+        account TEXT NOT NULL,
+        window TEXT NOT NULL,
+        used REAL NOT NULL,
+        resets_at INTEGER,
+        observed_at REAL NOT NULL,
+        PRIMARY KEY (account, window, observed_at)
+    )
+    """,
+    f"CREATE INDEX IF NOT EXISTS usage_samples_observed ON {SAMPLES_TABLE} (observed_at)",
+    f"""
+    CREATE TABLE IF NOT EXISTS {JOBS_TABLE} (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('device', 'qa')),
+        account TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        action TEXT NOT NULL,
+        project TEXT NOT NULL,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        estimate TEXT NOT NULL DEFAULT '{{}}',
+        expected_seconds REAL NOT NULL DEFAULT 0.0
+    )
+    """,
+    f"CREATE INDEX IF NOT EXISTS usage_jobs_account_ended ON {JOBS_TABLE} (account, ended_at)",
+    f"CREATE INDEX IF NOT EXISTS usage_jobs_job_ended ON {JOBS_TABLE} (job_id, ended_at)",
+    f"""
+    CREATE TABLE IF NOT EXISTS {JOB_WINDOWS_TABLE} (
+        usage_job_id INTEGER NOT NULL,
+        window TEXT NOT NULL,
+        start_used REAL,
+        end_used REAL,
+        cost REAL NOT NULL DEFAULT 0.0,
+        crossed_reset INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (usage_job_id, window)
+    )
+    """,
+)
+_LIVE_JOBS = {
+    "device": ("device_slots", "SELECT job_id FROM device_slots"),
+    "qa": ("qa_lanes", "SELECT job_id FROM qa_lanes WHERE state IN ('launching', 'running')"),
+}
+_ADD_JOB_WINDOW = f"""
+INSERT INTO {JOB_WINDOWS_TABLE} (usage_job_id, window, start_used, end_used, cost, crossed_reset)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (usage_job_id, window) DO UPDATE SET
+    end_used = excluded.end_used,
+    cost = {JOB_WINDOWS_TABLE}.cost + excluded.cost,
+    crossed_reset = MAX({JOB_WINDOWS_TABLE}.crossed_reset, excluded.crossed_reset)
 """
 
 _UPSERT = f"""
@@ -342,6 +407,71 @@ def ensure_table(connection: sqlite3.Connection) -> None:
             except sqlite3.OperationalError as exc:
                 if "duplicate column name" not in str(exc):
                     raise
+
+
+def ensure_history_tables(connection: sqlite3.Connection) -> None:
+    for statement in _HISTORY_DDL:
+        connection.execute(statement)
+
+
+def record_job_start(
+    connection: sqlite3.Connection,
+    *,
+    job_id: str,
+    kind: Literal["device", "qa"],
+    account: str,
+    harness: str,
+    action: str,
+    project: str,
+    started_at: float,
+) -> None:
+    ensure_history_tables(connection)
+    record_job_end(connection, job_id, started_at)
+    connection.execute(
+        f"""
+        INSERT INTO {JOBS_TABLE} (job_id, kind, account, harness, action, project, started_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (job_id, kind, account, harness, action, project.lower(), started_at),
+    )
+
+
+def record_job_end(connection: sqlite3.Connection, job_id: str, ended_at: float) -> None:
+    if JOBS_TABLE in tables(connection):
+        connection.execute(
+            f"UPDATE {JOBS_TABLE} SET ended_at = MAX(started_at, ?) WHERE job_id = ? AND ended_at IS NULL",
+            (ended_at, job_id),
+        )
+
+
+def discard_job(connection: sqlite3.Connection, job_id: str) -> None:
+    """Forget job_id's open run; its ended runs stay."""
+    if JOBS_TABLE in tables(connection):
+        _delete_jobs(connection, "job_id = ? AND ended_at IS NULL", job_id)
+
+
+def _delete_jobs(connection: sqlite3.Connection, where: str, value: str | float) -> None:
+    connection.execute(
+        f"DELETE FROM {JOB_WINDOWS_TABLE} WHERE usage_job_id IN (SELECT id FROM {JOBS_TABLE} WHERE {where})", (value,)
+    )
+    connection.execute(f"DELETE FROM {JOBS_TABLE} WHERE {where}", (value,))
+
+
+def sweep_ended_jobs(connection: sqlite3.Connection, now: float, account: str | None = None) -> None:
+    """End open runs (account's only, when given) whose slot or lane was freed
+    without record_job_end."""
+    present = tables(connection)
+    if JOBS_TABLE not in present:
+        return
+    for kind, (table, live) in _LIVE_JOBS.items():
+        if table in present:
+            connection.execute(
+                f"""
+                UPDATE {JOBS_TABLE} SET ended_at = MAX(started_at, ?)
+                WHERE ended_at IS NULL AND kind = ? AND account = COALESCE(?, account) AND job_id NOT IN ({live})
+                """,
+                (now, kind, account),
+            )
 
 
 def _columns(connection: sqlite3.Connection, table: str = TABLE) -> set[str]:
@@ -726,9 +856,71 @@ def store(
         connection.execute(statements.mark, (run, *scope))
         if by_account:
             connection.execute(_MARK_READINGS, (run, account, r.window))
+    _record_history(connection, account, readings)
     from lib import lane_limit
 
     lane_limit.reevaluate(connection, account, readings)
+
+
+def _record_history(connection: sqlite3.Connection, account: str, readings: list[Reading]) -> None:
+    ensure_history_tables(connection)
+    read_at = []
+    for r in readings:
+        if r.used is None or r.window not in WINDOWS:
+            continue
+        sample_at = r.observed_at if r.source_at is None else r.source_at
+        previous = connection.execute(
+            f"""
+            SELECT used, resets_at, observed_at FROM {SAMPLES_TABLE} WHERE account = ? AND window = ?
+            ORDER BY observed_at DESC LIMIT 1
+            """,
+            (account, r.window),
+        ).fetchone()
+        if previous is not None and sample_at <= previous[2]:
+            continue
+        read_at.append(max(sample_at, r.observed_at))
+        sweep_ended_jobs(connection, read_at[-1], account)
+        connection.execute(
+            f"INSERT INTO {SAMPLES_TABLE} (account, window, used, resets_at, observed_at) VALUES (?, ?, ?, ?, ?)",
+            (account, r.window, r.used, r.resets_at, sample_at),
+        )
+        if previous is not None:
+            _split_rise(connection, account, r.window, tuple(previous), (r.used, r.resets_at, sample_at))
+    if read_at:
+        now = max(read_at)
+        connection.execute(f"DELETE FROM {SAMPLES_TABLE} WHERE observed_at < ?", (now - SAMPLES_RETENTION_SECONDS,))
+        _delete_jobs(connection, "ended_at < ?", now - JOBS_RETENTION_SECONDS)
+
+
+def _split_rise(
+    connection: sqlite3.Connection,
+    account: str,
+    window: str,
+    previous: tuple[float, int | None, float],
+    sample: tuple[float, int | None, float],
+) -> None:
+    was_used, was_resets_at, was_at = previous
+    used, resets_at, sample_at = sample
+    overlaps = connection.execute(
+        f"""
+        SELECT id, MIN(?, COALESCE(ended_at, ?)) - MAX(?, started_at) AS seconds FROM {JOBS_TABLE}
+        WHERE account = ? AND started_at < ? AND (ended_at IS NULL OR ended_at > ?) AND seconds > 0
+        """,
+        (sample_at, sample_at, was_at, account, sample_at, was_at),
+    ).fetchall()
+    crossed = used < was_used or (
+        was_resets_at is not None
+        and (
+            was_resets_at <= sample_at
+            or (resets_at is not None and abs(resets_at - was_resets_at) > CLOCK_SKEW_SECONDS)
+        )
+    )
+    rise = 0.0 if crossed else used - was_used
+    total = sum(seconds for _, seconds in overlaps)
+    connection.executemany(
+        _ADD_JOB_WINDOW,
+        [(run, window, was_used, used, rise * seconds / total, int(crossed)) for run, seconds in overlaps],
+    )
 
 
 def _omissions(newest: list[tuple[float, int]]) -> int:
