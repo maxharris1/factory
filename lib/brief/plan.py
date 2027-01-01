@@ -74,7 +74,10 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
                 if _has_qa_split_rule(facts)
                 else ""
             )
-            + "With GitHub tickets and an intake label, the dispatcher files each "
+            + "If the ticket keeps work from an abandoned or replaced PR, plan to port it onto this branch "
+            "as new commits with the factory's `bin/port-branch`, never by merging or starting from the old head, "
+            "and repeat that rule in the `Scope:` text of every split part that carries the work. "
+            "With GitHub tickets and an intake label, the dispatcher files each "
             "parsed part as a ticket and the parent issue closes when its last part merges. Otherwise "
             "the plan waits for Max. Neither starts the build.",
             f"5. Post the plan handoff below with `round={facts['plan_round']}/2`: "
