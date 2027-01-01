@@ -13,10 +13,18 @@ from dataclasses import asdict, dataclass, replace
 from functools import partial
 from math import inf
 from types import MappingProxyType
-from typing import NamedTuple, NoReturn, Protocol, TypeVar
+from typing import Literal, NamedTuple, NoReturn, Protocol, TypeVar
 
 from lib import attention, github_actions, intake_pause, lane_limit, live_settings, merged_sources, ownership
-from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
+from lib.branch_stack import (
+    ABANDONED_STACK_WAKE,
+    Blocker,
+    OpenPull,
+    abandoned_stack_detail,
+    classify_blocker,
+    stack_wait,
+    stacked_pulls,
+)
 from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, locked_write, must_write
@@ -4276,6 +4284,22 @@ class Feeder:
             )
         return base
 
+    def _classify_blockers(self, repo: str, pulls: Sequence[int]) -> tuple[Blocker, ...]:
+        sources: dict[str, list[tuple[str, str]]] = {str(pr): [] for pr in pulls}
+        with self.queue.connect() as connection:
+            for pr, tracker, issue in connection.execute(
+                f"SELECT pr_number, tracker, issue FROM {FEEDER_TABLE} "
+                f"WHERE repo = ? AND pr_number IN ({','.join('?' * len(pulls))})",
+                (repo.lower(), *sources),
+            ):
+                sources[pr].append((tracker, issue))
+
+        def on_error(number: int, exc: Exception) -> None:
+            self.log(f"feeder: cannot read stack source {repo}#{number}: {safe_ship_error(exc)}")
+
+        read_issue = partial(self.github.issue_record, repo)
+        return tuple(classify_blocker(pr, sources[str(pr)], read_issue, on_error) for pr in pulls)
+
     def _stack_hold(
         self,
         repo: str,
@@ -4294,27 +4318,40 @@ class Feeder:
         if not pulls:
             return None
         wait = stack_wait(repo, where, pulls)
-        stack = ",".join(map(str, pulls))
+        blockers = self._classify_blockers(repo, pulls)
+        abandoned = [b for b in blockers if b.abandoned]
+        detail: dict[str, object] = {
+            "project_bot": project_bot,
+            "link": ticket_url,
+            "ticket_url": ticket_url,
+            "pulls": list(pulls),
+        }
+        if abandoned:
+            prefix = ABANDONED_STACK_WAKE
+            stack = ",".join(str(b.pr) for b in abandoned)
+            outcome: Literal["decision", "queued"] = "decision"
+            identity = f"{ticket_id}:{stack}:{outcome}"
+            detail.update(
+                detail=abandoned_stack_detail(held, wait, blockers, outcome),
+                abandoned=[{"pr": b.pr, "issues": list(b.source_issues)} for b in abandoned],
+                active=[b.pr for b in blockers if not b.abandoned],
+                outcome=outcome,
+            )
+        else:
+            prefix = "feeder-stack:"
+            identity = f"{ticket_id}:{','.join(map(str, pulls))}"
+            detail["detail"] = f"{held}: {wait.reason}; {until} once that merges."
         self.queue.enqueue(
             JobRequest(
                 repo=repo,
                 ticket_id=ticket_id,
                 action="blocked",
                 recipient="grok",
-                source_comment_id=f"feeder-stack:{ticket_id}:{stack}",
+                source_comment_id=f"{prefix}{identity}",
                 timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
-                detail=json.dumps(
-                    {
-                        "project_bot": project_bot,
-                        "detail": f"{held}: {wait.reason}; {until} once that merges.",
-                        "link": ticket_url,
-                        "ticket_url": ticket_url,
-                        "pulls": list(pulls),
-                    },
-                    sort_keys=True,
-                ),
+                detail=json.dumps(detail, sort_keys=True),
             ),
-            dedupe_key=f"feeder-stack:{repo.lower()}:{ticket_id}:{stack}",
+            dedupe_key=f"{prefix}{repo.lower()}:{identity}",
         )
         self.log(f"feeder: {repo}#{ticket_id} held: {wait.reason}")
         return wait
