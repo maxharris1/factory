@@ -1,7 +1,8 @@
 #!/bin/sh
 # port-branch <base-ref> <source-ref> [<path>...]: commit the net changes of an
 # abandoned branch onto HEAD as one new commit that shares none of its commits.
-# Paths are relative to the repository root. Any refusal leaves HEAD as it was.
+# Paths are relative to the repository root and read literally. Any refusal
+# leaves HEAD and the working tree as they were.
 fail() {
   echo "port-branch: $1" >&2
   exit 1
@@ -23,14 +24,25 @@ fork=$(git merge-base "$base" "$source") || fail "the source shares no history w
 carried=$(git merge-base --all "$start" "$source" | git rev-list -1 "^$base" --stdin) || exit 1
 [ -z "$carried" ] || fail "HEAD already carries commits of the source ($carried); rebuild the branch from the base first"
 
-for path in "$@"; do
-  git diff --quiet "$fork" "$source" -- "$path" && fail "nothing to port in $path"
-done
-patch=$(mktemp) || exit 1
-trap 'rm -f -- "$patch"' EXIT
-git diff-tree -r -p -M --binary --full-index --no-ext-diff --no-textconv "$fork" "$source" -- "$@" > "$patch" || exit 1
-[ -s "$patch" ] || fail "nothing to port"
-git apply --3way --index --whitespace=nowarn "$patch" || undo "the source does not apply cleanly"
-git diff --cached --quiet && fail "nothing to port: HEAD already has these changes"
 what=${*:-all changes}
+[ "$#" -gt 0 ] || set -- .
+for path in "$@"; do
+  git --literal-pathspecs diff --quiet "$fork" "$source" -- "$path" && fail "nothing to port in $path"
+done
+scratch=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$scratch"' EXIT
+# The fork with only the requested paths taken from the source.
+requested=$(
+  export GIT_INDEX_FILE="$scratch/index"
+  git read-tree "$fork" && git --literal-pathspecs restore --staged --source="$source" -- "$@" && git write-tree
+) || fail "cannot read the requested paths"
+ours=$(git commit-tree -p "$fork" -m ours "$start^{tree}") || exit 1
+theirs=$(git commit-tree -p "$fork" -m theirs "$requested") || exit 1
+merged=$(git merge-tree --write-tree --name-only "$ours" "$theirs") || {
+  printf '%s\n' "$merged" >&2
+  fail "the source does not apply cleanly"
+}
+[ "$merged" != "$(git rev-parse "$start^{tree}")" ] || fail "nothing to port: HEAD already has these changes"
+result=$(git commit-tree -p "$start" -m merged "$merged") || exit 1
+git -c core.hooksPath=/dev/null merge -q --ff --squash --no-overwrite-ignore "$result" >/dev/null || fail "the working tree blocks the port"
 git commit -q -m "Port $what from $(git rev-parse --short "$source")" || undo "git commit failed"

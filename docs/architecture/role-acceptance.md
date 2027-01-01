@@ -42,9 +42,9 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 
 | Fixture | Reads or file | Predecessor bytes | Candidate bytes |
 | --- | --- | --- | --- |
-| plan full | builder, engineering, plan, adapter | 8709/8997 · 8679/8964 · 8695/8983 · 8692/8980 | 9431/9764 · 9411/9740 · 9426/9759 · 9423/9756 |
-| plan light | builder, adapter | 8413/8687 · 8368/8641 · 8396/8670 · 8393/8667 | 9113/9432 · 9078/9395 · 9105/9424 · 9102/9421 |
-| build | builder, engineering, tdd, proof, comments, adapter | 8722/9031 · 8632/8935 · 8632/8941 · 8629/8938 | 8787/9141 · 8707/9054 · 8706/9060 · 8703/9057 |
+| plan full | builder, engineering, plan, adapter | 8709/8997 · 8679/8964 · 8695/8983 · 8692/8980 | 9709/10042 · 9689/10018 · 9704/10037 · 9701/10034 |
+| plan light | builder, adapter | 8413/8687 · 8368/8641 · 8396/8670 · 8393/8667 | 9391/9710 · 9356/9673 · 9383/9702 · 9380/9699 |
+| build | builder, engineering, tdd, proof, comments, adapter | 8722/9031 · 8632/8935 · 8632/8941 · 8629/8938 | 9219/9580 · 9139/9492 · 9138/9499 · 9135/9496 |
 | fix | builder, tdd, proof, adapter | 7832/8127 · 7704/7995 · 7732/8027 · 7729/8024 | 8480/8820 · 8362/8697 · 8389/8729 · 8386/8726 |
 | CI fix | builder, tdd, proof, adapter | 13959/14247 · 13831/14116 · 13859/14147 · 13856/14144 | 14068/14401 · 13950/14279 · 13977/14310 · 13974/14307 |
 | review full | reviewer, proof, audit, adapter | 9768/10158 · 9736/10123 · 9757/10147 · 9754/10144 | 9615/10050 · 9593/10024 · 9613/10048 · 9610/10045 |
@@ -54,12 +54,12 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 | review evidence-check | reviewer, adapter | 8630/9006 · 8584/8959 · 8613/8989 · 8610/8986 | 8413/8834 · 8377/8796 · 8405/8826 · 8402/8823 |
 | merge-only | none | 6100/6367 · 6009/6276 · 6017/6284 · 6017/6284 | 5959/6271 · 5868/6179 · 5876/6188 · 5876/6188 |
 | rebase | none | 6833/7100 · 6742/7009 · 6750/7017 · 6750/7017 | 6916/7228 · 6825/7136 · 6833/7145 · 6833/7145 |
-| plan round 2 | builder, engineering, plan, adapter | 8344/8632 · 8314/8599 · 8330/8618 · 8327/8615 | 8810/9143 · 8790/9119 · 8805/9138 · 8802/9135 |
+| plan round 2 | builder, engineering, plan, adapter | 8344/8632 · 8314/8599 · 8330/8618 · 8327/8615 | 9088/9421 · 9068/9397 · 9083/9416 · 9080/9413 |
 | QA fix | builder, tdd, proof, adapter | 7784/8079 · 7656/7947 · 7684/7979 · 7681/7976 | 8432/8772 · 8314/8649 · 8341/8681 · 8338/8678 |
 | reopen | builder, tdd, proof, adapter | 8003/8298 · 7875/8166 · 7903/8198 · 7900/8195 | 8094/8434 · 7976/8311 · 8003/8343 · 8000/8340 |
 | approved merge | none | 6342/6609 · 6251/6518 · 6259/6526 · 6259/6526 | 8099/8411 · 8008/8319 · 8016/8328 · 8016/8328 |
 | CI log unavailable | builder, tdd, proof, adapter | 7683/7971 · 7555/7840 · 7583/7871 · 7580/7868 | 7792/8125 · 7674/8003 · 7701/8034 · 7698/8031 |
-| context unavailable | builder, engineering, tdd, proof, comments, adapter | 8568/8877 · 8478/8781 · 8478/8787 · 8475/8784 | 8633/8987 · 8553/8900 · 8552/8906 · 8549/8903 |
+| context unavailable | builder, engineering, tdd, proof, comments, adapter | 8568/8877 · 8478/8781 · 8478/8787 · 8475/8784 | 9065/9426 · 8985/9338 · 8984/9345 · 8981/9342 |
 | adapter unavailable | none | 4801/5061 · 4793/5054 · 4801/5061 · 4801/5061 | 4660/4965 · 4652/4957 · 4660/4965 · 4660/4965 |
 | QA report unavailable | reviewer, adapter | 8157/8533 · 8111/8486 · 8140/8516 · 8137/8513 | 7805/8226 · 7769/8188 · 7797/8218 · 7794/8215 |
 | builder root unavailable | none | 4813/5066 · 4806/5061 · 4813/5066 · 4813/5066 | 4548/4839 · 4541/4834 · 4548/4839 · 4548/4839 |
