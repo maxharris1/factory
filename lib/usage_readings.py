@@ -72,9 +72,10 @@ code, is `<harness>-default`.
 `usage_samples` row, and its rise over the account's last sample is split
 between the `usage_jobs` runs that overlap the two, by overlapping seconds,
 into `usage_job_windows.cost`. A rise across a window reset or a drop in usage
-is discarded and marks those runs `crossed_reset`. Retention runs on every claim
-and every `store`. It keeps each account window's newest sample at any age, so a
-replayed reading is never charged twice.
+is discarded and marks those runs `crossed_reset`. A claim that never started
+gives its shares back to the runs that overlapped them (`discard_job`).
+Retention runs on every claim and every `store`. It keeps each account window's
+newest sample at any age, so a replayed reading is never charged twice.
 
 Nothing here opens a file or runs a process: readings come from parsed
 CLI output and orch.db rows only. The one exception is `migrate`, which has
@@ -90,6 +91,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -448,9 +450,27 @@ def record_job_end(connection: sqlite3.Connection, job_id: str, ended_at: float)
 
 
 def discard_job(connection: sqlite3.Connection, job_id: str) -> None:
-    """Forget job_id's open run; its ended runs stay."""
-    if JOBS_TABLE in tables(connection):
-        _delete_jobs(connection, "job_id = ? AND ended_at IS NULL", job_id)
+    """Forget job_id's open run, giving its shares back to the runs that
+    overlapped them; its ended runs stay."""
+    if JOBS_TABLE not in tables(connection):
+        return
+    for run, account, started_at in connection.execute(
+        f"SELECT id, account, started_at FROM {JOBS_TABLE} WHERE job_id = ? AND ended_at IS NULL", (job_id,)
+    ).fetchall():
+        for window in WINDOWS:
+            samples = connection.execute(
+                f"""
+                SELECT used, resets_at, observed_at FROM {SAMPLES_TABLE}
+                WHERE account = ? AND window = ? AND observed_at >= COALESCE(
+                    (SELECT MAX(observed_at) FROM {SAMPLES_TABLE} WHERE account = ? AND window = ? AND observed_at <= ?), 0
+                )
+                ORDER BY observed_at
+                """,
+                (account, window, account, window, started_at),
+            ).fetchall()
+            for previous, sample in pairwise(samples):
+                _split_rise(connection, account, window, tuple(previous), tuple(sample), discarded=run)
+    _delete_jobs(connection, "job_id = ? AND ended_at IS NULL", job_id)
 
 
 def _delete_jobs(connection: sqlite3.Connection, where: str, value: str | float) -> None:
@@ -911,7 +931,10 @@ def _split_rise(
     window: str,
     previous: tuple[float, int | None, float],
     sample: tuple[float, int | None, float],
+    discarded: int | None = None,
 ) -> None:
+    """Split the rise between the runs that overlap it or, given a discarded
+    run, split only that run's share of it between the others."""
     was_used, was_resets_at, was_at = previous
     used, resets_at, sample_at = sample
     overlaps = connection.execute(
@@ -930,6 +953,13 @@ def _split_rise(
     )
     rise = 0.0 if crossed else used - was_used
     total = sum(seconds for _, seconds in overlaps)
+    if discarded is not None:
+        kept = [(run, seconds) for run, seconds in overlaps if run != discarded]
+        kept_total = sum(seconds for _, seconds in kept)
+        if not kept:
+            return
+        rise *= (total - kept_total) / total
+        overlaps, total = kept, kept_total
     connection.executemany(
         _ADD_JOB_WINDOW,
         [(run, window, was_used, used, rise * seconds / total, int(crossed)) for run, seconds in overlaps],

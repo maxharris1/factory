@@ -552,6 +552,91 @@ def test_a_claim_that_never_started_leaves_its_usage_to_the_running_job(tmp_path
     assert rows(queue, "SELECT job_id FROM usage_jobs") == [(running,)]
 
 
+def occupy(queue: SQLiteJobQueue, job_id: str, runner: int, worker: int | None = None) -> None:
+    with queue.connect() as connection:
+        connection.execute(
+            "UPDATE device_slots SET runner_pid = ?, worker_pid = ? WHERE job_id = ?", (runner, worker, job_id)
+        )
+
+
+def requeue_unstarted(queue: SQLiteJobQueue, job_id: str, runner: int, at: float) -> None:
+    with queue.connect() as connection:
+        assert job_state.requeue_unstarted(
+            connection, job_id, now=at, event=job_state.RELEASED_UNSTARTED, reason="gone",
+            slot_guard="runner_pid = ? AND worker_pid IS NULL", slot_params=(runner,),
+        )
+
+
+@pytest.mark.parametrize("delivered", [60, 70], ids=["before the requeue", "after the requeue"])
+def test_an_unstarted_claim_gives_back_its_share_whenever_the_reading_arrives(tmp_path: Path, delivered: int) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    rollout(queue, "claude-a", 10, NOW, NOW, now=NOW)
+    running, unstarted = start(pool, queue, "running"), start(pool, queue, "unstarted")
+    occupy(queue, running, 20, 30)
+    occupy(queue, unstarted, 21)
+
+    if delivered == 60:
+        rollout(queue, "claude-a", 30, NOW + 60, NOW + 60, now=NOW + 60)
+        assert attributed(queue, running) == pytest.approx((0.10, 0.30, 0.10, 0)), "both claims are open"
+    requeue_unstarted(queue, unstarted, 21, NOW + 65)
+    if delivered == 70:
+        rollout(queue, "claude-a", 30, NOW + 60, NOW + 70, now=NOW + 70)
+    rollout(queue, "claude-a", 40, NOW + 120, NOW + 120, now=NOW + 120)
+    now[0] = NOW + 120
+    assert pool.release(running, owner="claude")
+
+    assert attributed(queue, running) == pytest.approx((0.10, 0.40, 0.30, 0))
+    assert rows(queue, "SELECT job_id FROM usage_jobs") == [(running,)]
+
+
+@pytest.mark.parametrize("discard_after", [True, False], ids=["after the readings", "before the readings"])
+def test_discarded_shares_go_to_the_jobs_that_overlapped_each_interval(tmp_path: Path, discard_after: bool) -> None:
+    """Claims at 0 (first), 30 (two that never start) and 60 (second); first ends at 90."""
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    observe(queue, 0.10, NOW)
+    first = start(pool, queue, "first")
+    now[0] = NOW + 30
+    unstarted = [start(pool, queue, name) for name in ("lost-1", "lost-2")]
+    for runner, job_id in enumerate(unstarted, 21):
+        occupy(queue, job_id, runner)
+        if not discard_after:
+            requeue_unstarted(queue, job_id, runner, NOW + 30)
+    with queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'failed' WHERE state = 'queued'")
+    now[0] = NOW + 60
+    second = start(pool, queue, "second")
+    observe(queue, 0.20, NOW + 60)
+    now[0] = NOW + 90
+    assert pool.release(first, owner="claude")
+    observe(queue, 0.50, NOW + 120)
+    now[0] = NOW + 120
+    assert pool.release(second, owner="claude")
+    observe(queue, 0.60, NOW + 180)
+    observe(queue, 0.05, NOW + 240)
+    if discard_after:
+        for runner, job_id in enumerate(unstarted, 21):
+            requeue_unstarted(queue, job_id, runner, NOW + 250)
+
+    assert attributed(queue, first) == pytest.approx((0.10, 0.50, 0.20, 0)), "all of 0.10, then 30 of 90 seconds"
+    assert attributed(queue, second) == pytest.approx((0.20, 0.50, 0.20, 0)), "60 of 90 seconds"
+    assert rows(queue, "SELECT job_id FROM usage_jobs ORDER BY id") == [(first,), (second,)]
+    assert rows(queue, "SELECT COUNT(*) FROM usage_job_windows") == [(2,)], "usage only they overlapped is idle"
+
+
+def test_discarding_a_claim_leaves_a_reset_uncharged(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now, ONE_ACCOUNT)
+    observe(queue, 0.10, NOW)
+    running, unstarted = start(pool, queue, "running"), start(pool, queue, "unstarted")
+    occupy(queue, unstarted, 21)
+    observe(queue, 0.30, NOW + 60)
+    observe(queue, 0.90, NOW + 120, RESETS_AT + 5 * HOUR)
+    requeue_unstarted(queue, unstarted, 21, NOW + 130)
+    assert attributed(queue, running) == pytest.approx((0.10, 0.90, 0.20, 1))
+
+
 @pytest.mark.parametrize("path", ["t6-retry", "requeue"])
 def test_a_link_dropped_run_is_charged_until_its_slot_is_freed(tmp_path: Path, path: str) -> None:
     now = [NOW]
