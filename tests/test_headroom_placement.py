@@ -1034,6 +1034,8 @@ def test_the_flat_pending_charge_is_gone(tmp_path: Path) -> None:
         )
         loads = account_loads(connection, config, NOW)
     assert loads.committed["claude-b"]["seven_day"] == pytest.approx(0.12 + usage_readings.DEFAULT_COST)
+    legacy = next(run for run in loads.live_runs["claude-b"] if run.job_id == "legacy-slot")
+    assert (legacy.started_at, legacy.expected_seconds) == (NOW, 3600)
 
 
 def test_expired_runs_do_not_count_toward_claim_estimates(tmp_path: Path) -> None:
@@ -1095,3 +1097,116 @@ def test_expired_runs_do_not_count_toward_claim_estimates(tmp_path: Path) -> Non
     assert cost.samples == 9
     assert cost.value == pytest.approx(0.06)
     assert rows(queue, "SELECT COUNT(*) FROM usage_jobs") == [(10,)], "estimate stays read-only"
+
+
+def wide_history(queue: SQLiteJobQueue, account: str) -> usage_readings.Cost:
+    for i, cost in enumerate((0.01, 0.01, 0.02, 0.02, 0.10)):
+        seed_ended_run(
+            queue, job_id=f"wide-{i}", account=account, harness="claude", action="build", project="owner/repo",
+            window="seven_day", cost=cost, started_at=NOW - 60 - (5 - i) * 600,
+        )
+    with queue.connect() as connection:
+        return usage_readings.estimate(
+            connection, account=account, harness="claude", action="build", project="owner/repo", window="seven_day"
+        )
+
+
+def test_estimate_p90_and_duration_and_live_runs(tmp_path: Path) -> None:
+    pool, queue, config = build(tmp_path, [NOW], ONE_ACCOUNT)
+    cost = wide_history(queue, "claude-a")
+    assert (cost.value, cost.p90, cost.seconds_p75) == (0.02, 0.10, 2400)
+    resets = {"seven_day": int(NOW + DAY)}
+    observe_windows(queue, "claude-a", {"seven_day": 0.10}, NOW, resets)
+    job = start(pool, queue, "live")
+    assert rows(queue, "SELECT expected_seconds FROM usage_jobs WHERE job_id = ?", job) == [(2400,)]
+    observe_windows(queue, "claude-a", {"seven_day": 0.11}, NOW + 60, resets)
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW + 60)
+        assert loads.windows["claude-a"] == {"seven_day": device_pool.WindowHeadroom(0.89, resets["seven_day"])}
+        assert loads.live_runs == usage_readings.live_runs(connection)
+        (run,) = loads.live_runs["claude-a"]
+        assert (run.job_id, run.kind, run.account, run.started_at, run.expected_seconds) == (
+            job, "device", "claude-a", NOW, 2400,
+        )
+        assert run.remaining == pytest.approx({"five_hour": 0.02, "seven_day": 0.01})
+        assert loads.committed["claude-a"] == run.remaining
+        connection.execute("UPDATE usage_jobs SET expected_seconds = 0 WHERE job_id = ?", (job,))
+        assert usage_readings.live_runs(connection)["claude-a"][0].expected_seconds == 3600
+
+
+def forecast_pool(tmp_path: Path, count: int) -> tuple[DevicePool, SQLiteJobQueue, MachinesConfig, list[str]]:
+    machines = TWO_ON_BOX.replace("claude-a", "claude-default").replace("id: claude-b", "id: claude-max-2")
+    pool, queue, config = build(tmp_path, [NOW], machines)
+    week(queue, "claude-default", 0.10, 2.6 * HOUR, at=NOW - 120)
+    jobs = [start(pool, queue, f"live-{i}") for i in range(count)]
+    week(queue, "claude-default", 0.94, 2.6 * HOUR)
+    week(queue, "claude-max-2", 0.50, 30.6 * HOUR)
+    return pool, queue, config, jobs
+
+
+def test_forecast_rejects_full_account_and_handles_split_margin_and_unread(tmp_path: Path) -> None:
+    pool, queue, config, jobs = forecast_pool(tmp_path, 3)
+    account = "claude-default"
+    costs = {w: usage_readings.Cost(0.02, 0, "default") for w in usage_readings.WINDOWS}
+    for expected_room in (-0.0225, -0.0025):
+        with queue.connect() as connection:
+            loads = account_loads(connection, config, NOW)
+        full = device_pool.forecast(loads, account, costs, NOW)
+        assert not full.admissible and full.binding_window == "seven_day" and full.room == expected_room
+        assert account not in loads.held and account not in loads.closed
+        assert device_pool.forecast(loads, "claude-max-2", costs, NOW).admissible
+        assert pool.release(jobs.pop(), owner="claude")
+
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW)
+    assert device_pool.forecast(loads, account, costs, NOW).admissible
+    wide = {**costs, "seven_day": wide_history(queue, account)}
+    spread = device_pool.forecast(loads, account, wide, NOW)
+    assert spread.windows["seven_day"].margin == pytest.approx(0.08 * 0.25)
+    assert spread.room == 0 and spread.admissible
+    week(queue, account, 0.94, DAY, at=NOW - 30)
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW)
+    assert device_pool.forecast(loads, account, costs, NOW).admissible
+    assert not device_pool.forecast(loads, account, wide, NOW).admissible
+
+    week(queue, account, 0.60, 7 * DAY, five_hour=(0.97, 4 * HOUR), at=NOW)
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW)
+    tight = device_pool.forecast(loads, account, costs, NOW)
+    assert tight.binding_window == "five_hour" and not tight.admissible
+    assert tight.windows["seven_day"].admissible
+    unread = device_pool.forecast(loads, "unread", costs, NOW)
+    assert set(unread.windows) == {"seven_day"}
+    assert unread.windows["seven_day"].headroom == UNREAD_HEADROOM
+    assert unread.windows["seven_day"].resets_in == 7 * DAY
+
+
+def test_forecast_admits_when_room_remains_and_splits_near_reset(tmp_path: Path) -> None:
+    _, queue, config, (job,) = forecast_pool(tmp_path, 1)
+    account = "claude-default"
+    costs = {w: usage_readings.Cost(0.02, 0, "default") for w in usage_readings.WINDOWS}
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW)
+    fits = device_pool.forecast(loads, account, costs, NOW)
+    assert fits.admissible and fits.room == 0.0175
+    week(queue, account, 0.98, 900, at=NOW)
+    with queue.connect() as connection:
+        connection.execute(
+            "UPDATE usage_jobs SET estimate = ?, started_at = ?, expected_seconds = ? WHERE job_id = ?",
+            (json.dumps({"seven_day": 0.04}), NOW - 1800, 5400, job),
+        )
+        loads = account_loads(connection, config, NOW)
+    near = device_pool.forecast(loads, account, costs, NOW)
+    window = near.windows["seven_day"]
+    assert near.admissible and near.room == 0.0025
+    assert window.committed == pytest.approx(0.01)
+    assert window.job_before == pytest.approx(0.005)
+    assert window.job_after == pytest.approx(0.015)
+    assert window.margin == pytest.approx(0.0025)
+    week(queue, account, 0.98, 4200, at=NOW + 3900)
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW + 3900)
+    overdue = device_pool.forecast(loads, account, costs, NOW + 3900)
+    assert overdue.windows["seven_day"].committed == pytest.approx(0.02)
+    assert not overdue.admissible

@@ -14,8 +14,10 @@ configured headroom floor (or at 0), the one with the highest score wins
 best device, its id) and takes its best-ranked device. The score is the
 burn rate (usage_readings.burn_rate, #4538): the least share of a fresh window
 left per day until it resets, after each live job's remaining estimated cost
-(usage_readings.live_commitments, #8189); with no fresh reading it is
-UNREAD_HEADROOM less the seven_day commitment, spread over 7 days. A job of a project pinned
+(usage_readings.live_runs, #8189); with no fresh reading it is
+UNREAD_HEADROOM less the seven_day commitment, spread over 7 days.
+`forecast` separately estimates whether the live runs and one more job fit
+before each reset, allowing for cost spread. A job of a project pinned
 to devices (orch.yml projects[].devices, #1172) takes only a listed device;
 with none free it stays queued and the next job in claim order is tried.
 A job whose detail names `required_capabilities` (#7728) takes only a pair with
@@ -242,6 +244,36 @@ def run_account(config: MachinesConfig, placement: Placement) -> tuple[str, str 
 
 UNREAD_HEADROOM = 0.5
 UNREAD_RATE = round(UNREAD_HEADROOM / 7, 6)
+MIN_REMAINING_SECONDS = 600.0
+MARGIN_FLOOR = 0.01
+MARGIN_MIN_SCALE = 0.25
+
+
+@dataclass(frozen=True)
+class WindowHeadroom:
+    headroom: float
+    resets_at: int | None
+
+
+@dataclass(frozen=True)
+class WindowForecast:
+    window: str
+    headroom: float
+    resets_in: float
+    committed: float
+    job_before: float
+    job_after: float
+    margin: float
+    room: float
+    admissible: bool
+
+
+@dataclass(frozen=True)
+class Forecast:
+    admissible: bool
+    binding_window: str
+    room: float
+    windows: Mapping[str, WindowForecast]
 
 
 @dataclass(frozen=True)
@@ -257,6 +289,8 @@ class AccountLoads:
     last_placed_at: Mapping[str, tuple[float, int]] = field(default_factory=dict)
     read: frozenset[str] = frozenset()
     committed: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    windows: Mapping[str, Mapping[str, WindowHeadroom]] = field(default_factory=dict)
+    live_runs: Mapping[str, tuple[usage_readings.LiveRun, ...]] = field(default_factory=dict)
 
     def signed_in_on(self, config: MachinesConfig, device: str, harness: str) -> list[str]:
         own = config.device(device)
@@ -292,6 +326,33 @@ class AccountLoads:
 
     def score_of(self, account: str) -> float:
         return self.score.get(account, UNREAD_RATE)
+
+
+def forecast(loads: AccountLoads, account: str, costs: Mapping[str, usage_readings.Cost], now: float) -> Forecast:
+    readings = loads.windows.get(account) or {"seven_day": WindowHeadroom(UNREAD_HEADROOM, None)}
+    runs = loads.live_runs.get(account, ())
+    windows = {}
+    for window, reading in readings.items():
+        resets_in = (
+            usage_readings.WINDOW_SECONDS[window]
+            if reading.resets_at is None
+            else max(0.0, reading.resets_at - now)
+        )
+        committed = 0.0
+        for run in runs:
+            elapsed = max(0.0, now - run.started_at)
+            remaining_seconds = max(MIN_REMAINING_SECONDS, run.expected_seconds - elapsed)
+            committed += run.remaining[window] * min(1.0, resets_in / remaining_seconds)
+        cost = costs[window]
+        job_before = cost.value * min(1.0, resets_in / max(MIN_REMAINING_SECONDS, cost.seconds_p75))
+        scale = min(1.0, max(MARGIN_MIN_SCALE, resets_in / usage_readings.DAY_SECONDS))
+        margin = max(MARGIN_FLOOR, cost.p90 - cost.value) * scale
+        room = round(reading.headroom - committed - job_before - margin, 6)
+        windows[window] = WindowForecast(
+            window, reading.headroom, resets_in, committed, job_before, cost.value - job_before, margin, room, room >= 0
+        )
+    binding = min(windows.values(), key=lambda w: (w.room, w.window))
+    return Forecast(binding.admissible, binding.window, binding.room, windows)
 
 
 @dataclass(frozen=True)
@@ -337,26 +398,24 @@ def account_loads(
     }
     running = Counter(pair.account for pair in pairs)
     newest = usage_readings.newest_by_account(usage_readings.stored(connection) or [], now)
-    committed = usage_readings.live_commitments(connection)
-    if pairs:
-        tracked = (
-            {
-                str(row[0])
-                for row in connection.execute(
-                    f"SELECT job_id FROM {usage_readings.JOBS_TABLE} WHERE ended_at IS NULL AND kind = 'device'"
-                )
-            }
-            if _has_table(connection, usage_readings.JOBS_TABLE)
-            else set()
-        )
-        for pair in pairs:
-            if pair.job_id not in tracked:
-                windows = committed.setdefault(pair.account, {w: 0.0 for w in usage_readings.WINDOWS})
-                for window in usage_readings.WINDOWS:
-                    windows[window] += usage_readings.DEFAULT_COST
-    fresh = {account: usage_readings.headroom(list(windows.values()), now) for account, windows in newest.items()}
+    live_runs = usage_readings.live_runs(connection)
+    tracked = {run.job_id for runs in live_runs.values() for run in runs if run.kind == "device"}
+    for pair in pairs:
+        if pair.job_id not in tracked:
+            legacy = usage_readings.LiveRun(
+                pair.job_id, "device", pair.account, pair.placed_at, usage_readings.DEFAULT_SECONDS,
+                {w: usage_readings.DEFAULT_COST for w in usage_readings.WINDOWS},
+            )
+            live_runs[pair.account] = (*live_runs.get(pair.account, ()), legacy)
+    committed = usage_readings.commitments(live_runs)
+    windows: dict[str, dict[str, WindowHeadroom]] = {}
+    for account, readings in newest.items():
+        for window, reading in readings.items():
+            left = usage_readings.headroom([reading], now)
+            if left is not None:
+                windows.setdefault(account, {})[window] = WindowHeadroom(left, reading.resets_at)
     score: dict[str, float] = {}
-    for account in running.keys() | fresh.keys() | committed.keys():
+    for account in running.keys() | newest.keys() | committed.keys():
         charge = committed.get(account, {})
         rate = usage_readings.burn_rate(list(newest.get(account, {}).values()), now, charge)
         score[account] = round(
@@ -366,7 +425,8 @@ def account_loads(
     floor = config.headroom_floor if config is not None else 0.0
     held = set(lane_limit.account_limits(connection, now))
     held.update(
-        account for account, left in fresh.items() if left is not None and (left < floor or left <= 0)
+        account for account, fresh in windows.items()
+        if any(w.headroom < floor or w.headroom <= 0 for w in fresh.values())
     )
     closed = set(held)
     for item in config.accounts if config is not None else ():
@@ -410,8 +470,10 @@ def account_loads(
         running_on,
         recent_placements,
         last_placed_at,
-        frozenset(account for account, left in fresh.items() if left is not None),
+        frozenset(windows),
         committed,
+        windows,
+        live_runs,
     )
 
 
@@ -873,7 +935,7 @@ class DevicePool:
                 f"DELETE FROM {PLACEMENTS_TABLE} WHERE placed_at < ?",
                 (now - BALANCE_WINDOW_SECONDS,),
             )
-            job_estimate = {
+            costs = {
                 window: usage_readings.estimate(
                     connection,
                     account=account,
@@ -882,7 +944,7 @@ class DevicePool:
                     project=candidate.repo,
                     window=window,
                     now=now,
-                ).value
+                )
                 for window in usage_readings.WINDOWS
             }
             usage_readings.record_job_start(
@@ -894,7 +956,8 @@ class DevicePool:
                 action=candidate.action,
                 project=candidate.repo,
                 started_at=now,
-                estimate=job_estimate,
+                estimate={window: cost.value for window, cost in costs.items()},
+                expected_seconds=usage_readings.expected_seconds(costs),
             )
             proof_placement.record_claim(
                 connection, candidate.id, harness, account, device.name, now, required=key in requirements
