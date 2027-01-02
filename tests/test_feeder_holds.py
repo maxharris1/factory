@@ -857,6 +857,24 @@ def test_abandoned_blocker_wake_is_distinct_sent_once_and_after_a_generic_wake(
     ("This replaces #62 and the run sheet in #63.", (62,)),
     ("This replaces #925 and #980, whose reviews ran out.", (925, 980)),
     ("This ticket replaces #464, #757, and #308. Each holds the original.", (464, 757, 308)),
+    ("This replaces #925 and #980 (both abandoned).", (925, 980)),
+    ("This replaces #925 and #980 (both abandoned. See #1234).", (925, 980)),
+    ("This replaces #925 (old form (v1)) and #980 [new form].", (925, 980)),
+    ("This replaces #925 — the old form — and #980 — the new one.", (925, 980)),
+    ("This replaces #925 and #980 - both abandoned - because reviews ran out.", (925, 980)),
+    ("This replaces #925, whose review ran out, and #980.", (925, 980)),
+    ("This replaces #925 and #980, both abandoned, because reviews ran out.", (925, 980)),
+    ("This replaces #925 and #980, and the form now lines up.", (925, 980)),
+    ("This replaces #925 and #980, and #1234 (unrelated) was abandoned separately.", (925, 980)),
+    ("This replaces #1234, and #980 — an unrelated issue — was abandoned separately.", (1234,)),
+    ("This replaces #1234, and #980 -- an unrelated issue -- was abandoned separately.", (1234,)),
+    ("This replaces #1234, and #980 – an unrelated issue — was abandoned separately.", (1234,)),
+    ("This replaces #1234, and #980 (an unrelated issue) was abandoned separately.", (1234,)),
+    ("This replaces #1234, and #980 (unrelated. See #925) was abandoned separately.", (1234,)),
+    ("This replaces #1234, and #980, an unrelated issue, was abandoned separately.", (1234,)),
+    ("This replaces #1234 (old form), and #980 (unrelated) — see #925 — stays open.", (1234,)),
+    ("This replaces #1234, which needed #925, and #980.", (1234,)),
+    ("This replaces #925 (not #980).", (925,)),
 ])
 def test_replaces_refs_reads_only_what_the_ticket_itself_replaces(body: str, refs: tuple[int, ...]) -> None:
     assert replaces_refs(body, 1007) == refs
@@ -940,8 +958,9 @@ def assert_held_for_a_decision(tmp_path: Path, feeder, queue, ticket, hook: Reco
 
 @pytest.mark.parametrize("body", [
     "This ticket (#1007) replaces #980.",
+    "This replaces #925 and #980 (both abandoned).",
     "Fix form spacing.\n\nSplit from #1009 (plan x).",
-], ids=["names-itself", "visible-split"])
+], ids=["names-itself", "list-then-aside", "visible-split"])
 def test_visible_lineage_in_the_ticket_is_recoverable(tmp_path: Path, body: str) -> None:
     feeder, _, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path, body=body)
     github.filed[HOME, 1009] = {"state": "open", "body": "This replaces #980."}
@@ -1077,16 +1096,18 @@ def test_abandoned_plus_active_blocker_is_a_decision(tmp_path: Path) -> None:
     {"author": "someone-else"},
     {"body": "PR [#1234](https://github.com/owner/app/pull/1234) replaces #980."},
     {"body": "This replaces #925, and #980 is unrelated."},
+    {"body": "This replaces #1234, and #980 — an unrelated issue — was abandoned separately."},
     {"body": "Fix form spacing.\n\n<!-- Historical example:\nSplit from #1009 (plan x).\n-->"},
     {"body": "Fix form <!--\nSplit from #1009 (plan x).\n--> spacing."},
     {"body": "This form was\nSplit from #1009 by hand."},
 ], ids=[
-    "none", "quoted", "one-of-two", "untrusted", "linked-subject", "other-clause",
+    "none", "quoted", "one-of-two", "untrusted", "linked-subject", "other-clause", "other-clause-aside",
     "hidden-split", "inline-hidden-split", "mid-sentence-split",
 ])
 def test_unrelated_branch_sharing_abandoned_commit_keeps_hold(tmp_path: Path, ticket_text: dict) -> None:
     feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path, **ticket_text)
     github.filed[HOME, 1009] = {"state": "open", "body": "This replaces #980."}
+    github.filed[HOME, 1234] = {"state": "closed", "reason": "not_planned", "body": ""}
     hook = RecoverHook()
 
     assert_held_for_a_decision(tmp_path, feeder, queue, ticket, hook, "939,982")

@@ -16,14 +16,21 @@ _REF = r"(?:(?:PR|pull request|issue)s?\s+)?#[1-9]\d{0,17}\b(?!['’]s\b|-\w)"
 _NOUN = r"(?:ticket|issue|PR|pull request|task|part|change|work)"
 _REPLACES = re.compile(
     rf"\(?(?:(?:this(?:\s+{_NOUN})?|{_NOUN}(?=\s+#)|(?=#))\s*(?:\(?#(?P<own>\d+)\)?)?\s+(?:(?:now|also)\s+)?)?"
-    rf"replaces:?\s+(?P<refs>{_REF}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_REF})*)",
+    r"replaces:?\s+",
     re.IGNORECASE,
 )
-# What may follow a list of refs. Otherwise its last refs may be the subject of a new clause.
+_REFS = re.compile(rf"{_REF}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_REF})*", re.IGNORECASE)
+_BRACKET_ASIDE = re.compile(r"(?<=\d)\s*(?:\((?:[^()]|\([^()]*\))*\)|\[[^\[\]]*\])")
+_TYPED_DASH = re.compile(r"\s-\s|-{2,3}")
+_DASH_ASIDE = re.compile(r"(?<=\d)\s*([—–]).*?\1")
+_COMMA_ASIDE_START = r",\s+(?:whose|which|with|because|since|as|both|all|each|an?|the|now)\b"
+_COMMA_ASIDE = re.compile(rf"(?<=\d)(?:{_COMMA_ASIDE_START}[^,#]*)+(?=,)", re.IGNORECASE)
+# What may follow a list of refs once its asides are gone. Otherwise its last refs may be the subject of a new clause.
 _LIST_END = re.compile(
-    r"\s*(?:$|[.!?;:)—–]|,\s+(?:whose|which|with|because|since|as|both)\b[^,]*$|,?\s+(?:because|but)\b)",
+    rf"\s*(?:$|[.!?;:)]|[—–][^—–]*$|(?:{_COMMA_ASIDE_START}|,\s+and\b)[^,]*$|,?\s+(?:because|but)\b)",
     re.IGNORECASE,
 )
+_NEW_CLAUSE = re.compile(r",\s*and\s", re.IGNORECASE)
 _SPLIT_FROM = re.compile(r"Split from #([1-9]\d{0,17})\b")
 _NUMBER = re.compile(r"#(\d+)")
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+(?=[(A-Z])|(?<=;)\s+(?=[Tt]his\b)|\n")
@@ -111,16 +118,29 @@ def _sentences(paragraph: str) -> list[str]:
     return _SENTENCE_BREAK.split(text)
 
 
+def _listed_refs(text: str) -> list[int]:
+    """The refs in the list that starts the text, without any that may be the subject of a clause after it."""
+    text = _TYPED_DASH.sub(" — ", " ".join(text.split()))
+    text = _COMMA_ASIDE.sub("", _DASH_ASIDE.sub(" ", text))
+    match = _REFS.match(text)
+    if match is None:
+        return []
+    refs = [int(number) for number in _NUMBER.findall(match[0])]
+    if _LIST_END.match(text, match.end()):
+        return refs
+    new_clause = _NEW_CLAUSE.search(match[0])
+    return refs[:match[0].count("#", 0, new_clause.start()) if new_clause else 1]
+
+
 def replaces_refs(body: str, ticket: int | None = None) -> tuple[int, ...]:
     """What the body says the ticket itself replaces. A sentence with any other subject does not count."""
     found: list[int] = []
     for paragraph in _visible_paragraphs(body):
-        for sentence in _sentences(paragraph):
+        for sentence in _sentences(_BRACKET_ASIDE.sub("", paragraph)):
             match = _REPLACES.match(sentence)
             if match is None or (match["own"] and int(match["own"]) != ticket):
                 continue
-            refs = [int(number) for number in _NUMBER.findall(match["refs"])]
-            found += refs if _LIST_END.match(sentence, match.end()) else refs[:1]
+            found += _listed_refs(sentence[match.end():])
     return tuple(dict.fromkeys(found))
 
 
