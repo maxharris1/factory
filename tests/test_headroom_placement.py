@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1139,9 +1141,11 @@ def test_estimate_p90_and_duration_and_live_runs(tmp_path: Path) -> None:
         assert usage_readings.live_runs(connection)["claude-a"][0].expected_seconds == 3600
 
 
-def forecast_pool(tmp_path: Path, count: int) -> tuple[DevicePool, SQLiteJobQueue, MachinesConfig, list[str]]:
+def forecast_pool(
+    tmp_path: Path, count: int, now: list[float] | None = None
+) -> tuple[DevicePool, SQLiteJobQueue, MachinesConfig, list[str]]:
     machines = TWO_ON_BOX.replace("claude-a", "claude-default").replace("id: claude-b", "id: claude-max-2")
-    pool, queue, config = build(tmp_path, [NOW], machines)
+    pool, queue, config = build(tmp_path, [NOW] if now is None else now, machines)
     week(queue, "claude-default", 0.10, 2.6 * HOUR, at=NOW - 120)
     jobs = [start(pool, queue, f"live-{i}") for i in range(count)]
     week(queue, "claude-default", 0.94, 2.6 * HOUR)
@@ -1296,6 +1300,65 @@ def test_a_job_no_account_can_fit_stays_queued_while_a_smaller_one_runs(tmp_path
         assert pool.release(job, owner="claude")
     claimed = pool.claim("claude")
     assert claimed is not None and (claimed[0].id, claimed[1].account) == (waiting, "claude-default")
+
+
+def test_a_forecast_full_job_stays_queued_past_its_timeout_and_is_placed_once_an_account_frees(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, config, live = forecast_pool(tmp_path, 2, now)
+    week(queue, "claude-max-2", 1.0, 30.6 * HOUR, at=NOW - 30)
+    waiting = queue.enqueue(
+        JobRequest("owner/repo", "waits", "build", "claude", "go-waits", 600), dedupe_key="waits"
+    ).id
+    dispatcher = Dispatcher(
+        queue.path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=FakeGrokDelivery(),
+        devices=SimpleNamespace(config=config, pool=pool, reconcile=lambda *_: None),
+    )
+    for seconds in range(60, 1201, 60):
+        now[0] = NOW + seconds
+        for job_id in live:
+            queue.heartbeat(job_id, owner="claude")
+        assert pool.claim("claude") is None
+        dispatcher.reconcile_jobs()
+        assert rows(queue, "SELECT state, recipient FROM jobs WHERE id = ?", waiting) == [("queued", "claude")]
+
+    assert rows(queue, "SELECT COUNT(*) FROM jobs") == [(3,)], "no failover job"
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, now[0])
+        blocked = device_pool.placement_blocked(connection, now[0], config, None)
+        assert "claude-default" not in loads.held | loads.closed
+        assert device_pool.harness_placeable(
+            connection, config, blocked, loads, pool.used(), "claude", now[0], refused=()
+        )
+
+    assert pool.release(live.pop(), owner="claude")
+    claimed = pool.claim("claude")
+    assert claimed is not None and (claimed[0].id, claimed[1].account) == (waiting, "claude-default")
+
+
+def test_two_concurrent_claims_cannot_both_reserve_the_last_headroom(tmp_path: Path) -> None:
+    pool, queue, config, live = forecast_pool(tmp_path, 1)
+    week(queue, "claude-max-2", 1.0, 30.6 * HOUR, at=NOW - 30)
+    for name in ("one", "two"):
+        queue.enqueue(JobRequest("owner/repo", name, "build", "claude", f"go-{name}", 5400), dedupe_key=name)
+    pools = [DevicePool(SQLiteJobQueue(queue.path, clock=lambda: NOW), config) for _ in range(2)]
+    barrier = threading.Barrier(2)
+
+    def claim(rival: DevicePool):
+        barrier.wait()
+        return rival.claim("claude")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        placed = [result for result in executor.map(claim, pools) if result is not None]
+
+    ((job, placement),) = placed
+    assert placement.account == "claude-default"
+    assert pool.used() == {"box": 2}, "six of its eight slots are free, so only the headroom ran out"
+    assert rows(queue, "SELECT COUNT(*) FROM jobs WHERE state = 'queued'") == [(1,)]
+    assert {row[0] for row in rows(queue, "SELECT job_id FROM usage_jobs")} == {*live, job.id}
 
 
 @pytest.mark.parametrize("remaining", [None, 0.01], ids=["nothing running", "one job nearly done"])
