@@ -1,6 +1,19 @@
 # factory
 
-[Factory knowledge base](knowledge-base/README.md)
+Factory takes a ticket from plan to merged pull request. Claude, Codex and Cursor
+agents plan, build, review and test the work, and a dispatcher decides when each
+step may run.
+
+## How it works
+
+1. **Plan.** A planner turns the ticket into a scoped brief, and splits large tickets into parts.
+2. **Build.** A builder works on its own branch and hands back evidence for what changed.
+3. **Review and QA.** Separate agents review the change and exercise it in an isolated environment.
+4. **Merge.** A queue checks approval, CI and holds on the exact revision before it lands.
+
+The [vision](knowledge-base/VISION.md) says what counts as success. The
+[architecture](knowledge-base/ARCHITECTURE.md) traces one change through the code.
+The [state chart](docs/state-chart.svg) shows every state a ticket can be in. The [knowledge base](knowledge-base/README.md) indexes the rest.
 
 ## Commands
 
@@ -14,14 +27,5 @@ bash model/check.sh
 
 ## Dashboard
 
-Served tailnet-only at `https://pc-wsl-bots.tail68624b.ts.net:8443/`: Floor at `/`, plus Inbox, Backlog, Tickets, Ticket, Report, Machine, Accounts.
-
-**Tickets → [Merge queue](docs/architecture/merge-queue.md)** shows each repo's order, checks, base status and wait times.
-
-**`http.env`.** Optional `DASHBOARD_QA_EVIDENCE_DIR` needs direct-mode keys and an absolute dir; lanes must be group-readable by `cursor-bot` or `factory-dash`. Install exits 78 on missing keys or unsafe/wrong-group dirs (no chmod); binds grant no permissions.
-
-**Replay root.** Match `ORCH_REPLAY_ROOT` to `DASHBOARD_REPLAY_ROOT`: `<root>` root 0755, `<root>/<bot>` `<bot>:factory-dash` 2750, `stream.jsonl` 0640 (wrong owner/mode/traversal disables replay; bots stay isolated). `install` binds it read-only in direct mode, does no chmod, and exits 78 on each unsafe root the unit lists.
-
-**Steer spool.** Optional `DASHBOARD_STEER_SPOOL` matches `ORCH_STEER_SPOOL`; needs GitHub actions, `DASHBOARD_ACTIONS_AUDIT` and `lib.steer_control` (direct mode). Provision an existing non-symlink absolute dir (no world access; group ok). Install exits 78 if unsafe; no mkdir/chmod.
-
-The unit is sandboxed: it binds read-only (`BindReadOnlyPaths=`) the pushed directory and, in direct mode, directories of `DASHBOARD_DB_PATH` and `ORCH_POLL_LOG`, `DASHBOARD_FACTORY_DIR`, `ORCH_STATE_DIR`, `DASHBOARD_QA_EVIDENCE_DIR` and `DASHBOARD_REPLAY_ROOT` when each is set. It binds read-write (`BindPaths=`) `DASHBOARD_SETTINGS_SPOOL`, `DASHBOARD_SIGNIN_RELAY`, `DASHBOARD_STEER_SPOOL`, the directory of `DASHBOARD_ACTIONS_AUDIT` and `DASHBOARD_SESSION_STORE` when set. It sets `PrivateUsers`.
+A private dashboard shows the floor, backlog, tickets and merge queue. Its `http.env`,
+replay root, steer spool and sandbox rules are in [dashboard setup](docs/architecture/dashboard.md).
