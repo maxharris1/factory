@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from lib.brief import brief_kind, render_brief
+from lib.dispatch.shared_rules import RebaseStep
 from lib.factory_md import parse_factory_context
 from lib.handoff import parse_header_line
 from lib.queue import Job
@@ -47,8 +49,13 @@ def base(request: pytest.FixtureRequest) -> str:
 
 
 @pytest.fixture(params=["box", "remote"])
-def text(request: pytest.FixtureRequest, base: str) -> str:
-    return render(rebase_job(base), request.param)
+def place(request: pytest.FixtureRequest) -> str:
+    return request.param
+
+
+@pytest.fixture
+def text(place: str, base: str) -> str:
+    return render(rebase_job(base), place)
 
 
 @pytest.fixture
@@ -141,10 +148,8 @@ def commit(repo: Path, name: str, text: str) -> str:
     return git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-@pytest.mark.parametrize("stage", ["conflicted", "finished"])
-def test_budget_cleanup_restores_the_original_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
-) -> None:
+@pytest.fixture
+def git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{key}_NAME", "t")
         monkeypatch.setenv(f"GIT_{key}_EMAIL", "t@example.com")
@@ -154,6 +159,12 @@ def test_budget_cleanup_restores_the_original_head(
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
     commit(repo, "a.txt", "base\n")
+    return repo
+
+
+@pytest.mark.parametrize("stage", ["conflicted", "finished"])
+def test_budget_cleanup_restores_the_original_head(git_repo: Path, stage: str) -> None:
+    repo = git_repo
     git(repo, "checkout", "-q", "-b", BRANCH)
     head = commit(repo, "a.txt", "branch\n")
     git(repo, "checkout", "-q", "main")
@@ -180,15 +191,14 @@ ONTO_FROM = "b" * 40
 STEP = {"from_state": "review", "from_head": HEAD, "round": 1}
 
 
-def stacked_job(rebase: dict[str, object]) -> Job:
-    return _job("fix", "claude", 1, HEAD, {
-        "kind": "rebase", "base_branch": "main", "gitBranchName": BRANCH, "rebase": rebase,
+def job_with_step(rebase: dict[str, object], base: str = "main", head: str = HEAD) -> Job:
+    return _job("fix", "claude", 1, head, {
+        "kind": "rebase", "base_branch": base, "gitBranchName": BRANCH, "rebase": rebase,
     })
 
 
-@pytest.mark.parametrize("place", ["box", "remote"])
 def test_onto_from_rebases_only_the_commits_above_the_old_base(place: str) -> None:
-    text = render(stacked_job({**STEP, "onto_from": ONTO_FROM}), place)
+    text = render(job_with_step({**STEP, "onto_from": ONTO_FROM}), place)
     method = section(text, "Method")
     assert f"`git rebase --onto origin/main {ONTO_FROM}`, without `--rebase-merges`." in method
     assert "`git rebase origin/main`" not in method
@@ -198,9 +208,9 @@ def test_onto_from_rebases_only_the_commits_above_the_old_base(place: str) -> No
 
 @pytest.mark.parametrize("onto_from", [None, "", "b" * 6, "HEAD~1", f"{ONTO_FROM} --exec x", 7])
 def test_a_rebase_without_a_valid_onto_from_gets_todays_brief(onto_from: object) -> None:
-    today = render(stacked_job(STEP), "box")
+    today = render(job_with_step(STEP), "box")
     step = STEP if onto_from is None else {**STEP, "onto_from": onto_from}
-    text = render(stacked_job(step), "box")
+    text = render(job_with_step(step), "box")
     assert text.split("## Job data\n")[0] == today.split("## Job data\n")[0]
     assert section(today, "Method") == section(render(rebase_job("main"), "box"), "Method")
     assert "--onto" not in today
@@ -253,3 +263,115 @@ def test_parsed_handoff_and_finish_contracts_are_unchanged(text: str) -> None:
     assert (fields["kind"], fields["head"]) == ("ready", HEAD)
     assert "Near it, take the conflict steps above: push nothing and post `questions`." in section(text, "Job")
     assert "## Finish the job\n" in text
+
+
+@pytest.fixture
+def port_text(base: str, place: str) -> str:
+    return render(job_with_step({**STEP, "port": True}, base), place)
+
+
+def test_port_brief_rebuilds_on_base_and_ports_the_checked_head(port_text: str, base: str, place: str) -> None:
+    root = BOX_FACTORY_ROOT if place == "box" else "/home/claude-bot/factory"
+    method = section(port_text, "Method")
+    steps = [
+        f"Check out `{BRANCH}` at {HEAD}",
+        f"`git fetch origin {base}`",
+        f"`git checkout -B {BRANCH} origin/{base}`",
+        f"`{root}/bin/port-branch origin/{base} {HEAD}`",
+        f"`git rev-list --merges origin/{base}..HEAD` prints nothing",
+        "Run only the tests for the files you touched",
+        f"`git push --force-with-lease={BRANCH}:{HEAD} origin HEAD:{BRANCH}`",
+        "Post the ready handoff",
+    ]
+    positions = [method.index(step) for step in steps]
+    assert positions == sorted(positions)
+    assert f"`origin/{base}` plus one port commit" in section(port_text, "Proof")
+
+
+def test_port_brief_never_merges_rebases_or_bare_forces(port_text: str) -> None:
+    method = section(port_text, "Method")
+    assert not re.search(r"git (merge|rebase)\b|--force(?!-with-lease)|git push [^`]*-f\b", method)
+    assert method.count("git push") == 1
+    assert contradictions_in(port_text) == []
+
+
+@pytest.mark.parametrize("port", [None, False, "yes", 1])
+def test_a_rebase_without_port_true_gets_todays_brief(port: object, base: str, place: str) -> None:
+    step = STEP if port is None else {**STEP, "port": port}
+    text = render(job_with_step(step, base), place)
+    assert section(text, "Method") == section(render(rebase_job(base), place), "Method")
+
+
+def test_rebase_step_round_trips_port() -> None:
+    assert RebaseStep(**STEP).block() == STEP
+    step = {**STEP, "port": True}
+    assert RebaseStep(**step).block() == step
+
+
+def test_port_stop_path_pushes_nothing_and_posts_questions(port_text: str) -> None:
+    (stop,) = [line for line in section(port_text, "Method").splitlines() if "git reset --hard" in line]
+    assert "`port-branch` exits nonzero" in stop and "lease push is rejected" in stop
+    assert "conflict" in stop and "open decision" in stop and "wall-clock budget" in stop
+    assert "do not retry" in stop
+    assert f"`git reset --hard {HEAD}`" in stop
+    assert f"`git rev-parse HEAD` prints `{HEAD}`" in stop
+    assert "push nothing" in stop and "post a `questions` handoff" in stop
+
+
+@pytest.mark.parametrize("case", ["unchanged", "moved", "conflict"])
+def test_port_recovery_against_bare_remote(git_repo: Path, tmp_path: Path, case: str) -> None:
+    repo = git_repo
+    remote = tmp_path / "origin.git"
+    other = tmp_path / "other"
+    git(repo, "init", "--bare", "-b", "main", str(remote)).check_returncode()
+    git(repo, "remote", "add", "origin", str(remote)).check_returncode()
+    git(repo, "checkout", "-b", BRANCH).check_returncode()
+    head = commit(repo, "a.txt", "branch\n")
+    git(repo, "push", "origin", "main", BRANCH).check_returncode()
+    git(repo, "clone", str(remote), str(other)).check_returncode()
+    base = commit(other, "a.txt" if case == "conflict" else "b.txt", "base update\n")
+    git(other, "push", "origin", "main").check_returncode()
+    expected = head
+    if case == "moved":
+        git(other, "checkout", BRANCH).check_returncode()
+        expected = commit(other, "c.txt", "concurrent change\n")
+        git(other, "push", "origin", BRANCH).check_returncode()
+
+    job = job_with_step({**STEP, "from_head": head, "port": True}, head=head)
+    method = section(render(job, "box"), "Method")
+    commands = re.findall(r"`([^`]+)`", method)
+
+    def run(prefix: str) -> subprocess.CompletedProcess[str]:
+        (command,) = [cmd for cmd in commands if cmd.startswith(prefix)]
+        args = shlex.split(command)
+        if args[0].startswith(BOX_FACTORY_ROOT):
+            args[0] = args[0].replace(BOX_FACTORY_ROOT, str(Path(__file__).resolve().parents[1]))
+        return subprocess.run(args, cwd=repo, capture_output=True, text=True)
+
+    run("git fetch").check_returncode()
+    run("git checkout -B").check_returncode()
+    port = run(f"{BOX_FACTORY_ROOT}/bin/port-branch")
+    if case == "conflict":
+        assert port.returncode != 0 and "does not apply cleanly" in port.stderr
+        assert git(repo, "rev-parse", "HEAD").stdout.strip() == base
+        assert git(repo, "status", "--porcelain").stdout == ""
+    else:
+        port.check_returncode()
+        merges = run("git rev-list --merges")
+        merges.check_returncode()
+        assert merges.stdout == ""
+        push = run("git push")
+        if case == "moved":
+            assert push.returncode != 0 and "stale info" in push.stderr
+        else:
+            push.check_returncode()
+            expected = git(repo, "rev-parse", "HEAD").stdout.strip()
+            assert git(repo, "rev-list", "--parents", "-1", "HEAD").stdout.split() == [expected, base]
+            assert expected != head
+            assert (repo / "a.txt").read_text() == "branch\n"
+
+    if case != "unchanged":
+        run("git reset --hard").check_returncode()
+        assert run("git rev-parse HEAD").stdout.strip() == head
+        assert git(repo, "status", "--porcelain").stdout == ""
+    assert git(repo, "ls-remote", "origin", f"refs/heads/{BRANCH}").stdout.split()[0] == expected

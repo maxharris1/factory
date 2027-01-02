@@ -85,6 +85,12 @@ ticket's branch as new commits with [`bin/port-branch`](../bin/port-branch), nev
 by merging or starting from the old head. Split parts repeat that rule in `Scope:`
 ([porting tests](../tests/test_port_branch.py), [brief tests](../tests/test_brief.py)).
 
+When a fix job sets `rebase.port` to true, the [recovery brief](../lib/brief/rebase.py)
+rebuilds the PR branch on the fetched base with one port commit. The push requires
+the remote branch to match the checked head. On a conflict or lease rejection,
+the worker restores that head locally and posts `questions` without retrying
+([bare remote tests](../tests/test_rebase_brief.py)).
+
 A plan may add an optional `Breakdown:` line under its `Estimate:`. The
 [parser](../lib/followups.py) reads it only to explain a size stop in the private wake.
 The estimate, deletions and criteria alone decide the size

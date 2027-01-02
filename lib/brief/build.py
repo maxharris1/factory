@@ -173,12 +173,32 @@ def builder_notes(job: Job, facts: dict, *, show_decided: bool = True, run_pre_r
     return notes
 
 
-def port_command(base: str, factory_root: str | None = None) -> str:
+def port_command(base: str, factory_root: str | None = None, source: str = "<old-head> [<path>...]") -> str:
     path = deployed_path(PORT_BIN, factory_root)
-    args = f"origin/{base} <old-head> [<path>...]"
+    args = f"origin/{base} {source}"
     if path is None:
         return f"`{PORT_BIN} {args}` in the deployed factory checkout"
     return f"`{shlex.quote(path)} {args}`"
+
+
+def port_lines(base: str, branch: str, head: str, factory_root: str | None) -> tuple[str, ...]:
+    return (
+        f"1. Check out `{branch}` at {head} and run `git fetch origin {base}`. "
+        "Before rebuilding, confirm the head and a clean worktree. If either check fails, leave the checkout "
+        "intact and post `questions`.",
+        f"2. `git checkout -B {branch} origin/{base}`. Never merge or rebase.",
+        f"3. Run {port_command(base, factory_root, source=head)}. On any failure, stop as described below.",
+        f"4. Check that `git rev-list --merges origin/{base}..HEAD` prints nothing. Stop if it lists any commits.",
+        f"5. Run only the tests for the files you touched plus a short smoke set, {TEST_SCOPE}",
+        f"6. `git push --force-with-lease={branch}:{head} origin HEAD:{branch}`. "
+        "Never force a push without this lease.",
+        "7. Post the ready handoff below with the head you pushed, and finish the job.",
+        "If `port-branch` exits nonzero, the merge check fails, a conflict or open decision cannot be resolved, "
+        "the wall-clock budget runs short before the push, or the lease push is rejected, do not retry. "
+        f"Run `git reset --hard {head}`, check that `git rev-parse HEAD` prints `{head}`, push nothing, "
+        "and post a `questions` handoff naming the failure, affected files and any open decision. "
+        "That questions handoff is the job's handoff.",
+    )
 
 
 def check_handoff_line(factory_root: str | None = None) -> str:
