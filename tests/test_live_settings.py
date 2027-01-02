@@ -635,6 +635,7 @@ def test_headroom_floor_change_reaches_placement_without_restart(tmp_path: Path)
     assert pool.placement_config().headroom_floor == 0.0
     placed = pool.claim("claude")
     assert placed is not None and placed[0].id == first.id
+    assert pool.release(first.id, owner="claude")
 
     write(machines, "headroom_floor: 0.05\n" + accounts_text())
     second = queue.enqueue(
@@ -649,6 +650,7 @@ def test_headroom_floor_change_reaches_placement_without_restart(tmp_path: Path)
     assert pool.placement_config().headroom_floor == 0.0
     placed_second = pool.claim("claude")
     assert placed_second is not None and placed_second[0].id == second.id
+    assert pool.release(second.id, owner="claude")
 
     write(machines, "headroom_floor: 0.05\n" + accounts_text())
     with queue.connect() as connection:

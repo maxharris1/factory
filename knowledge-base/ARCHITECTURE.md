@@ -836,6 +836,12 @@ Placement charges each live running job's
 remaining cost `max(0, estimate - attributed)` per window instead of a flat pending charge
 (`test_a_running_job_counts_only_its_remaining_cost` in
 [headroom placement tests](../tests/test_headroom_placement.py)).
+A device claim then walks the accounts in burn-rate order and takes the first whose forecast fits
+its running jobs, the next job and a margin before every reset. A skipped account is not held, a
+retry after a dropped device is checked the same way, and a job that fits no account stays queued
+while the next one is tried
+(`test_the_forecast_overrides_the_burn_rate_leader_until_capacity_frees`,
+`test_a_job_no_account_can_fit_stays_queued_while_a_smaller_one_runs`).
 
 The dispatcher reads from the ticket's jobs every harness that started writing it, a stopped cloud
 run included. No writer's model family reviews it: routing picks another reviewer even when a `go`
