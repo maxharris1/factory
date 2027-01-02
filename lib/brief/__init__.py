@@ -12,7 +12,8 @@ brief per job kind:
   says `"kind": "merge-only"` (bring the base branch in by a merge commit,
   nothing else);
 * rebase: a `fix` job whose detail says `"kind": "rebase"` (rebase onto the
-  base branch and push with a lease, never a merge).
+  base branch or rebuild from it with one port commit when `rebase.port` is
+  true, then push with a lease).
 
 Each brief is rendered from the job row alone: repo, PR or ticket, head sha,
 round and cap, risk, the review rules (docs/SPEC.md section 8) in a review
