@@ -1115,7 +1115,7 @@ def test_readme_sandbox_names_every_bind_the_installer_writes(
         binds[kind].append(source[path])
     assert len(binds["BindReadOnlyPaths"]) == 7 and len(binds["BindPaths"]) == 5
 
-    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    readme = " ".join((ROOT / "docs" / "architecture" / "dashboard.md").read_text(encoding="utf-8").split())
     start = readme.index("The unit is sandboxed:")
     sandbox = readme[start:readme.index("`PrivateUsers`", start)]
     read_only, read_write = sandbox.split("`BindPaths=`", 1)
@@ -1308,7 +1308,7 @@ def test_unit_and_readme_state_the_qa_evidence_dir_rules() -> None:
     assert "does not grant permission" in comment
     assert "not run as user factory" in comment
     assert "not made world-readable" in comment
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    readme = (ROOT / "docs" / "architecture" / "dashboard.md").read_text(encoding="utf-8")
     start = readme.index("**`http.env`.**")
     end = readme.find("\n## ", start + 1)
     section = readme[start:] if end < 0 else readme[start:end]
@@ -1528,7 +1528,7 @@ def test_unit_and_readme_state_the_replay_root_rules() -> None:
         assert rule in comment, rule
     assert [line for line in unit.splitlines() if line.strip() and not line.startswith("#")] == REPLAY_UNIT_LINES
 
-    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    readme = " ".join((ROOT / "docs" / "architecture" / "dashboard.md").read_text(encoding="utf-8").split())
     start = readme.index("**Replay root.**")
     replay = readme[start:readme.index("The unit is sandboxed:", start)]
     assert ("`install` binds it read-only in direct mode, does no chmod, and exits 78 on each unsafe "

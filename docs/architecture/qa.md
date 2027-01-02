@@ -88,7 +88,7 @@ the private root, [readiness](../../tests/test_qa_replay_readiness.py) reports
 `replay=progress-only` for both providers. Never pin, copy or expose this
 private store for playback, even if it contains a stream.
 
-For approved publication, follow the [README replay policy](../../README.md#dashboard).
+For approved publication, follow the [dashboard replay policy](dashboard.md).
 Use the same normalized absolute path for `ORCH_REPLAY_ROOT` and
 `DASHBOARD_REPLAY_ROOT`. Choose a separate, symlink-free tree outside private
 state and `DASHBOARD_DIR`, away from home directories. Use a root-owned
