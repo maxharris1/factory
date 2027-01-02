@@ -291,7 +291,6 @@ class RebaseMixin:
     def _queue_port_recovery(
         self, ticket: TrackedTicket, head: str, blockers: Sequence[Blocker]
     ) -> bool | None:
-        """Queue one `rebase.port` fix for a held replacement, or return None to be asked next poll."""
         if ticket.merged or ticket.closed:
             return False
         if ticket.factory.configured_hold_applies and ticket.labels is None:

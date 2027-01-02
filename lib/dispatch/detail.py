@@ -48,7 +48,7 @@ from lib.dispatch.helpers import (
     ticket_capabilities,
 )
 from lib.dispatch.retry import _harness_job_active
-from lib.dispatch.shared_rules import reviews_port
+from lib.dispatch.shared_rules import first_review_after_port
 from lib.dispatch.types import Comment, TrackedTicket
 from lib.feeder_gates import MAIN_FIX_LABEL, parse_gate_lines
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
@@ -990,7 +990,7 @@ class DetailMixin:
                 context["break_glass"] = True
             if round_number is not None and update is None and source != "qa-evidence":
                 with self._connect() if connection is None else nullcontext(connection) as reading:
-                    if reviews_port(reading, (ticket.repo.lower(), ticket.ticket_id), round_number):
+                    if first_review_after_port(reading, (ticket.repo.lower(), ticket.ticket_id), round_number):
                         context["ported"] = True
                         rebase = None
         if action in ("plan", "build") and ticket.brief_text:

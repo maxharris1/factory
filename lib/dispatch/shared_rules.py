@@ -99,8 +99,7 @@ def newest_rebase(connection: sqlite3.Connection, key: tuple[str, str]) -> Rebas
     return RebaseStep(**detail["rebase"])
 
 
-def reviews_port(connection: sqlite3.Connection, key: tuple[str, str], round_number: int) -> bool:
-    """Whether round_number is the first review round after the ticket's newest port recovery."""
+def first_review_after_port(connection: sqlite3.Connection, key: tuple[str, str], round_number: int) -> bool:
     row = connection.execute(
         """
         SELECT id, detail FROM jobs
