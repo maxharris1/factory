@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -9,16 +9,27 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
 from lib.feeder_gates import Wait, github_ref, limit_references
-from lib.followups import split_parent
 
 ABANDONED_STACK_WAKE = "feeder-stack-abandoned:"
 _MARKDOWN = limit_references(MarkdownIt("commonmark").enable("strikethrough"))
-_REF = r"(?:(?:PR|pull request|issue)s?\s+)?#[1-9]\d{0,17}\b"
+_REF = r"(?:(?:PR|pull request|issue)s?\s+)?#[1-9]\d{0,17}\b(?!['’]s\b|-\w)"
+_NOUN = r"(?:ticket|issue|PR|pull request|task|part|change|work)"
 _REPLACES = re.compile(
-    rf"\breplaces:?\s+{_REF}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_REF})*", re.IGNORECASE
+    rf"\(?(?:(?:this(?:\s+{_NOUN})?|{_NOUN}(?=\s+#)|(?=#))\s*(?:\(?#(?P<own>\d+)\)?)?\s+(?:(?:now|also)\s+)?)?"
+    rf"replaces:?\s+(?P<refs>{_REF}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_REF})*)",
+    re.IGNORECASE,
 )
+# What may follow a list of refs. Otherwise its last refs may be the subject of a new clause.
+_LIST_END = re.compile(
+    r"\s*(?:$|[.!?;:)—–]|,\s+(?:whose|which|with|because|since|as|both)\b[^,]*$|,?\s+(?:because|but)\b)",
+    re.IGNORECASE,
+)
+_SPLIT_FROM = re.compile(r"Split from #([1-9]\d{0,17})\b")
 _NUMBER = re.compile(r"#(\d+)")
-_SENTENCE_END = re.compile(r"[.!?;\n]")
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+(?=[(A-Z])|(?<=;)\s+(?=[Tt]his\b)|\n")
+_FIELD = re.compile(r"[A-Z][A-Za-z ]*:\s+\S")
+_STATEMENT = re.compile(r"This\b|(?!Replaces\b)[A-Z][A-Za-z ]*:\s")
+_TOP_LIST_ITEM_LEVEL = 3
 
 
 class IssueStatus(Protocol):
@@ -70,6 +81,7 @@ def _prose_with_nul_for_other_spans(tokens: Iterable[Token]) -> str:
     for token in tokens:
         if token.type in ("s_open", "s_close", "link_open", "link_close"):
             cut += token.nesting
+            text.append("\0")
         elif token.type in ("softbreak", "hardbreak"):
             text.append("\n")
         elif token.type == "text" and not cut:
@@ -79,22 +91,42 @@ def _prose_with_nul_for_other_spans(tokens: Iterable[Token]) -> str:
     return "".join(text)
 
 
-def _sentence_has_another_subject(text: str, verb: int) -> bool:
-    return _NUMBER.search(_SENTENCE_END.split(text[:verb])[-1]) is not None
-
-
-def replaces_refs(body: str) -> tuple[int, ...]:
-    found: list[int] = []
+def _visible_paragraphs(body: str) -> Iterator[str]:
+    """Each paragraph outside code, quotes, HTML blocks and nested lists, whose parent item may be their subject."""
     quoted = 0
     for token in _MARKDOWN.parse(body):
         if token.type in ("blockquote_open", "blockquote_close"):
             quoted += token.nesting
-        elif token.type == "inline" and not quoted:
-            text = _prose_with_nul_for_other_spans(token.children or ())
-            for match in _REPLACES.finditer(text):
-                if not _sentence_has_another_subject(text, match.start()):
-                    found += map(int, _NUMBER.findall(match.group()))
+        elif token.type == "inline" and not quoted and token.level <= _TOP_LIST_ITEM_LEVEL:
+            yield _prose_with_nul_for_other_spans(token.children or ())
+
+
+def _sentences(paragraph: str) -> list[str]:
+    """Split at sentence ends and around `Field: value` lines; any other line break continues the sentence."""
+    lines = paragraph.split("\n")
+    text = lines[0]
+    for before, line in zip(lines, lines[1:]):
+        starts = _STATEMENT.match(line) or (_FIELD.match(before) and line[:1].isupper())
+        text += ("\n" if starts else " ") + line
+    return _SENTENCE_BREAK.split(text)
+
+
+def replaces_refs(body: str, ticket: int | None = None) -> tuple[int, ...]:
+    """What the body says the ticket itself replaces. A sentence with any other subject does not count."""
+    found: list[int] = []
+    for paragraph in _visible_paragraphs(body):
+        for sentence in _sentences(paragraph):
+            match = _REPLACES.match(sentence)
+            if match is None or (match["own"] and int(match["own"]) != ticket):
+                continue
+            refs = [int(number) for number in _NUMBER.findall(match["refs"])]
+            found += refs if _LIST_END.match(sentence, match.end()) else refs[:1]
     return tuple(dict.fromkeys(found))
+
+
+def _split_parent(body: str) -> int | None:
+    matches = map(_SPLIT_FROM.match, _visible_paragraphs(body))
+    return next((int(match[1]) for match in matches if match), None)
 
 
 def predecessors(
@@ -121,11 +153,11 @@ def predecessors(
             except Exception as exc:
                 on_error(number, exc)
                 body = ""
-            for ref in replaces_refs(body):
+            for ref in replaces_refs(body, number):
                 sources = pr_sources(ref)
                 found.update((ref, *sources))
                 reached += sources or (ref,)
-            parent = split_parent_of(number) or split_parent(body)
+            parent = split_parent_of(number) or _split_parent(body)
             if parent is not None:
                 reached.append(parent)
         level = [number for number in dict.fromkeys(reached) if number not in seen]

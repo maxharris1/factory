@@ -164,8 +164,11 @@ blocker is abandoned and the ticket replaces each one, the feeder calls the
 `recover` hook if its caller passed one, and the wake says recovery was queued
 if the hook returns True. Replacement comes from `replaces #n` in issues a
 trusted login wrote, followed as a chain; a split part inherits what its parent
-replaces. Once queued, the same blocker set is never recovered again: a later
-head that still carries it needs a decision.
+replaces. Only a visible sentence whose subject is the ticket itself counts
+(`This replaces #n`, `This ticket (#own) replaces #n`, `Replaces: #n`). A
+`feeder_stack_recovery` row records each attempt before the hook runs, so the
+hook gets a blocker set once, even if it refuses, fails or its wake is lost; a
+later head that still carries the set needs a decision.
 
 Priority order (#258, #1050, lib/queue.py rank): a ticket's tier first, then
 urgent, then bug, then how many of this poll's candidates it unblocks

@@ -834,9 +834,32 @@ def test_abandoned_blocker_wake_is_distinct_sent_once_and_after_a_generic_wake(
     ("#1008 (issue #1007) now replaces #982.", ()),
     ("Split from #977. This replaces #925.", (925,)),
     ("See #925. The form replaces the old one (#926).", ()),
+    ("PR [#1234](https://github.com/owner/app/pull/1234) replaces #980.", ()),
+    ("PR #1234\nreplaces #980.", ()),
+    ("PR #1234  \nreplaces #980.", ()),
+    ("Example: PR #1234\nreplaces #980.", ()),
+    ("PR #1234 fixes the form; replaces #980.", ()),
+    ("`old-form` replaces #980.", ()),
+    ("The old branch replaces #980.", ()),
+    ("The PR that fixes this replaces #980.", ()),
+    ("PR #1234 is stale. It replaces #980.", ()),
+    ("- PR #1234\n  - replaces #980", ()),
+    ("This no longer replaces #980.", ()),
+    ("This ticket (#1234) replaces #980.", ()),
+    ("This replaces #980's tests.", ()),
+    ("This ticket (#1007) replaces #980.", (980,)),
+    ("Issue #1007 replaces #980.", (980,)),
+    ("Finish the form; this replaces #925.", (925,)),
+    ("Depends on: #924\nReplaces: #925, #980\nTouches: lib/x.py", (925, 980)),
+    ("This replaces #925, and #980 is unrelated.", (925,)),
+    ("This replaces #925 and\n#980 stays open.", (925,)),
+    ("This replaces #925, and #980, which is unrelated, stays open.", (925,)),
+    ("This replaces #62 and the run sheet in #63.", (62,)),
+    ("This replaces #925 and #980, whose reviews ran out.", (925, 980)),
+    ("This ticket replaces #464, #757, and #308. Each holds the original.", (464, 757, 308)),
 ])
-def test_replaces_refs_reads_only_the_tickets_own_prose(body: str, refs: tuple[int, ...]) -> None:
-    assert replaces_refs(body) == refs
+def test_replaces_refs_reads_only_what_the_ticket_itself_replaces(body: str, refs: tuple[int, ...]) -> None:
+    assert replaces_refs(body, 1007) == refs
 
 
 def test_predecessors_walks_replaces_and_split_chain() -> None:
@@ -915,6 +938,20 @@ def assert_held_for_a_decision(tmp_path: Path, feeder, queue, ticket, hook: Reco
     return detail
 
 
+@pytest.mark.parametrize("body", [
+    "This ticket (#1007) replaces #980.",
+    "Fix form spacing.\n\nSplit from #1009 (plan x).",
+], ids=["names-itself", "visible-split"])
+def test_visible_lineage_in_the_ticket_is_recoverable(tmp_path: Path, body: str) -> None:
+    feeder, _, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path, body=body)
+    github.filed[HOME, 1009] = {"state": "open", "body": "This replaces #980."}
+    hook = RecoverHook()
+
+    assert feeder.review_base_unless_stacked(ticket, C, recover=hook) is None
+
+    assert hook.calls == [[939, 982]]
+
+
 @pytest.mark.parametrize("lineage", ["text", "recorded"])
 def test_chain_predecessors_are_recoverable_and_hook_called_once(tmp_path: Path, lineage: str) -> None:
     feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
@@ -946,6 +983,56 @@ def test_chain_predecessors_are_recoverable_and_hook_called_once(tmp_path: Path,
     assert [wake["source_comment_id"] for wake in grok_wakes(tmp_path)][1:] == [
         "feeder-stack-abandoned:1008:939,982:decision"
     ]
+
+
+def test_a_failed_wake_write_does_not_repeat_the_recovery(tmp_path: Path) -> None:
+    feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    hook = RecoverHook()
+    with queue.connect() as connection:
+        connection.execute(
+            "CREATE TRIGGER no_wake BEFORE INSERT ON jobs WHEN NEW.action = 'blocked' "
+            "BEGIN SELECT RAISE(ABORT, 'no wake'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="no wake"):
+        feeder.review_base_unless_stacked(ticket, C, recover=hook)
+    with queue.connect() as connection:
+        connection.execute("DROP TRIGGER no_wake")
+
+    restarted = make_feeder(tmp_path, github=github)[0]
+    assert restarted.review_base_unless_stacked(ticket, C, recover=hook) is None
+
+    assert hook.calls == [[939, 982]]
+    [wake] = grok_wakes(tmp_path)
+    assert wake["source_comment_id"] == "feeder-stack-abandoned:1008:939,982:queued"
+
+
+def test_a_raising_hook_is_not_called_again_and_leaves_a_decision(tmp_path: Path) -> None:
+    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    calls = []
+
+    def failing(blockers) -> bool:
+        calls.append([blocker.pr for blocker in blockers])
+        raise RuntimeError("recovery broke")
+
+    with pytest.raises(RuntimeError, match="recovery broke"):
+        feeder.review_base_unless_stacked(ticket, C, recover=failing)
+    hook = RecoverHook()
+
+    assert_held_for_a_decision(tmp_path, feeder, queue, ticket, hook, "939,982")
+
+    assert calls == [[939, 982]] and hook.calls == []
+
+
+def test_a_changed_blocker_set_gets_its_own_recovery(tmp_path: Path) -> None:
+    feeder, _, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    hook = RecoverHook(queued=False)
+    assert feeder.review_base_unless_stacked(ticket, C, recover=hook) is None
+    github.pulls[HOME, 939]["state"] = "closed"
+
+    for _ in range(2):
+        assert feeder.review_base_unless_stacked(ticket, C, recover=hook) is None
+
+    assert hook.calls == [[939, 982], [982]]
 
 
 def test_an_unmapped_pr_is_recovered_through_its_named_source_issue(tmp_path: Path) -> None:
@@ -988,9 +1075,18 @@ def test_abandoned_plus_active_blocker_is_a_decision(tmp_path: Path) -> None:
     {"body": "> This replaces #980."},
     {"body": "This replaces #925."},
     {"author": "someone-else"},
-], ids=["none", "quoted", "one-of-two", "untrusted"])
+    {"body": "PR [#1234](https://github.com/owner/app/pull/1234) replaces #980."},
+    {"body": "This replaces #925, and #980 is unrelated."},
+    {"body": "Fix form spacing.\n\n<!-- Historical example:\nSplit from #1009 (plan x).\n-->"},
+    {"body": "Fix form <!--\nSplit from #1009 (plan x).\n--> spacing."},
+    {"body": "This form was\nSplit from #1009 by hand."},
+], ids=[
+    "none", "quoted", "one-of-two", "untrusted", "linked-subject", "other-clause",
+    "hidden-split", "inline-hidden-split", "mid-sentence-split",
+])
 def test_unrelated_branch_sharing_abandoned_commit_keeps_hold(tmp_path: Path, ticket_text: dict) -> None:
-    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path, **ticket_text)
+    feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path, **ticket_text)
+    github.filed[HOME, 1009] = {"state": "open", "body": "This replaces #980."}
     hook = RecoverHook()
 
     assert_held_for_a_decision(tmp_path, feeder, queue, ticket, hook, "939,982")
@@ -1004,7 +1100,7 @@ def test_hook_refusal_keeps_hold(tmp_path: Path) -> None:
 
     assert_held_for_a_decision(tmp_path, feeder, queue, ticket, hook, "939,982")
 
-    assert hook.calls and all(call == [939, 982] for call in hook.calls)
+    assert hook.calls == [[939, 982]]
 
 
 @pytest.mark.parametrize("merged", [True, False])

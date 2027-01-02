@@ -1007,8 +1007,8 @@ class Feeder(Protocol):
     another open PR's commits, and returns None when it did; otherwise it
     returns the base the review runs against, the open PR's own base. It calls
     recover with the blockers when the ticket replaces every one and all are
-    abandoned, unless their recovery was already queued; recover returns whether
-    it queued one. The hold stays.
+    abandoned, once per set of blockers; recover returns whether it queued a
+    recovery. The hold stays.
     """
 
     ledger: LockLedger | None

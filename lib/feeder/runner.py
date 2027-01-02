@@ -84,6 +84,7 @@ from lib.feeder.store import (
     POLL_TABLE,
     SPLIT_CURSOR_TABLE,
     SPLIT_UNSETTLED_TABLE,
+    STACK_RECOVERY_TABLE,
     UNSTARTED,
     _FINAL_SQL,
     _key_order,
@@ -4349,15 +4350,29 @@ class Feeder:
         tip: str,
         source_issue: str | None,
         blockers: tuple[Blocker, ...],
-        queued_key: str,
         recover: Callable[[tuple[Blocker, ...]], bool],
     ) -> bool:
+        key = (repo.lower(), ticket_id, ",".join(str(blocker.pr) for blocker in blockers))
+        where = "repo = ? AND ticket_id = ? AND blockers = ?"
         with self.queue.connect() as connection:
-            queued = connection.execute("SELECT head FROM jobs WHERE dedupe_key = ?", (queued_key,)).fetchone()
-        if queued is not None:
-            return queued[0] == tip
-        lineage = self._replacement_lineage(repo, ticket_id, source_issue)
-        return is_recoverable(blockers, lineage) and recover(blockers)
+            tried = connection.execute(
+                f"SELECT head, queued FROM {STACK_RECOVERY_TABLE} WHERE {where}", key
+            ).fetchone()
+        if tried is not None:
+            return bool(tried[1]) and tried[0] == tip
+        if not is_recoverable(blockers, self._replacement_lineage(repo, ticket_id, source_issue)):
+            return False
+        # Recorded before the call, so a crash in or after it never repeats the recovery.
+        with self.queue.connect() as connection:
+            claimed = connection.execute(
+                f"INSERT OR IGNORE INTO {STACK_RECOVERY_TABLE} (repo, ticket_id, blockers, head) VALUES (?, ?, ?, ?)",
+                (*key, tip),
+            ).rowcount
+        if not claimed or not recover(blockers):
+            return False
+        with self.queue.connect() as connection:
+            connection.execute(f"UPDATE {STACK_RECOVERY_TABLE} SET queued = 1 WHERE {where}", key)
+        return True
 
     def _stack_hold(
         self,
@@ -4387,18 +4402,16 @@ class Feeder:
             "ticket_url": ticket_url,
             "pulls": list(pulls),
         }
-        wake_head = None
         if abandoned:
             prefix = ABANDONED_STACK_WAKE
             stack = ",".join(str(b.pr) for b in abandoned)
             outcome: Literal["decision", "queued"] = "decision"
-            queued_key = f"{prefix}{repo.lower()}:{ticket_id}:{stack}:queued"
             if (
                 recover is not None
                 and len(abandoned) == len(blockers)
-                and self._recovery_queued(repo, ticket_id, tip, source_issue, blockers, queued_key, recover)
+                and self._recovery_queued(repo, ticket_id, tip, source_issue, blockers, recover)
             ):
-                outcome, wake_head = "queued", tip
+                outcome = "queued"
             identity = f"{ticket_id}:{stack}:{outcome}"
             detail.update(
                 detail=abandoned_stack_detail(held, wait, blockers, outcome),
@@ -4418,7 +4431,6 @@ class Feeder:
                 recipient="grok",
                 source_comment_id=f"{prefix}{identity}",
                 timeout_seconds=resolve_job_timeout(self.config, repo) * 60,
-                head=wake_head,
                 detail=json.dumps(detail, sort_keys=True),
             ),
             dedupe_key=f"{prefix}{repo.lower()}:{identity}",
