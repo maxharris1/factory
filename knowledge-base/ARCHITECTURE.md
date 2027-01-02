@@ -847,7 +847,9 @@ its running jobs, the next job and a margin before every reset. A skipped accoun
 retry after a dropped device is checked the same way, and a job that fits no account stays queued
 while the next one is tried
 (`test_the_forecast_overrides_the_burn_rate_leader_until_capacity_frees`,
-`test_a_job_no_account_can_fit_stays_queued_while_a_smaller_one_runs`).
+`test_a_job_no_account_can_fit_stays_queued_while_a_smaller_one_runs`). A claim that
+finds only the forecast in a job's way restarts its queue wait, so it does not time out or fail over
+(`test_a_forecast_full_job_stays_queued_past_its_timeout_and_is_placed_once_an_account_frees`).
 Claude Cloud QA picks its pooled account by the same forecast, and each accepted lane is a
 `usage_jobs` run keyed by its lane (`test_qa_pool_uses_the_same_forecast_as_device_placement`).
 

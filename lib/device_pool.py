@@ -18,7 +18,9 @@ left per day until it resets, after each live job's remaining estimated cost
 (usage_readings.live_runs, #8189); with no fresh reading it is
 UNREAD_HEADROOM less the seven_day commitment, spread over 7 days.
 `forecast` separately estimates whether the live runs and one more job fit
-before each reset, allowing for cost spread. A job of a project pinned
+before each reset, allowing for cost spread. A job only the forecast keeps
+from a free pair stays queued, and each claim that reaches it restarts its
+queue wait, so it does not time out (#8184). A job of a project pinned
 to devices (orch.yml projects[].devices, #1172) takes only a listed device;
 with none free it stays queued and the next job in claim order is tried.
 A job whose detail names `required_capabilities` (#7728) takes only a pair with
@@ -912,7 +914,10 @@ class DevicePool:
                 )
                 if pair is not None:
                     break
-                if qualified:
+                only_forecast_blocks = choose_pair(
+                    config, harness, used, blocked, loads, allowed=allowed, qualified=qualified
+                ) is not None
+                if qualified or only_forecast_blocks:
                     proof_placement.hold(connection, candidate, None, now)
             else:
                 connection.commit()

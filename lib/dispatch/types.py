@@ -21,6 +21,7 @@ from lib.update_check import HeadDiff, MovedHead, RebaseScope, RetargetDelta, Up
 if TYPE_CHECKING:
     import sqlite3
 
+    from lib.branch_stack import Blocker
     from lib.dispatch.bookkeeping import LockLedger
     from lib.dispatcher import Dispatcher
 
@@ -1004,14 +1005,22 @@ class Feeder(Protocol):
     lists the tickets it fed this poll as TicketRefs. review_base_unless_stacked
     holds a ready's review, with the same Grok wake, while the ready's head carries
     another open PR's commits, and returns None when it did; otherwise it
-    returns the base the review runs against, the open PR's own base.
+    returns the base the review runs against, the open PR's own base. It calls
+    recover with the blockers when the ticket replaces every one and all are
+    abandoned, once per set of blockers; recover returns whether it queued a
+    recovery. The hold stays.
     """
 
     ledger: LockLedger | None
 
     def feed_once(self) -> object: ...
 
-    def review_base_unless_stacked(self, ticket: TrackedTicket, head: str) -> str | None: ...
+    def review_base_unless_stacked(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        recover: Callable[[tuple[Blocker, ...]], bool] | None = None,
+    ) -> str | None: ...
 
     def stacked_parent_facts(self, ticket: TrackedTicket) -> ParentFacts | None: ...
 
