@@ -4182,7 +4182,7 @@ class Feeder:
         self,
         ticket: TrackedTicket,
         head: str,
-        recover: Callable[[tuple[Blocker, ...]], bool] | None = None,
+        recover: Callable[[tuple[Blocker, ...]], bool | None] | None = None,
     ) -> str | None:
         number = int(ticket.pr_number) if ticket.pr_number else None
         base = ticket.factory.base_branch
@@ -4350,8 +4350,8 @@ class Feeder:
         tip: str,
         source_issue: str | None,
         blockers: tuple[Blocker, ...],
-        recover: Callable[[tuple[Blocker, ...]], bool],
-    ) -> bool:
+        recover: Callable[[tuple[Blocker, ...]], bool | None],
+    ) -> bool | None:
         key = (repo.lower(), ticket_id, ",".join(str(blocker.pr) for blocker in blockers))
         where = "repo = ? AND ticket_id = ? AND blockers = ?"
         with self.queue.connect() as connection:
@@ -4368,11 +4368,15 @@ class Feeder:
                 f"INSERT OR IGNORE INTO {STACK_RECOVERY_TABLE} (repo, ticket_id, blockers, head) VALUES (?, ?, ?, ?)",
                 (*key, tip),
             ).rowcount
-        if not claimed or not recover(blockers):
+        if not claimed:
             return False
+        queued = recover(blockers)
         with self.queue.connect() as connection:
-            connection.execute(f"UPDATE {STACK_RECOVERY_TABLE} SET queued = 1 WHERE {where}", key)
-        return True
+            if queued is None:
+                connection.execute(f"DELETE FROM {STACK_RECOVERY_TABLE} WHERE {where} AND queued = 0", key)
+            elif queued:
+                connection.execute(f"UPDATE {STACK_RECOVERY_TABLE} SET queued = 1 WHERE {where}", key)
+        return queued
 
     def _stack_hold(
         self,
@@ -4387,7 +4391,7 @@ class Feeder:
         ticket_url: str | None,
         held: str,
         until: str,
-        recover: Callable[[tuple[Blocker, ...]], bool] | None = None,
+        recover: Callable[[tuple[Blocker, ...]], bool | None] | None = None,
         source_issue: str | None = None,
     ) -> Wait | None:
         pulls = stacked_pulls(self.github, repo, base, tip, own)
@@ -4406,12 +4410,13 @@ class Feeder:
             prefix = ABANDONED_STACK_WAKE
             stack = ",".join(str(b.pr) for b in abandoned)
             outcome: Literal["decision", "queued"] = "decision"
-            if (
-                recover is not None
-                and len(abandoned) == len(blockers)
-                and self._recovery_queued(repo, ticket_id, tip, source_issue, blockers, recover)
-            ):
-                outcome = "queued"
+            if recover is not None and len(abandoned) == len(blockers):
+                queued = self._recovery_queued(repo, ticket_id, tip, source_issue, blockers, recover)
+                if queued is None:
+                    self.log(f"feeder: {repo}#{ticket_id} held: {wait.reason}; recovery waits")
+                    return wait
+                if queued:
+                    outcome = "queued"
             identity = f"{ticket_id}:{stack}:{outcome}"
             detail.update(
                 detail=abandoned_stack_detail(held, wait, blockers, outcome),

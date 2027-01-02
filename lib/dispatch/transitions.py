@@ -160,6 +160,8 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     (("planning",), ("building",), ("set-state",)),
     (("intake", "questions", "refused", "waiting-external", "post-merge"), ("review",), ("set-state",)),
     (("building", "ship"), ("fixing",), ("set-state",)),
+    # lib/dispatch/rebase.py _queue_port_recovery
+    (("intake", "building", "questions", "refused", "ship"), ("fixing",), ("rebase-queued",)),
     (("building", "stuck"), ("plan-check",), ("set-state",)),
     # lib/dispatch/tracking.py:106
     (("intake", "questions", "refused", "abandoned"), ("done",), ("terminal",)),

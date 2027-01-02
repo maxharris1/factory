@@ -337,6 +337,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "update": _update_scope(detail) if job.request.action == "review" else None,
         "rebase": _rebase_scope(detail) if job.request.action == "review" else None,
         "rebased": job.request.action == "review" and detail.get("source") == "rebase",
+        "ported": job.request.action == "review" and detail.get("ported") is True,
         "qa_evidence_check": job.request.action == "review" and detail.get("source") == "qa-evidence",
         "qa_report": _qa_report(evidence_part(detail, "qa")) if job.request.action == "review" else None,
         "prior_findings": finding_items(detail) if job.request.action == "review" else (),

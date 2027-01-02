@@ -927,6 +927,7 @@ def test_light_mode_is_only_for_small_low_risk_round_one_reviews(
         ({"round_number": 1, "update": _UPDATE_FACT}, "update-check"),
         ({"round_number": 2, "update": _UPDATE_FACT, "block_on": "user-impact"}, "update-check"),
         ({"round_number": 1, "update": _UPDATE_FACT, "rebase": {**_REBASE_FACT, "retarget": True}, "rebased": True}, "update-check"),
+        ({"round_number": 2, "ported": True, "block_on": "user-impact", "prior_findings": _OPEN_FINDINGS}, "full"),
         ({"round_number": 1, "rebased": True, "rebase": {**_REBASE_FACT, "retarget": True}}, "fix-check"),
         ({"round_number": 2, "rebased": True, "rebase": {**_REBASE_FACT, "retarget": True}}, "fix-check"),
         (
@@ -962,6 +963,7 @@ def test_light_mode_is_only_for_small_low_risk_round_one_reviews(
         "round-1-update",
         "round-2-update",
         "update-beats-retarget",
+        "round-2-port-recovery",
         "round-1-stack-retarget",
         "round-2-stack-retarget",
         "round-1-stack-retarget-without-rebase-source",

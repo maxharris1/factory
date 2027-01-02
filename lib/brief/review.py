@@ -360,6 +360,8 @@ def review_mode(facts: dict) -> tuple[str, str]:
         return "evidence-check", "QA reported on a head the review already approved."
     if facts.get("update"):
         return "update-check", "This head merges the base branch into an already-reviewed head."
+    if facts.get("ported"):
+        return "full", "Recovery rebuilt the branch on the base with one port commit, so review the whole PR."
     if (facts.get("rebase") or {}).get("retarget"):
         return "fix-check", (
             "A retarget after the stack parent merged rebases this PR's own commits, and pstack's "

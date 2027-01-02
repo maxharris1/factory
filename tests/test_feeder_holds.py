@@ -11,8 +11,11 @@ from pathlib import Path
 import pytest
 
 from lib.branch_stack import OpenPull, predecessors, replaces_refs, stack_wait, stacked_pulls
+from lib.brief import render_brief
 from lib.brief.common import detail_of, facts_of, job_section
+from lib.brief.review import review_mode
 from lib.dispatcher import CIResult, Comment, Dispatcher, TrackedTicket
+from lib.factory_md import HoldConfig
 from lib.feeder.template import HELD_MARKER
 from lib.feeder_gates import (
     Progress,
@@ -29,7 +32,8 @@ from lib.github_actions import GhResult, GitHubAdapterError
 from lib.handoff import Handoff, format_comment
 from lib.intake_live import OPEN_PULL_COMMITS_QUERY, GitHubIntakeClient
 from lib.poll_source import LivePollSource
-from lib.queue import JobRequest
+from lib.queue import Job, JobRequest, _job
+from lib.update_check import RebaseScope
 from tests.test_feeder import (
     LINEAR_FACTORY_MD,
     LINEAR_ORCH,
@@ -1140,6 +1144,296 @@ def test_hook_refusal_keeps_hold(tmp_path: Path) -> None:
     assert_held_for_a_decision(tmp_path, feeder, queue, ticket, hook, "939,982")
 
     assert hook.calls == [[939, 982]]
+
+
+def recovery_jobs(queue) -> list[Job]:
+    with queue.connect() as connection:
+        rows = connection.execute("SELECT * FROM jobs WHERE dedupe_key LIKE 't-port:%' ORDER BY rowid").fetchall()
+        return [_job(row, connection) for row in rows]
+
+
+def set_ticket_state(queue, state: str, review_round: int = 0) -> None:
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, generation, workflow_state, review_round)"
+            " VALUES (?, '1008', 0, 0, 1, ?, ?) ON CONFLICT DO UPDATE SET"
+            " workflow_state = excluded.workflow_state, review_round = excluded.review_round",
+            (HOME, state, review_round),
+        )
+
+
+def workflow_state(queue) -> tuple[str, int]:
+    with queue.connect() as connection:
+        return tuple(connection.execute(
+            "SELECT workflow_state, review_round FROM ticket_state WHERE ticket_id = '1008'"
+        ).fetchone())
+
+
+def ready_outcomes(dispatcher, *tickets) -> list[tuple[bool, str]]:
+    on_ready, outcomes = dispatcher._t2, []
+    dispatcher._t2 = lambda *args: outcomes.append(on_ready(*args)) or outcomes[-1]
+    for ticket in tickets:
+        dispatcher.process(ticket)
+    dispatcher._t2 = on_ready
+    return outcomes
+
+
+def wake_outcomes(tmp_path: Path) -> list[str]:
+    return [wake["source_comment_id"].rsplit(":", 1)[1] for wake in grok_wakes(tmp_path)]
+
+
+def finish_recovery(queue, comment_id: str) -> None:
+    job = queue.claim("claude")
+    assert job is not None and job.id == recovery_jobs(queue)[-1].id
+    queue.finish(job.id, owner="claude", handoff_comment_id=comment_id)
+
+
+def rebuilt(github: FakeGitHub, ticket: TrackedTicket, *, carried=(), ci: str = "success") -> TrackedTicket:
+    github.branch_commits[HOME, "factory/issue-1007"] = (*carried, OWN)
+    github.branches[HOME, "factory/issue-1007"] = OWN
+    ready = replace(ready_for(OWN), id="10002", created_at=10002.0)
+    return replace(
+        ticket, comments=(*ticket.comments, ready), current_head=OWN, ci={OWN: CIResult(ci)},
+    )
+
+
+@pytest.mark.parametrize("state", ["building", "fixing"])
+def test_replacement_of_abandoned_chain_gets_one_recovery_across_polls_and_restarts(
+    tmp_path: Path, state: str
+) -> None:
+    feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    ticket = replace(ticket, git_branch_name="factory/issue-1007")
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, state)
+    old_prs = {pr: dict(github.pulls[HOME, pr]) for pr in (939, 982)}
+
+    outcomes = ready_outcomes(dispatcher, ticket, ticket)
+    restarted = dispatcher_for(tmp_path, queue, feeder=make_feeder(tmp_path, github=github)[0])
+    outcomes += ready_outcomes(restarted, ticket)
+    with queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'done' WHERE dedupe_key LIKE 't-port:%'")
+        connection.execute("DELETE FROM feeder_stack_recovery")
+    outcomes += ready_outcomes(restarted, ticket)
+
+    assert outcomes == [(False, "stacked-held")] * 4
+    [job] = recovery_jobs(queue)
+    assert (job.request.action, job.request.recipient, job.request.head) == ("fix", "claude", C)
+    step = detail_of(job)["rebase"]
+    assert step == {"from_state": state, "from_head": C, "round": 0, "port": True}
+    assert workflow_state(queue) == ("fixing", 0)
+    assert dispatcher.review_actions.states == ["fixing"]
+    assert reviews(queue) == []
+    assert wake_outcomes(tmp_path) == ["queued", "decision"], "a lost claim row never repeats the recovery"
+
+    method = render_brief(job, bot="claude-bot", context=None).split("## Method\n", 1)[1]
+    for command in (
+        "git checkout -B factory/issue-1007 origin/main",
+        f"origin/main {C}",
+        f"git push --force-with-lease=factory/issue-1007:{C} origin HEAD:factory/issue-1007",
+    ):
+        assert command in method
+
+    assert {pr: github.pulls[HOME, pr] for pr in old_prs} == old_prs
+    assert {call.split(":", 1)[0] for call in github.calls} <= {"ahead", "issue-record"}, "reads only"
+    assert github.posted == {} and github.labels == {}
+
+
+@pytest.mark.parametrize("completed, state", [(0, "building"), (1, "fixing"), (1, "handed-off"), (1, "merge-queue")])
+def test_rebuilt_head_green_gets_full_review(tmp_path: Path, completed: int, state: str) -> None:
+    feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    ticket = replace(ticket, risk="high", factory=replace(factory(), block_on="user-impact"))
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    dispatcher.rebase_classifier = lambda *args: RebaseScope(C, A, B)
+    dispatcher._reviewed_head = lambda *args: C
+    set_ticket_state(queue, state, completed)
+    if state in ("handed-off", "merge-queue"):
+        with queue.connect() as connection:
+            connection.execute("UPDATE ticket_state SET approved_head = ?", (A,))
+        completed += 1
+    dispatcher.process(ticket)
+    assert workflow_state(queue) == ("fixing", completed)
+    finish_recovery(queue, "10002")
+
+    assert ready_outcomes(dispatcher, rebuilt(github, ticket, ci="pending"))[-1] == (False, "ci-pending")
+    assert reviews(queue) == []
+    green = rebuilt(github, ticket)
+    assert ready_outcomes(dispatcher, green)[-1] == (True, "queued-review")
+    dispatcher.process(green)
+
+    [review] = reviews(queue)
+    detail = detail_of(review)
+    assert review.request.head == OWN
+    assert detail["round"] == f"{completed + 1}/3"
+    assert "rebase" not in detail and "source" not in detail
+    assert review_mode(facts_of(review, detail, None))[0] == "full"
+    with queue.connect() as connection:
+        assert connection.execute("SELECT approved_head FROM ticket_state").fetchone()[0] is None
+
+
+def test_the_round_after_the_rebuilt_heads_review_is_an_ordinary_round(tmp_path: Path) -> None:
+    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "building")
+    dispatcher.process(ticket)
+
+    def ported(round_number: int, **kwargs) -> bool:
+        detail = json.loads(dispatcher._job_detail(
+            ticket, action="review", head=OWN, round_number=round_number, **kwargs
+        ))
+        return detail.get("ported") is True
+
+    assert ported(1) and not ported(2) and not ported(1, source="qa-evidence")
+
+
+def test_recovery_waits_for_an_active_job_without_spending_it(tmp_path: Path) -> None:
+    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "building")
+    queue.enqueue(
+        JobRequest(repo=HOME, ticket_id="1008", action="build", recipient="claude",
+                   source_comment_id="go-1", timeout_seconds=60),
+        dedupe_key="build-1008",
+    )
+    build = queue.claim("claude")
+
+    assert ready_outcomes(dispatcher, ticket, ticket) == [(False, "stacked-held")] * 2
+    assert recovery_jobs(queue) == [] and grok_wakes(tmp_path) == []
+    with queue.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM feeder_stack_recovery").fetchone()[0] == 0
+
+    queue.finish(build.id, owner="claude", handoff_comment_id="10001")
+    dispatcher.process(ticket)
+    dispatcher.process(ticket)
+
+    assert len(recovery_jobs(queue)) == 1 and wake_outcomes(tmp_path) == ["queued"]
+
+
+def test_a_failed_state_label_write_still_counts_the_queued_recovery(tmp_path: Path) -> None:
+    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    dispatcher.review_actions.state_failures.add((HOME, "fixing"))
+    set_ticket_state(queue, "building")
+
+    assert ready_outcomes(dispatcher, ticket) == [(False, "stacked-held")]
+
+    assert len(recovery_jobs(queue)) == 1 and wake_outcomes(tmp_path) == ["queued"]
+
+
+def test_closing_the_old_prs_does_not_review_the_old_head_mid_recovery(tmp_path: Path) -> None:
+    feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "building")
+    dispatcher.process(ticket)
+    for pr in (939, 982):
+        github.pulls[HOME, pr]["state"] = "closed"
+
+    assert ready_outcomes(dispatcher, ticket) == [(False, "stacked-held")]
+    assert reviews(queue) == []
+
+
+def test_a_green_head_pushed_without_a_ready_queues_the_same_recovery(tmp_path: Path) -> None:
+    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    ticket = replace(ticket, comments=(ready_for(A),))
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "fixing")
+
+    for _ in range(2):
+        dispatcher._review_unannounced_green(ticket)
+
+    [job] = recovery_jobs(queue)
+    assert job.request.head == C
+    assert reviews(queue) == [] and wake_outcomes(tmp_path) == ["queued"]
+
+
+@pytest.mark.parametrize("ci", ["success", "pending"])
+@pytest.mark.parametrize("blocker", ["later-duplicate-1014", "active-982"])
+def test_1008_case_with_939_982_and_1014_holds_without_rewrite_or_review(
+    tmp_path: Path, blocker: str, ci: str
+) -> None:
+    feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    if blocker == "active-982":
+        github.filed[HOME, 980].update(state="open", reason=None)
+    else:
+        github.branches[HOME, "manual"] = C
+        github.branch_commits[HOME, "manual"] = (A, B, C)
+        github.pulls[HOME, 1014] = {"head": "manual", "base": "main"}
+    if ci == "pending":
+        ticket = replace(
+            ticket, ci={C: CIResult("pending")}, factory=replace(factory(), start_before_ci=True)
+        )
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "building")
+
+    assert ready_outcomes(dispatcher, ticket, ticket) == [(False, "stacked-held")] * 2
+
+    assert recovery_jobs(queue) == [] and reviews(queue) == []
+    assert workflow_state(queue) == ("building", 0)
+    assert wake_outcomes(tmp_path) == ["decision"]
+
+
+def test_recovery_questions_keep_hold(tmp_path: Path) -> None:
+    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "building")
+    dispatcher.process(ticket)
+    questions = Comment(
+        id="10002", author="maxharris1", created_at=10002.0,
+        body=format_comment(Handoff(
+            fields=(("kind", "questions"), ("from", "claude-bot"), ("role", "builder")),
+            body="The lease push was rejected as stale info. Nothing was pushed. Who owns the branch?",
+        )),
+    )
+    finish_recovery(queue, "10002")
+    asked = replace(ticket, comments=(*ticket.comments, questions))
+
+    outcomes = ready_outcomes(dispatcher, asked, asked)
+
+    assert set(outcomes) == {(False, "stacked-held")}
+    assert workflow_state(queue)[0] == "waiting-max"
+    assert len(recovery_jobs(queue)) == 1 and reviews(queue) == []
+
+
+def test_second_carry_after_recovery_keeps_hold(tmp_path: Path) -> None:
+    feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "building")
+    dispatcher.process(ticket)
+    finish_recovery(queue, "10002")
+    still_carrying = rebuilt(github, ticket, carried=(A, B))
+
+    outcomes = ready_outcomes(dispatcher, still_carrying, still_carrying)
+
+    assert outcomes[-1] == (False, "stacked-held")
+    assert len(recovery_jobs(queue)) == 1 and reviews(queue) == []
+    assert wake_outcomes(tmp_path) == ["queued", "decision"]
+
+
+def test_unrelated_branch_sharing_abandoned_commit_keeps_hold_at_the_dispatcher(tmp_path: Path) -> None:
+    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path, body="Fix it. See #980.")
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "building")
+
+    assert ready_outcomes(dispatcher, ticket, ticket) == [(False, "stacked-held")] * 2
+
+    assert recovery_jobs(queue) == [] and reviews(queue) == []
+    assert wake_outcomes(tmp_path) == ["decision"]
+
+
+@pytest.mark.parametrize("hold, labels, wakes", [
+    (None, ("factory:hold",), ["decision"]),
+    (HoldConfig(label="Do-Not-Touch"), ("do-not-touch",), ["decision"]),
+    (HoldConfig(), None, []),
+], ids=["default-label", "configured-label", "labels-unread"])
+def test_explicit_hold_blocks_review_and_recovery(tmp_path: Path, hold, labels, wakes: list[str]) -> None:
+    feeder, queue, _, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path)
+    ticket = replace(ticket, labels=labels, factory=replace(factory(), hold=hold))
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    set_ticket_state(queue, "building")
+
+    assert ready_outcomes(dispatcher, ticket, ticket) == [(False, "stacked-held")] * 2
+
+    assert recovery_jobs(queue) == [] and reviews(queue) == []
+    assert wake_outcomes(tmp_path) == wakes
 
 
 @pytest.mark.parametrize("merged", [True, False])

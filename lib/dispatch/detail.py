@@ -8,6 +8,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Callable, Collection, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal, TypeVar
@@ -47,6 +48,7 @@ from lib.dispatch.helpers import (
     ticket_capabilities,
 )
 from lib.dispatch.retry import _harness_job_active
+from lib.dispatch.shared_rules import reviews_port
 from lib.dispatch.types import Comment, TrackedTicket
 from lib.feeder_gates import MAIN_FIX_LABEL, parse_gate_lines
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
@@ -986,6 +988,11 @@ class DetailMixin:
                 context["changed_lines"] = ticket.changed_lines
             if self._break_glass(ticket):
                 context["break_glass"] = True
+            if round_number is not None and update is None and source != "qa-evidence":
+                with self._connect() if connection is None else nullcontext(connection) as reading:
+                    if reviews_port(reading, (ticket.repo.lower(), ticket.ticket_id), round_number):
+                        context["ported"] = True
+                        rebase = None
         if action in ("plan", "build") and ticket.brief_text:
             context.update(brief_text=ticket.brief_text, brief_url=ticket.brief_url)
         if action in ("build", "fix") and ticket.brief_text:
