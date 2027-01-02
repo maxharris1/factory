@@ -13,7 +13,7 @@ A team of coding agents that takes a ticket from plan to merged pull request.
 
 ## How it works
 
-A dispatcher decides when each step may run, and its state machine is [modeled in TLA+](model/CiResume.tla). The [architecture](knowledge-base/ARCHITECTURE.md) follows one change through the code, and the [state chart](docs/state-chart.svg) shows every state a ticket can be in. The [vision](knowledge-base/VISION.md) says what counts as success. Everything else is in the [knowledge base](knowledge-base/README.md).
+A dispatcher decides when each step may run, and its state machine is [modeled in TLA+](model/Orchestrator.tla). The [architecture](knowledge-base/ARCHITECTURE.md) follows one change through the code, and the [state chart](docs/state-chart.svg) shows every state a ticket can be in. The [vision](knowledge-base/VISION.md) says what counts as success. Everything else is in the [knowledge base](knowledge-base/README.md).
 
 ## Commands
 
