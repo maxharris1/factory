@@ -184,8 +184,12 @@ def _has_prior_findings(facts: dict, role_ctx: RoleContext | None = None) -> boo
     )
 
 
+def _later_round(facts: dict) -> bool:
+    return (facts["round_number"] or 1) > 1 and not facts.get("ported")
+
+
 def _is_followup_review(facts: dict, role_ctx: RoleContext | None) -> bool:
-    if role_ctx is None:
+    if role_ctx is None or facts.get("ported"):
         return False
     target = role_ctx.review_target
     return (
@@ -406,12 +410,13 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     role_ctx = compact_role_context("review", detail)
     if facts.get("qa_evidence_check"):
         return _evidence_check_lead(facts, base, head, detail)
-    later_round = (facts["round_number"] or 1) > 1
+    later_round = _later_round(facts)
     has_prior_findings = _has_prior_findings(facts, role_ctx)
     stacked = () if later_round else stack_lines(facts)
     tip = facts["head"] or "<pr-head>"
     bootstrap = facts.get("mode") == "bootstrap"
-    variant = not bootstrap and followups_active(facts["followup_from"], facts["round_number"])
+    followups = not bootstrap and followups_active(facts["followup_from"], facts["round_number"])
+    variant = followups and not facts.get("ported")
     user_impact = not bootstrap and facts["block_on"] == "user-impact"
     break_glass = not bootstrap and facts.get("break_glass")
     mode, reason = review_mode(facts)
@@ -492,7 +497,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
                 else " When a blocker breaks the same rule as an earlier round's blocker, set `repeat=<id>` in "
                 "the header with that earlier id, ask Max what to do, and stop."
             )
-            if later_round and not variant
+            if (facts["round_number"] or 1) > 1 and not followups
             else ""
         ),
         *(
@@ -715,7 +720,7 @@ def handoff(bot: str, facts: dict, detail: Mapping[str, object] | None = None) -
     )
     role_ctx = compact_role_context("review", detail)
     has_prior_findings = _has_prior_findings(facts, role_ctx)
-    later_round = (facts["round_number"] or 1) > 1
+    later_round = _later_round(facts)
     tags = _tags(facts)
     if facts.get("qa_evidence_check"):
         closed = ""

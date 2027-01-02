@@ -33,7 +33,6 @@ from lib.dispatch.shared_rules import (  # noqa: F401
     answers_rebase_review,
     newest_rebase,
 )
-from lib.factory_md import DEFAULT_HOLD_LABEL
 from lib.handoff import parse_comment
 from lib.markdown_fences import FENCE_OPEN
 from lib.queue import JobRequest
@@ -293,11 +292,10 @@ class RebaseMixin:
     ) -> bool | None:
         if ticket.merged or ticket.closed:
             return False
-        if ticket.factory.configured_hold_applies and ticket.labels is None:
+        labeled = self.holds.label_holds(ticket)
+        if labeled is None:
             return None
-        hold = ticket.factory.effective_hold
-        label = DEFAULT_HOLD_LABEL if hold is None else hold.label
-        if label.casefold() in {name.casefold() for name in ticket.labels or ()}:
+        if labeled:
             return False
         generation = self._generation(ticket.repo, ticket.ticket_id)
         state, completed = self._review_context(ticket)
@@ -306,7 +304,7 @@ class RebaseMixin:
             completed = self._shipped_round(ticket, completed)
         key = (ticket.repo.lower(), ticket.ticket_id)
         pulls = ",".join(str(blocker.pr) for blocker in blockers)
-        dedupe_key = f"t-port:{_scope(ticket.repo, ticket.ticket_id)}:{pulls}"
+        dedupe_key = f"t-port:{_scope(ticket.repo, ticket.ticket_id)}"
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if _harness_job_active(connection, key):
@@ -315,6 +313,11 @@ class RebaseMixin:
                 "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
             ).fetchone() is not None:
                 return False
+            if connection.execute(
+                "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'waiting-max'",
+                key,
+            ).fetchone() is not None:
+                return None
             if approved:
                 self._clear_approval(connection, ticket, "port")
                 connection.execute(
