@@ -152,15 +152,46 @@
 
 The `queue` object holds only harness names, category tokens, store timestamps, durations, row indices and job states. It holds no job, comment, account or device ids, no machine or OS user names, and no provider message, request body or credential. [`test_queue_wait_output_holds_no_identifiers_or_raw_text`](../../tests/test_trace.py) puts sentinels in each of those places and checks that none of them appears.
 
+## Usage pacing and placement decisions
+
+The device pool ([`lib/device_pool.py`](../../lib/device_pool.py)) decides which account runs a queued job. Accounts are tried in burn-rate order, and `forecast` skips one the job would not fit.
+
+For each window with a fresh reading, an account fits when `committed + job_before + margin <= headroom`. An account with no fresh reading is treated as a week window with `UNREAD_HEADROOM` (50%) left.
+
+- **`committed`** is what its live runs are still expected to use before the window resets. A run always counts at least `MIN_REMAINING_SECONDS` (10 minutes) of remaining time.
+- **`job_before`** is the part of this job's p75 cost that falls before the reset. `job_after` is the rest and is not counted.
+- **`margin`** is the p90 cost less the p75 cost, at least `MARGIN_FLOOR` (0.01), scaled by the days left until the reset between `MARGIN_MIN_SCALE` (0.25) and 1.
+
+Costs come from ended runs in the first of these buckets with at least `MIN_BUCKET_SAMPLES` (5) samples: account, harness, action and project; account, harness and action; harness and action; harness. With none, a job costs `DEFAULT_COST` (0.02) and takes `DEFAULT_SECONDS` (one hour).
+
+**Skipped is not held.** A skipped account stays open to a smaller job, and to this one once a run ends. A job only the forecast blocks stays queued, each claim restarts its queue wait so it does not time out, and the next job in claim order is tried. A QA lane waits the same way when the forecast rules out every account in its pool.
+
+**The record.** Each claim writes a `placement_decisions` row, in its own transaction, for every job it weighs:
+
+- `outcome` is `placed` or `waiting`. `chosen_account` and `chosen_device` are null while the job waits.
+- `candidates` is a JSON list of every account serving the harness, best first. Each has its `score`, its best free `device`, `admitted`, a `reason`, the `binding_window` and its `room`, the forecast terms above per window, and the job's `cost` estimate.
+- `reason` is one of:
+  - `chosen`
+  - `admitted-ranked-below`: the job fits, but a higher-ranked account took it.
+  - `forecast-full`: the job does not fit.
+  - `held`: usage-limited, at 0 headroom or under `headroom_floor`.
+  - `closed`: paused or at `max_jobs`.
+  - `signed-out`
+  - `no-free-pair`: open, but with no free device this job may use.
+
+A wait whose outcome and reasons have not changed keeps one row. Its `seen_at`, `repeats` and `candidates` are refreshed at most every `DECISION_REFRESH_SECONDS` (30), because waiters claim every second. Rows last seen over 7 days ago, and all but the newest 20,000, are deleted when a row is added.
+
+A job has no row while its harness's lane is paused by usage limits, or while it waits for a proof or capability check, whose attention flag says why. QA account picks are not recorded here. [`test_every_placement_decision_is_recorded_including_a_wait`](../../tests/test_headroom_placement.py) covers the row.
+
 ## Facts trace cannot recover
 
-Trace cannot show these facts for an earlier wait. Most were never stored. Facts 6 and 9 are the exception: the store keeps the raw data for a while, and trace leaves it out on purpose because it names an account or a device, or holds provider text.
+Trace cannot show these facts for an earlier wait. Most were never stored. Facts 5, 6 and 9 are the exception: the store keeps the raw data for a while, and trace leaves it out on purpose because it names an account or a device, or holds provider text.
 
 1. **A wait from before decisions were recorded, or one no reconcile observed.** Both read `none-observed`. In the example, a legacy reroute looks the same as an immediate one.
 2. **Observation times between the first change and the newest one.** An unchanged wait updates the single `queue-decision-last` row in place, so the reconciles in between leave no times.
 3. **Distinct waits after the first eight changes** (`QUEUE_DECISION_CHANGES`). Only the newest survives, in `queue-decision-last`.
 4. **A decision whose write failed.** Only `queue-decision unavailable: <ExceptionType>` remains.
-5. **Per-account, per-device and headroom values behind a category.** These were never stored, and a capacity check run now cannot explain an earlier wait.
+5. **Per-account, per-device and headroom values behind a category.** The dispatcher never stores these, and a capacity check run now cannot explain an earlier wait. For device claims, `placement_decisions` keeps the device pool's own view for 7 days (see above). Trace does not read it because it names accounts and devices.
 6. **A pickup after the live device slot is released, or a claim outside the device pool.** Trace reads only the live slot, so `picked_up_at` and `wait_seconds` are `null`. `account_placements` keeps the account, device and `placed_at` until a later pool claim prunes it after the balance window (`BALANCE_WINDOW_SECONDS`, six hours). Trace does not read that row because it names the account and the device.
 7. **Time to pickup after a requeue or a release before pickup.** A requeue or poller release writes a `requeued-*` or `released-*` event. Trace then keeps `enqueued_at` but shows `wait_seconds` as `null`. `SQLiteJobQueue.release` writes no event and keeps the job's queue-wait clock. Trace shows the latest pickup, and `wait_seconds` runs from `enqueued_at` through the released claim. The earlier pickup leaves no record.
 8. **The origin of a broken, garbled or looping `failover_of` chain.** `origin_row` and `enqueued_at` are `null`.

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import device_pool, job_state, lane_limit, qa_cloud, qa_runners, usage_readings
+from lib import account_doctor, device_pool, job_state, lane_limit, qa_cloud, qa_runners, usage_readings
 from lib.commands import cloud_dev as cloud_dev_command
 from lib.device_pool import (
     UNREAD_HEADROOM,
@@ -1282,6 +1282,8 @@ def test_the_forecast_overrides_the_burn_rate_leader_until_capacity_frees(tmp_pa
     claimed = pool.claim("claude")
     assert claimed is not None
     assert claimed[1].account == "claude-max-2", "0.016 running and 0.045 next is over 0.06"
+    (decision,) = decisions(queue, job)
+    assert reasons(decision) == {"claude-default": "forecast-full", "claude-max-2": "chosen"}
     loads = loads_now(queue, config)
     assert "claude-default" not in loads.held | loads.closed
 
@@ -1386,6 +1388,116 @@ def test_the_4538_case_is_unchanged_under_pacing(tmp_path: Path) -> None:
     seed_costs(queue, "claude-b", 0.02, 0.03, 0.03, 0.04, 0.05)
 
     assert claims(pool, queue, 1) == [("box", "claude-b")]
+
+
+def decisions(queue: SQLiteJobQueue, job: str) -> list[dict]:
+    with queue.connect() as connection:
+        found = connection.execute("SELECT * FROM placement_decisions WHERE job_id = ? ORDER BY id", (job,))
+        return [{**dict(row), "candidates": json.loads(row["candidates"])} for row in found]
+
+
+def reasons(decision: dict) -> dict[str, str]:
+    return {item["account"]: item["reason"] for item in decision["candidates"]}
+
+
+def test_every_placement_decision_is_recorded_including_a_wait(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, config, live = forecast_pool(tmp_path, 3, now)
+    roomy = loads_now(queue, config).score_of("claude-max-2")
+    placed = start(pool, queue, "placed")
+
+    (row,) = decisions(queue, placed)
+    assert (row["outcome"], row["chosen_account"], row["chosen_device"]) == ("placed", "claude-max-2", "box")
+    assert (row["harness"], row["action"], row["project"]) == ("claude", "build", "owner/repo")
+    chosen, full = row["candidates"]
+    assert (full["account"], full["rank"], full["score"], full["device"]) == ("claude-default", 2, 0, "box")
+    assert (full["reason"], full["admitted"]) == ("forecast-full", False)
+    assert (full["binding_window"], full["room"]) == ("seven_day", -0.0225)
+    assert full["windows"]["seven_day"] == {
+        "headroom": 0.06, "resets_in": 2.6 * HOUR, "committed": 0.06, "job_before": 0.02, "job_after": 0,
+        "margin": 0.0025, "room": -0.0225,
+    }
+    assert full["cost"]["seven_day"] == {
+        "p75": 0.02, "p90": 0.02, "seconds_p75": 3600, "samples": 0, "bucket": "default",
+    }
+    assert (chosen["account"], chosen["reason"], chosen["admitted"]) == ("claude-max-2", "chosen", True)
+    assert chosen["windows"]["seven_day"]["headroom"] == 0.5
+    assert (chosen["rank"], chosen["score"]) == (1, roomy)
+
+    week(queue, "claude-max-2", 0.98, 30.6 * HOUR, at=NOW - 30)
+    waiting = queue.enqueue(JobRequest("owner/repo", "waits", "build", "claude", "go-waits", 5400), dedupe_key="w").id
+    for seconds, repeats in ((0, 1), (1, 1), (30, 2)):
+        now[0] = NOW + seconds
+        assert pool.claim("claude") is None
+        (row,) = decisions(queue, waiting)
+        assert (row["outcome"], row["chosen_account"], row["chosen_device"]) == ("waiting", None, None)
+        assert reasons(row) == {"claude-default": "forecast-full", "claude-max-2": "forecast-full"}
+        assert row["repeats"] == repeats, f"an unchanged wait at {seconds}s"
+    assert (row["decided_at"], row["seen_at"]) == (NOW, NOW + 30)
+
+    for account in ("claude-default", "claude-max-2"):
+        week(queue, account, 1.0, 30.6 * HOUR, at=NOW + 30)
+    assert pool.claim("claude") is None
+    assert [reasons(row) for row in decisions(queue, waiting)[1:]] == [
+        {"claude-default": "held", "claude-max-2": "held"}
+    ]
+
+    week(queue, "claude-max-2", 0.1, 30.6 * HOUR, at=NOW + 31)
+    now[0] = NOW + 31
+    assert pool.claim("claude") is not None
+    assert [row["outcome"] for row in decisions(queue, waiting)] == ["waiting", "waiting", "placed"]
+    stored = rows(queue, "SELECT * FROM placement_decisions")
+    assert stored and "@" not in repr(stored)
+
+
+def test_a_decision_names_why_each_other_account_was_passed_over(tmp_path: Path) -> None:
+    others = ("below", "paused", "out", "elsewhere")
+    pool, queue, _ = build(
+        tmp_path,
+        [NOW],
+        "accounts:\n"
+        "  - {id: claude-a, harness: claude}\n"
+        "  - {id: below, harness: claude, signed_in_on: [box]}\n"
+        "  - {id: paused, harness: claude, signed_in_on: [box], paused: true}\n"
+        "  - {id: out, harness: claude, signed_in_on: [box]}\n"
+        "  - {id: elsewhere, harness: claude}\n"
+        "devices:\n" + local(8, "{claude: {bot: claude-bot, account: claude-a}}")
+        + remote("far", 1, "{claude: {bot: claude-bot, account: elsewhere}}"),
+    )
+    pool.pins = lambda: {"owner/repo": frozenset({"box"})}
+    week(queue, "claude-a", 0.1, DAY)
+    for account in others:
+        week(queue, account, 0.5, 6 * DAY)
+    with queue.connect() as connection:
+        account_doctor.hold(connection, "out", "box", "runtime", "signed out", NOW)
+
+    (row,) = decisions(queue, start(pool, queue, "next"))
+
+    assert reasons(row) == {
+        "claude-a": "chosen", "below": "admitted-ranked-below", "paused": "closed", "out": "signed-out",
+        "elsewhere": "no-free-pair",
+    }
+    assert [item["account"] for item in row["candidates"] if item["admitted"]] == ["claude-a", "below"]
+
+
+def test_a_database_from_before_decisions_gains_the_table(tmp_path: Path) -> None:
+    _, queue, config = build(tmp_path, [NOW])
+    rows(queue, "DROP TABLE placement_decisions")
+
+    assert decisions(queue, start(DevicePool(queue, config), queue, "next"))
+
+
+def test_placement_decisions_are_pruned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now)
+    old = start(pool, queue, "old")
+    now[0] = NOW + device_pool.DECISION_RETENTION_SECONDS + 1
+    recent = [start(pool, queue, "recent-0")]
+    assert not decisions(queue, old) and decisions(queue, recent[0])
+
+    monkeypatch.setattr(device_pool, "DECISION_ROWS_MAX", 2)
+    recent += [start(pool, queue, f"recent-{i}") for i in (1, 2)]
+    assert rows(queue, "SELECT job_id FROM placement_decisions ORDER BY id") == [(job,) for job in recent[1:]]
 
 
 CRM, OTHER_QA = "aut0-crm-qa", "other-qa"
