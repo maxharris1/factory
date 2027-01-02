@@ -80,6 +80,11 @@ Each prerequisite keeps the source criterion ID and requirement tag and names a
 check that can run on its own revision. The [split tests](../tests/test_dispatch_split.py)
 trace those obligations and the integration proof into the filed tickets.
 
+Planners and builders keep work from an abandoned PR by porting it onto the
+ticket's branch as new commits with [`bin/port-branch`](../bin/port-branch), never
+by merging or starting from the old head. Split parts repeat that rule in `Scope:`
+([porting tests](../tests/test_port_branch.py), [brief tests](../tests/test_brief.py)).
+
 A plan may add an optional `Breakdown:` line under its `Estimate:`. The
 [parser](../lib/followups.py) reads it only to explain a size stop in the private wake.
 The estimate, deletions and criteria alone decide the size
@@ -266,6 +271,14 @@ ticket is marked when that ends. A stuck or stopped ticket is marked at its next
 to five minutes later
 ([dispatcher tests](../tests/test_feeder_retire.py),
 [stacked child test](../tests/test_stack_retarget_transition.py)).
+
+At intake and before review, a branch carrying another open PR's commits
+waits even if that PR's source issue was abandoned. The [feeder](../lib/feeder/runner.py)
+checks every source mapped to the PR in `feeder_items`. Only fresh GitHub reads
+confirming that all sources closed as `not_planned` trigger a decision wake.
+Grok gets one per dependent ticket and set of abandoned PRs, even after a
+generic stack wake. A merged or closed PR stops blocking the branch
+([stack hold tests](../tests/test_feeder_holds.py)).
 
 When a poll cannot read a repository's `factory.md` or list its intake, the
 [feeder](../lib/feeder/runner.py) keeps that repository's `feeder_items` rows as they

@@ -288,6 +288,34 @@ def test_plan_brief_split_guidance_keeps_each_criterion_obligations() -> None:
     assert "one `Depends on: part <i>, <k>` line naming every part it needs" in size
 
 
+@pytest.mark.parametrize("plan_mode", ["full", "light"])
+def test_plan_brief_ports_abandoned_work_and_passes_it_to_split_parts(plan_mode: str) -> None:
+    text = render_brief(job("plan", plan_mode=plan_mode), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    size = next(line for line in text.splitlines() if line.startswith("4. The size check "))
+    assert "as new commits with the factory's `bin/port-branch`" in size
+    assert "never by merging or starting from the old head" in size
+    assert "repeat that rule in the `Scope:` text of every split part" in size
+
+
+def test_split_part_scope_carries_the_porting_rule_into_the_filed_ticket() -> None:
+    rule = "Port PR #9's upload check onto this branch as new commits with `bin/port-branch`; never merge its head."
+    title = "### Reject oversized uploads\n"
+    first, second = split_parts(FULL_PLAN.replace(title, f"{title}Scope: {rule}\n"))
+    bodies = [split_issue("41", "https://x/1", "1", n, part, "high", ())[1] for n, part in enumerate((first, second), 1)]
+    assert [rule in body for body in bodies] == [True, False]
+
+
+@pytest.mark.parametrize(("factory_root", "remote_device"), [(BOX_FACTORY_ROOT, None), (FACTORY_ROOT, "mac")])
+def test_build_brief_tells_builders_to_port_abandoned_work(factory_root: str, remote_device: str | None) -> None:
+    text = render_brief(
+        job(), bot="claude-bot", factory_root=factory_root, context=None, remote_device=remote_device,
+    )
+    work = next(line for line in text.splitlines() if line.startswith("2. Work on "))
+    assert f"`{factory_root}/bin/port-branch origin/dev <old-head> [<path>...]`" in work
+    assert "as new commits" in work
+    assert "Never merge, reset to, rebase onto or push the old PR's commits." in work
+
+
 @pytest.mark.parametrize("context", ["none", "linear"])
 def test_plan_brief_says_only_a_github_intake_repo_files_split_parts(context: str) -> None:
     project = None

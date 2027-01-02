@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 CHECK_HANDOFF_ARGS = 'check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md'
 ORCH_BIN = "bin/orch"
+PORT_BIN = "bin/port-branch"
 
 PROOF_EXAMPLE = """## Proof
 - ac-1 (review): `<command>`
@@ -95,7 +96,11 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
         (
             "Follow the router in Skills.",
             f"1. {read_ticket_line(facts)} {plan_line}",
-            f"2. Work on {branch}.",
+            f"2. Work on {branch}. If the ticket asks you to keep work from an abandoned or replaced PR, "
+            "even by starting from or merging its head, fetch that head and port the requested changes onto "
+            f"this branch as new commits with {port_command(base, factory_root)}. "
+            "Never merge, reset to, rebase onto or push the old PR's commits. A `Depends on:` stack is unchanged. "
+            "A conflict you cannot resolve safely is a `questions` handoff.",
             f"3. Run only the tests for the files you touched plus a short smoke set, {TEST_SCOPE} "
             "Before `ready`, run the router's \"Before ready\" steps.",
             "4. Push, then post the ready handoff below with the head you pushed.",
@@ -166,6 +171,14 @@ def builder_notes(job: Job, facts: dict, *, show_decided: bool = True, run_pre_r
             "before you start, and build on it rather than redo it."
         )
     return notes
+
+
+def port_command(base: str, factory_root: str | None = None) -> str:
+    path = deployed_path(PORT_BIN, factory_root)
+    args = f"origin/{base} <old-head> [<path>...]"
+    if path is None:
+        return f"`{PORT_BIN} {args}` in the deployed factory checkout"
+    return f"`{shlex.quote(path)} {args}`"
 
 
 def check_handoff_line(factory_root: str | None = None) -> str:
