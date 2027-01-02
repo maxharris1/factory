@@ -15,6 +15,7 @@ POLL_TABLE = "feeder_poll"  # one row: when the feeder last read intake
 IDLE_TABLE = "feeder_idle_stalls"  # one row per project in an idle-blocked-ready stall
 SPLIT_CURSOR_TABLE = "feeder_split_cursor"
 SPLIT_UNSETTLED_TABLE = "feeder_split_unsettled"
+STACK_RECOVERY_TABLE = "feeder_stack_recovery"  # one row per recovery tried
 
 # eligible: seen this poll, not fed yet; waiting-capacity: no room for its
 # harness this poll; feeding: some steps done; error: a step failed (retried
@@ -145,6 +146,11 @@ def ensure_tables(connection: sqlite3.Connection) -> None:
         f"CREATE TABLE IF NOT EXISTS {SPLIT_UNSETTLED_TABLE} "
         "(repo TEXT NOT NULL, parent INTEGER NOT NULL, checked_at REAL NOT NULL, "
         "PRIMARY KEY (repo, parent))"
+    )
+    connection.execute(
+        f"CREATE TABLE IF NOT EXISTS {STACK_RECOVERY_TABLE} "
+        "(repo TEXT NOT NULL, ticket_id TEXT NOT NULL, blockers TEXT NOT NULL, head TEXT NOT NULL, "
+        "queued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (repo, ticket_id, blockers))"
     )
     ensure_priority_table(connection)
     connection.execute(
