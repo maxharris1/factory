@@ -11,7 +11,8 @@ accounts signed in for the harness on a free device that are neither
 paused, usage-limited, at max_jobs across every device nor under the
 configured headroom floor (or at 0), the one with the highest score wins
 (then fewer running jobs, its
-best device, its id) and takes its best-ranked device. The score is the
+best device, its id) and takes its best-ranked device, skipping, not
+holding, an account whose `forecast` does not fit the job (#8194). The score is the
 burn rate (usage_readings.burn_rate, #4538): the least share of a fresh window
 left per day until it resets, after each live job's remaining estimated cost
 (usage_readings.live_runs, #8189); with no fresh reading it is
@@ -94,6 +95,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Mapping
 import json
 from dataclasses import dataclass, field, replace
+import functools
 from fractions import Fraction
 from pathlib import Path
 
@@ -524,15 +526,16 @@ def choose_pair(
     avoid: Collection[str] = frozenset(),
     allowed: Collection[str] | None = None,
     qualified: set[tuple[str, str]] | None = None,
+    costs: Callable[[str], Mapping[str, usage_readings.Cost]] | None = None,
+    now: float = 0.0,
 ) -> tuple[str, Device] | None:
     """The account to run the next job and its best free device, or None (#1315).
 
     The avoid flag leads, so a device in `avoid` is used only when no other
-    pair exists (#218).
+    pair exists (#218). With `costs`, the next job's cost per window on an
+    account, only an account whose `forecast` at `now` is admissible is taken.
     """
     best = offered(config, harness, used, blocked, loads, avoid, allowed, qualified)
-    if not best:
-        return None
 
     def order(account: str) -> tuple:
         rank, _ = best[account]
@@ -547,8 +550,10 @@ def choose_pair(
             account,
         )
 
-    account = min(best, key=order)
-    return account, best[account][1]
+    for account in sorted(best, key=order):
+        if costs is None or forecast(loads, account, costs(account), now).admissible:
+            return account, best[account][1]
+    return None
 
 
 def harness_placeable(
@@ -839,6 +844,21 @@ class DevicePool:
                 return None
             qualifications = {}
 
+            @functools.cache
+            def estimates(account: str, action: str, project: str) -> dict[str, usage_readings.Cost]:
+                return {
+                    window: usage_readings.estimate(
+                        connection,
+                        account=account,
+                        harness=harness,
+                        action=action,
+                        project=project,
+                        window=window,
+                        now=now,
+                    )
+                    for window in usage_readings.WINDOWS
+                }
+
             def signed_in_pairs(allowed: Collection[str] | None) -> list[tuple[str, Device]]:
                 return [
                     (account, device)
@@ -885,7 +905,11 @@ class DevicePool:
                         )
                         continue
                     proof_placement.clear_hold(connection, candidate, proof_placement.CAPABILITY_UNQUALIFIED)
-                pair = choose_pair(config, harness, used, blocked, loads, allowed=allowed, qualified=qualified)
+                job_costs = functools.partial(estimates, action=candidate.action, project=candidate.repo)
+                pair = choose_pair(
+                    config, harness, used, blocked, loads,
+                    allowed=allowed, qualified=qualified, costs=job_costs, now=now,
+                )
                 if pair is not None:
                     break
                 if qualified:
@@ -896,7 +920,8 @@ class DevicePool:
             dropped = _lost_on(connection, candidate.id)
             if dropped == pair[1].name:
                 pair = choose_pair(
-                    config, harness, used, blocked, loads, avoid={dropped}, allowed=allowed, qualified=qualified
+                    config, harness, used, blocked, loads,
+                    avoid={dropped}, allowed=allowed, qualified=qualified, costs=job_costs, now=now,
                 )
                 assert pair is not None
             account, device = pair
@@ -935,18 +960,7 @@ class DevicePool:
                 f"DELETE FROM {PLACEMENTS_TABLE} WHERE placed_at < ?",
                 (now - BALANCE_WINDOW_SECONDS,),
             )
-            costs = {
-                window: usage_readings.estimate(
-                    connection,
-                    account=account,
-                    harness=harness,
-                    action=candidate.action,
-                    project=candidate.repo,
-                    window=window,
-                    now=now,
-                )
-                for window in usage_readings.WINDOWS
-            }
+            costs = job_costs(account)
             usage_readings.record_job_start(
                 connection,
                 job_id=candidate.id,

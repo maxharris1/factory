@@ -43,6 +43,7 @@ class RebaseStep:
     handoff_approved_head: str | None = None
     handoff_approve_comment_id: str | None = None
     handoff_review_round: int | None = None
+    port: bool | None = None
 
     @property
     def review_round(self) -> int:

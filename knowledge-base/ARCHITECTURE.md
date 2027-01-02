@@ -80,6 +80,17 @@ Each prerequisite keeps the source criterion ID and requirement tag and names a
 check that can run on its own revision. The [split tests](../tests/test_dispatch_split.py)
 trace those obligations and the integration proof into the filed tickets.
 
+Planners and builders keep work from an abandoned PR by porting it onto the
+ticket's branch as new commits with [`bin/port-branch`](../bin/port-branch), never
+by merging or starting from the old head. Split parts repeat that rule in `Scope:`
+([porting tests](../tests/test_port_branch.py), [brief tests](../tests/test_brief.py)).
+
+When a fix job sets `rebase.port` to true, the [recovery brief](../lib/brief/rebase.py)
+rebuilds the PR branch on the fetched base with one port commit. The push requires
+the remote branch to match the checked head. On a conflict or lease rejection,
+the worker restores that head locally and posts `questions` without retrying
+([bare remote tests](../tests/test_rebase_brief.py)).
+
 A plan may add an optional `Breakdown:` line under its `Estimate:`. The
 [parser](../lib/followups.py) reads it only to explain a size stop in the private wake.
 The estimate, deletions and criteria alone decide the size
@@ -831,6 +842,12 @@ Placement charges each live running job's
 remaining cost `max(0, estimate - attributed)` per window instead of a flat pending charge
 (`test_a_running_job_counts_only_its_remaining_cost` in
 [headroom placement tests](../tests/test_headroom_placement.py)).
+A device claim then walks the accounts in burn-rate order and takes the first whose forecast fits
+its running jobs, the next job and a margin before every reset. A skipped account is not held, a
+retry after a dropped device is checked the same way, and a job that fits no account stays queued
+while the next one is tried
+(`test_the_forecast_overrides_the_burn_rate_leader_until_capacity_frees`,
+`test_a_job_no_account_can_fit_stays_queued_while_a_smaller_one_runs`).
 
 The dispatcher reads from the ticket's jobs every harness that started writing it, a stopped cloud
 run included. No writer's model family reviews it: routing picks another reviewer even when a `go`
