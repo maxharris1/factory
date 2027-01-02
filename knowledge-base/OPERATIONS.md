@@ -437,8 +437,11 @@ cover account recovery, fallback and adoption after restart.
 The worker also applies the device claim's usage forecast. If no usable member
 has room for the job, the job stays queued with its attempt unchanged and its
 wait note names the forecast. It never moves to another account or runner for
-that, and nothing is backed off. A later lane of a run already going waits in
-place. Each accepted pooled lane counts as a running job on its account. Only
+that, and nothing is backed off. A later lane of a run already going gives its
+runner slot back while it waits and takes one again before it launches. Each
+accepted pooled lane counts as a running job on its account. The launch receipts
+on the worker and bot hosts record that account, so a lane adopted after a restart
+counts before the next lane picks. Only
 environments written as an account list are paced: a bare path or `ccpool_...`
 ID names no account ([forecast tests](../tests/test_headroom_placement.py)).
 

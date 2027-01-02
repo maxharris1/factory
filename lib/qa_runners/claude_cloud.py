@@ -100,6 +100,7 @@ from lib.qa_runners._claude_cloud_exec import (
     repository_binding_tag,
 )
 from lib.qa_runners.pool import (
+    ACCOUNT_ID,
     AccountPlan,
     AccountPool,
     AccountStateReader,
@@ -1085,15 +1086,17 @@ def _first_account(reply: Mapping[str, object], account_count: int) -> bool:
     return reply.get("first_account", account_count == 1) is True
 
 
-def _served_account(
-    reply: Mapping[str, object], pool: Sequence[AccountTarget[_Account]], order: Sequence[AccountTarget[_Account]]
-) -> str | None:
+def _recorded_account(record: Mapping[str, object]) -> str | None:
+    account = record.get("account")
+    return account if isinstance(account, str) and ACCOUNT_ID.fullmatch(account) else None
+
+
+def _served_account(reply: Mapping[str, object], pool: Sequence[AccountTarget[_Account]]) -> str | None:
+    if (account := _recorded_account(reply)) is not None:
+        return account
+    # A receipt from before accounts were recorded names only its config directory.
     in_dir = [member.account for member in pool if member.target.config_dir == reply.get("config_dir")]
-    if len(in_dir) == 1:
-        return in_dir[0]
-    if pool and order and reply.get("adopted") is not True and _first_account(reply, len(order)):
-        return order[0].account
-    return None
+    return in_dir[0] if len(in_dir) == 1 else None
 
 
 def _missing_base(prefix: str, stdout: str, stderr: str, base_ref: str) -> LaunchFailed | None:
@@ -1651,7 +1654,10 @@ class ClaudeCloudRunner:
                         _write_json_atomic(session_marker, _without_pool_member(session))
                         _write_json_atomic(self._lane_marker(lane_id), _without_pool_member(saved))
                         member = None
-                return Launched(agent_id=agent_id, url=url, served_by=member if observing else None, adopted=True)
+                return Launched(
+                    agent_id=agent_id, url=url, served_by=member if observing else None, adopted=True,
+                    served_account=_recorded_account(saved),
+                )
         sessions_dir = self._sessions_dir()
         if sessions_dir.is_dir():
             for marker in sorted(sessions_dir.glob("*.json")):
@@ -1663,7 +1669,10 @@ class ClaudeCloudRunner:
                 if isinstance(agent_id, str) and isinstance(url, str) and agent_id and url:
                     if not observing:
                         record = _without_pool_member(record)
-                    adopted = Launched(agent_id=agent_id, url=url, served_by=_pool_member(record), adopted=True)
+                    adopted = Launched(
+                        agent_id=agent_id, url=url, served_by=_pool_member(record), adopted=True,
+                        served_account=_recorded_account(record),
+                    )
                     _write_json_atomic(self._lane_marker(lane_id), _lane_record(record))
                     return adopted
         return None
@@ -1691,6 +1700,8 @@ class ClaudeCloudRunner:
             record["host"] = host
         if launched.served_by is not None:
             record["pool_member"] = launched.served_by
+        if launched.served_account is not None:
+            record["account"] = launched.served_account
         _write_json_atomic(self._session_marker(launched.agent_id), record)
         _write_json_atomic(self._lane_marker(lane.lane_id), _lane_record(record))
 
@@ -1937,7 +1948,8 @@ class ClaudeCloudRunner:
                     commits=lane.commits,
                     accounts=tuple(
                         LaunchAccount(
-                            target.target.config_dir, target.target.cli_environment, labels.get(target.account)
+                            target.target.config_dir, target.target.cli_environment, labels.get(target.account),
+                            target.account if pool else None,
                         )
                         for target in plan.order
                     ),
@@ -1966,7 +1978,7 @@ class ClaudeCloudRunner:
             started,
             pool_member=member if member in labels.values() else None,
             adopted=adopted,
-            account=_served_account(reply, pool, plan.order),
+            account=_served_account(reply, pool),
         )
 
     def status(self, agent_id: str) -> AgentStatus:

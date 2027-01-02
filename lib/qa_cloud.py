@@ -200,6 +200,8 @@ class _Refusal(NamedTuple):
 
 
 _FORECAST_REFUSAL = _Refusal("paused", RequeueGate(scope="account", until=None))
+# The reason on a launching lane that gave its runner slot back until the usage forecast has room.
+FORECAST_WAIT = "forecast-wait"
 
 PoolWait = Literal["signed-out", "forecast-full"]
 _POOL_WAITS: Mapping[PoolWait, str] = {
@@ -2654,8 +2656,9 @@ class QaWorker:
             self._cancel(job, detail)
             return
         plan = self._plan(job)
-        for row in self._lanes(detail.run_id):
-            if row.state == "launching" and self._launch(job, plan, row) == "requeued":
+        # An adopted lane must be charged before another lane picks an account.
+        for row in sorted(self._lanes(detail.run_id), key=lambda row: row.launch_called_at is None):
+            if row.state == "launching" and self._launch(job, plan, row, waiting) == "requeued":
                 return
         self._grant(job, plan, waiting)
         pending: list[tuple[LaneRow, _Close | None]] = []
@@ -2690,7 +2693,16 @@ class QaWorker:
             return
         self._finish(job, plan, rows)
 
-    def _launch(self, job: Job, plan: RunPlan, row: LaneRow) -> Literal["launched", "gap", "requeued", "deferred"]:
+    def _await_forecast(self, row: LaneRow) -> None:
+        with self.queue.connect() as connection:
+            connection.execute(
+                "UPDATE qa_lanes SET reason = ?, launch_called_at = NULL WHERE lane_id = ? AND state = 'launching'",
+                (FORECAST_WAIT, row.lane_id),
+            )
+
+    def _launch(
+        self, job: Job, plan: RunPlan, row: LaneRow, waiting: Counter[str],
+    ) -> Literal["launched", "gap", "requeued", "deferred"]:
         if plan.lane_drift:
             reason = LANE_DRIFT if row.launch_called_at is None else f"launch-unresolved:{LANE_DRIFT}"
             self._close(row, "gap", reason)
@@ -2713,16 +2725,26 @@ class QaWorker:
             full = ForecastFull("every QA account's usage forecast is full")
             self._requeue(job, plan, runner, full, [], refusals={runner: _FORECAST_REFUSAL})
             return "requeued"
-        if pool == "forecast-full" or (first and pool == "signed-out"):
+        if pool == "forecast-full":
+            self._await_forecast(row)
+            return "deferred"
+        if first and pool == "signed-out":
             return "deferred"
         with self.queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if row.reason == FORECAST_WAIT and (
+                self.max_cloud_lanes - _open_count(connection, runner) <= waiting[runner]
+            ):
+                return "deferred"
             # Checked before launch intent is stored, so an interrupted check never looks like a submitted lane.
             prior = None if recovered else _unresolved_prior_launch(connection, job, plan.detail, self.queue.now())
             if not recovered and prior is None:
-                row = replace(row, launch_called_at=self.queue.now())
+                row = replace(row, launch_called_at=self.queue.now(), reason=None)
                 connection.execute(
-                    "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
+                    "UPDATE qa_lanes SET launch_called_at = ?, reason = NULL WHERE lane_id = ?",
+                    (row.launch_called_at, row.lane_id),
                 )
+            connection.commit()
         if prior is not None:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner} (prior on {prior})")
             self._close(row, "gap", UNRESOLVED_PRIOR)
@@ -2817,10 +2839,7 @@ class QaWorker:
             except ForecastFull as exc:
                 self._withdraw_build(row)
                 if not first:
-                    with self.queue.connect() as connection:
-                        connection.execute(
-                            "UPDATE qa_lanes SET launch_called_at = NULL WHERE lane_id = ?", (row.lane_id,)
-                        )
+                    self._await_forecast(row)
                     return "deferred"
                 self._requeue(
                     job, plan, runner, exc, limited, refusals={**launch_refusals, runner: _FORECAST_REFUSAL},
@@ -5988,7 +6007,10 @@ class QaWorker:
             return [
                 job_from_row(row, connection)
                 for row in connection.execute(
-                    f"SELECT * FROM jobs WHERE {_ACTIVE_QA_JOB} ORDER BY created_at, id", (QA_RECIPIENT,)
+                    f"SELECT * FROM jobs WHERE {_ACTIVE_QA_JOB} ORDER BY NOT EXISTS ("
+                    "SELECT 1 FROM qa_lanes WHERE job_id = jobs.id AND state = 'launching'"
+                    " AND launch_called_at IS NOT NULL), created_at, id",
+                    (QA_RECIPIENT,),
                 )
             ]
 
@@ -6798,7 +6820,8 @@ def _upload_links(links: LaneLinks) -> list[UploadLink]:
 
 def _open_count(connection: sqlite3.Connection, runner: str) -> int:
     return connection.execute(
-        "SELECT COUNT(*) FROM qa_lanes WHERE runner = ? AND state IN ('launching', 'running')", (runner,)
+        "SELECT COUNT(*) FROM qa_lanes WHERE runner = ? AND state IN ('launching', 'running') AND reason IS NOT ?",
+        (runner, FORECAST_WAIT),
     ).fetchone()[0]
 
 
