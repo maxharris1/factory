@@ -20,7 +20,9 @@ UNREAD_HEADROOM less the seven_day commitment, spread over 7 days.
 `forecast` separately estimates whether the live runs and one more job fit
 before each reset, allowing for cost spread. A job only the forecast keeps
 from a free pair stays queued, and each claim that reaches it restarts its
-queue wait, so it does not time out (#8184). A job of a project pinned
+queue wait, so it does not time out (#8184). Each job a claim weighs gets a
+`placement_decisions` row with every candidate account's score, forecast and
+reason, whether it was placed or waits (#8186). A job of a project pinned
 to devices (orch.yml projects[].devices, #1172) takes only a listed device;
 with none free it stays queued and the next job in claim order is tried.
 A job whose detail names `required_capabilities` (#7728) takes only a pair with
@@ -114,6 +116,7 @@ from lib.machines_yml import (
 from lib.queue import (
     PLACEMENTS_TABLE,
     SLOTS_TABLE,
+    Candidate,
     Job,
     Proof,
     QueueError,
@@ -136,6 +139,11 @@ BACKOFF_TABLE = "device_backoff"
 MEMORY_HOLDS_TABLE = "device_memory_holds"
 ORPHANS_TABLE = "device_orphans"
 QA_SLOTS_TABLE = "qa_device_slots"
+DECISIONS_TABLE = "placement_decisions"
+DECISION_RETENTION_SECONDS = 7 * 24 * 3600
+DECISION_ROWS_MAX = 20_000
+# Waiters claim every second under the one write lock, and each write syncs the disk.
+DECISION_REFRESH_SECONDS = 30
 BALANCE_WINDOW_SECONDS = 6 * 3600
 SKEW_THRESHOLD = 0.20
 SKEW_MIN_PLACEMENTS = 4
@@ -525,25 +533,21 @@ def choose_pair(
     used: Mapping[str, int],
     blocked: Blocked,
     loads: AccountLoads,
-    avoid: Collection[str] = frozenset(),
-    allowed: Collection[str] | None = None,
-    qualified: set[tuple[str, str]] | None = None,
-    costs: Callable[[str], Mapping[str, usage_readings.Cost]] | None = None,
-    now: float = 0.0,
 ) -> tuple[str, Device] | None:
-    """The account to run the next job and its best free device, or None (#1315).
+    """The top-ranked account and its best free device whatever the forecast says, or None (#1315)."""
+    best = offered(config, harness, used, blocked, loads)
+    return next(((account, best[account][1]) for account in _ranked(best, best, loads)), None)
 
-    The avoid flag leads, so a device in `avoid` is used only when no other
-    pair exists (#218). With `costs`, the next job's cost per window on an
-    account, only an account whose `forecast` at `now` is admissible is taken.
-    """
-    best = offered(config, harness, used, blocked, loads, avoid, allowed, qualified)
 
+def _ranked(
+    accounts: Collection[str],
+    best: Mapping[str, tuple[tuple[bool, Fraction, bool, int], Device]],
+    loads: AccountLoads,
+) -> list[str]:
     def order(account: str) -> tuple:
-        rank, _ = best[account]
-        avoided = rank[0]
+        rank = best[account][0] if account in best else ()
         return (
-            avoided,
+            bool(rank and rank[0]),
             -loads.score_of(account),
             loads.running.get(account, 0),
             loads.recent_placements.get(account, 0),
@@ -552,10 +556,151 @@ def choose_pair(
             account,
         )
 
-    for account in sorted(best, key=order):
-        if costs is None or forecast(loads, account, costs(account), now).admissible:
-            return account, best[account][1]
-    return None
+    return sorted(accounts, key=order)
+
+
+@dataclass(frozen=True)
+class Considered:
+    account: str
+    score: float
+    device: str | None
+    reason: str
+    forecast: Forecast
+    costs: Mapping[str, usage_readings.Cost]
+
+    def record(self, rank: int) -> dict[str, object]:
+        return {
+            "account": self.account,
+            "rank": rank,
+            "score": self.score,
+            "device": self.device,
+            "reason": self.reason,
+            "admitted": self.reason in ("chosen", "admitted-ranked-below"),
+            "binding_window": self.forecast.binding_window,
+            "room": self.forecast.room,
+            "windows": {
+                name: {
+                    key: round(value, 6)
+                    for key, value in vars(window).items()
+                    if key not in ("window", "admissible")
+                }
+                for name, window in self.forecast.windows.items()
+            },
+            "cost": {
+                name: {
+                    "p75": round(cost.value, 6),
+                    "p90": round(cost.p90, 6),
+                    "seconds_p75": round(cost.seconds_p75, 6),
+                    "samples": cost.samples,
+                    "bucket": cost.bucket,
+                }
+                for name, cost in self.costs.items()
+            },
+        }
+
+
+@dataclass(frozen=True)
+class Decision:
+    pair: tuple[str, Device] | None
+    candidates: tuple[Considered, ...]
+
+    @property
+    def forecast_blocked(self) -> bool:
+        return self.pair is None and any(item.reason == "forecast-full" for item in self.candidates)
+
+
+def decide(
+    config: MachinesConfig,
+    harness: str,
+    used: Mapping[str, int],
+    blocked: Blocked,
+    loads: AccountLoads,
+    *,
+    costs: Callable[[str], Mapping[str, usage_readings.Cost]],
+    now: float,
+    avoid: Collection[str] = frozenset(),
+    allowed: Collection[str] | None = None,
+    qualified: set[tuple[str, str]] | None = None,
+) -> Decision:
+    """The best pair whose `forecast` admits the job, and why each account was taken or skipped.
+
+    The avoid flag leads, so a device in `avoid` is used only when no other
+    pair exists (#218). `costs` gives the job's cost per window on an account.
+    """
+    best = offered(config, harness, used, blocked, loads, avoid, allowed, qualified)
+    signed_in = {
+        account
+        for device in config.devices
+        if device.takes_new(harness)
+        for account in loads.signed_in_on(config, device.name, harness)
+    }
+    pair: tuple[str, Device] | None = None
+    candidates = []
+    for account in _ranked(best, best, loads) + _ranked(config.serving(harness) - best.keys(), best, loads):
+        account_costs = costs(account)
+        predicted = forecast(loads, account, account_costs, now)
+        device = best[account][1] if account in best else None
+        if device is not None:
+            if not predicted.admissible:
+                reason = "forecast-full"
+            elif pair is None:
+                pair, reason = (account, device), "chosen"
+            else:
+                reason = "admitted-ranked-below"
+        elif account in loads.held:
+            reason = "held"
+        elif account in loads.closed:
+            reason = "closed"
+        elif account not in signed_in:
+            reason = "signed-out"
+        else:
+            reason = "no-free-pair"
+        candidates.append(
+            Considered(
+                account, loads.score_of(account), None if device is None else device.name,
+                reason, predicted, account_costs,
+            )
+        )
+    return Decision(pair, tuple(candidates))
+
+
+def record_decision(
+    connection: sqlite3.Connection, job: Candidate, harness: str, decision: Decision, now: float
+) -> None:
+    reasons = ",".join(sorted(f"{item.account}:{item.reason}" for item in decision.candidates))
+    candidates = json.dumps([item.record(rank) for rank, item in enumerate(decision.candidates, 1)])
+    if decision.pair is None:
+        newest = connection.execute(
+            f"SELECT id, outcome, reasons FROM {DECISIONS_TABLE} WHERE job_id = ? ORDER BY id DESC LIMIT 1",
+            (job.id,),
+        ).fetchone()
+        if newest is not None and (newest["outcome"], newest["reasons"]) == ("waiting", reasons):
+            connection.execute(
+                f"UPDATE {DECISIONS_TABLE} SET seen_at = ?, repeats = repeats + 1, candidates = ?"
+                " WHERE id = ? AND seen_at <= ?",
+                (now, candidates, newest["id"], now - DECISION_REFRESH_SECONDS),
+            )
+            return
+    account, device = (None, None) if decision.pair is None else (decision.pair[0], decision.pair[1].name)
+    connection.execute(
+        f"""
+        INSERT INTO {DECISIONS_TABLE} (
+            decided_at, seen_at, repeats, job_id, harness, action, project,
+            outcome, chosen_account, chosen_device, reasons, candidates
+        )
+        VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            now, now, job.id, harness, job.action, job.repo,
+            "waiting" if decision.pair is None else "placed", account, device, reasons, candidates,
+        ),
+    )
+    connection.execute(f"DELETE FROM {DECISIONS_TABLE} WHERE seen_at < ?", (now - DECISION_RETENTION_SECONDS,))
+    connection.execute(
+        f"DELETE FROM {DECISIONS_TABLE} WHERE id <="
+        f" (SELECT id FROM {DECISIONS_TABLE} ORDER BY id DESC LIMIT 1 OFFSET ?)",
+        (DECISION_ROWS_MAX,),
+    )
 
 
 def harness_placeable(
@@ -698,6 +843,31 @@ class DevicePool:
             connection.execute(
                 f"CREATE INDEX IF NOT EXISTS {PLACEMENTS_TABLE}_window ON {PLACEMENTS_TABLE} (placed_at)"
             )
+            connection.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {DECISIONS_TABLE} (
+                    id INTEGER PRIMARY KEY,
+                    decided_at REAL NOT NULL,
+                    seen_at REAL NOT NULL,
+                    repeats INTEGER NOT NULL,
+                    job_id TEXT NOT NULL,
+                    harness TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    chosen_account TEXT,
+                    chosen_device TEXT,
+                    reasons TEXT NOT NULL,
+                    candidates TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                f"CREATE INDEX IF NOT EXISTS {DECISIONS_TABLE}_job ON {DECISIONS_TABLE} (job_id, id)"
+            )
+            connection.execute(
+                f"CREATE INDEX IF NOT EXISTS {DECISIONS_TABLE}_seen ON {DECISIONS_TABLE} (seen_at)"
+            )
             if "placed_account" not in _columns(connection, "jobs"):
                 connection.execute("ALTER TABLE jobs ADD COLUMN placed_account TEXT")
                 epoch.register(connection)
@@ -723,13 +893,12 @@ class DevicePool:
             tables = {
                 str(row[0])
                 for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
-                    (HEALTH_TABLE, PLACEMENTS_TABLE),
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?)",
+                    (HEALTH_TABLE, PLACEMENTS_TABLE, DECISIONS_TABLE),
                 )
             }
         return (
-            HEALTH_TABLE not in tables
-            or PLACEMENTS_TABLE not in tables
+            not {HEALTH_TABLE, PLACEMENTS_TABLE, DECISIONS_TABLE} <= tables
             or "placed_account" not in jobs
             or not {name for name, _ in _SLOT_COLUMNS} <= columns
         )
@@ -841,9 +1010,6 @@ class DevicePool:
             requirements = proof_placement.claim_requirements(connection)
             proof_placement.prune_capability_holds(connection)
             capabilities = proof_placement.queued_capabilities(connection)
-            if not requirements and not capabilities and choose_pair(config, harness, used, blocked, loads) is None:
-                connection.commit()
-                return None
             qualifications = {}
 
             @functools.cache
@@ -908,28 +1074,25 @@ class DevicePool:
                         continue
                     proof_placement.clear_hold(connection, candidate, proof_placement.CAPABILITY_UNQUALIFIED)
                 job_costs = functools.partial(estimates, action=candidate.action, project=candidate.repo)
-                pair = choose_pair(
-                    config, harness, used, blocked, loads,
-                    allowed=allowed, qualified=qualified, costs=job_costs, now=now,
+                place = functools.partial(
+                    decide, config, harness, used, blocked, loads,
+                    costs=job_costs, now=now, allowed=allowed, qualified=qualified,
                 )
-                if pair is not None:
+                decision = place()
+                if decision.pair is not None:
                     break
-                only_forecast_blocks = choose_pair(
-                    config, harness, used, blocked, loads, allowed=allowed, qualified=qualified
-                ) is not None
-                if qualified or only_forecast_blocks:
+                record_decision(connection, candidate, harness, decision, now)
+                if qualified or decision.forecast_blocked:
                     proof_placement.hold(connection, candidate, None, now)
             else:
                 connection.commit()
                 return None
             dropped = _lost_on(connection, candidate.id)
-            if dropped == pair[1].name:
-                pair = choose_pair(
-                    config, harness, used, blocked, loads,
-                    avoid={dropped}, allowed=allowed, qualified=qualified, costs=job_costs, now=now,
-                )
-                assert pair is not None
-            account, device = pair
+            if dropped == decision.pair[1].name:
+                decision = place(avoid={dropped})
+                assert decision.pair is not None
+            record_decision(connection, candidate, harness, decision, now)
+            account, device = decision.pair
             changed = connection.execute(
                 """
                 UPDATE jobs
