@@ -6,7 +6,7 @@ import fcntl
 import os
 import signal
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -25,6 +25,7 @@ from lib.machines_yml import orch_host
 from lib.orch_yml import OrchConfig, Project
 from lib.poll.errors import FactoryVersionError
 from lib.poll_source import LivePollSource
+from lib.qa_runners import AccountState
 from lib.qa_runners import claude_cloud as _claude_cloud  # noqa: F401
 from lib.qa_runners import cursor_cloud as _cursor_cloud  # noqa: F401
 from lib.qa_cloud import db_account_reader, latest_machines
@@ -140,7 +141,12 @@ def _storage_lookup(
 def _load_runners(queue: SQLiteJobQueue) -> dict[str, qa_runners.Runner]:
     machines = _machines_config(None, required=False)
     machines_now = latest_machines(_machines_path(None), machines)
-    accounts = db_account_reader(queue, machines_now)
+    read = db_account_reader(queue, machines_now)
+
+    def accounts(names: Sequence[str], project: str | None = None) -> Mapping[str, AccountState]:
+        # A forecast refusal is a UsageLimit, which would back this runner off for every repo.
+        return read(names)
+
     return {
         name: qa_runners.create_for_host(name, machines, accounts)
         for name in cloud_dev.CLOUD_DEV_RUNNERS

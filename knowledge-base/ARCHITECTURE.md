@@ -848,6 +848,8 @@ retry after a dropped device is checked the same way, and a job that fits no acc
 while the next one is tried
 (`test_the_forecast_overrides_the_burn_rate_leader_until_capacity_frees`,
 `test_a_job_no_account_can_fit_stays_queued_while_a_smaller_one_runs`).
+Claude Cloud QA picks its pooled account by the same forecast, and each accepted lane is a
+`usage_jobs` run keyed by its lane (`test_qa_pool_uses_the_same_forecast_as_device_placement`).
 
 The dispatcher reads from the ticket's jobs every harness that started writing it, a stopped cloud
 run included. No writer's model family reviews it: routing picks another reviewer even when a `go`

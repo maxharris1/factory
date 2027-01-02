@@ -10,7 +10,8 @@ issue #780 (recorded in PR #1664):
   ORCH_QA_CLAUDE_ENVIRONMENTS to either a `ccpool_...` ID or a dedicated
   per-environment CLAUDE_CONFIG_DIR pre-configured with `/remote-env`, or to a
   list of such targets, one per Claude account. A list launches on the account
-  with the most headroom and falls back to the next on UsageLimit. Unmapped
+  with the most headroom among those whose usage forecast fits the job, and
+  falls back to the next on UsageLimit. Unmapped
   non-`ccpool_` names fail closed with LaunchFailed.
 - Pre-accepted folder trust for the checkout path is a one-time host step; an
   interactive trust prompt fails fast with LaunchFailed and is never accepted
@@ -935,6 +936,7 @@ class _Started:
     config_dir: str
     pool_member: str | None = None
     adopted: bool = False
+    account: str | None = None
 
 
 def _started(
@@ -1081,6 +1083,17 @@ def _helper_refused(label: str, reply: Mapping[str, object]) -> Exception:
 def _first_account(reply: Mapping[str, object], account_count: int) -> bool:
     # A legacy pooled reply cannot rule out an earlier usage limit.
     return reply.get("first_account", account_count == 1) is True
+
+
+def _served_account(
+    reply: Mapping[str, object], pool: Sequence[AccountTarget[_Account]], order: Sequence[AccountTarget[_Account]]
+) -> str | None:
+    in_dir = [member.account for member in pool if member.target.config_dir == reply.get("config_dir")]
+    if len(in_dir) == 1:
+        return in_dir[0]
+    if pool and order and reply.get("adopted") is not True and _first_account(reply, len(order)):
+        return order[0].account
+    return None
 
 
 def _missing_base(prefix: str, stdout: str, stderr: str, base_ref: str) -> LaunchFailed | None:
@@ -1730,7 +1743,9 @@ class ClaudeCloudRunner:
                         if not _may_have_submitted(exc):
                             dispatched.unlink(missing_ok=True)
                         raise
-            launched = replace(started.launched, served_by=started.pool_member, adopted=started.adopted)
+            launched = replace(
+                started.launched, served_by=started.pool_member, adopted=started.adopted, served_account=started.account
+            )
             with keeping_uncertain(True):
                 self._persist_markers(
                     lane,
@@ -1883,8 +1898,8 @@ class ClaudeCloudRunner:
                 attempted_members.append(member)
                 return member.account, attempt(member.target)
 
-            account, started = AccountPool(accounts, self._account_states).launch(attempt_member)
-            return replace(started, pool_member=labels.get(account))
+            account, started = AccountPool(accounts, self._account_states, lane.repo).launch(attempt_member)
+            return replace(started, pool_member=labels.get(account), account=account)
 
     def _remote_launch(
         self,
@@ -1898,10 +1913,15 @@ class ClaudeCloudRunner:
         sent_before: bool,
     ) -> _Started:
         if isinstance(accounts, _Account):
+            pool: tuple[AccountTarget[_Account], ...] = ()
             plan = AccountPlan((AccountTarget(lane.lane_id, accounts),), limited=False)
         else:
+            pool = accounts
             with keeping_uncertain(sent_before):
-                plan = AccountPool(accounts, self._account_states).plan()
+                plan = AccountPool(accounts, self._account_states, lane.repo).plan()
+            # A lane sent before may hold a receipt only the helper can adopt.
+            if plan.paced and not plan.order and not sent_before:
+                raise plan.exhausted(None)
             attempted_members.extend(plan.order)
         launch_timeout = self.config.launch_timeout_seconds
         try:
@@ -1942,7 +1962,12 @@ class ClaudeCloudRunner:
                 first_account=_first_account(reply, len(plan.order)), helper_reply=reply,
             )
         member = reply.get("member")
-        return replace(started, pool_member=member if member in labels.values() else None, adopted=adopted)
+        return replace(
+            started,
+            pool_member=member if member in labels.values() else None,
+            adopted=adopted,
+            account=_served_account(reply, pool, plan.order),
+        )
 
     def status(self, agent_id: str) -> AgentStatus:
         """Return the locally recorded session state.

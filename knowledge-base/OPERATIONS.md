@@ -434,6 +434,14 @@ wait for the next poll. A worker recovering an existing launch still consults
 the runner for its receipt. [Queue tests](../tests/test_qa_claude_pool_wait.py)
 cover account recovery, fallback and adoption after restart.
 
+The worker also applies the device claim's usage forecast. If no usable member
+has room for the job, the job stays queued with its attempt unchanged and its
+wait note names the forecast. It never moves to another account or runner for
+that, and nothing is backed off. A later lane of a run already going waits in
+place. Each accepted pooled lane counts as a running job on its account. Only
+environments written as an account list are paced: a bare path or `ccpool_...`
+ID names no account ([forecast tests](../tests/test_headroom_placement.py)).
+
 ## Grok CLI checkout inspection
 
 On Linux, Grok 2.0.25 can print a required `<ID>` with no description in
@@ -776,9 +784,9 @@ paths, account IDs and `qa-cloud.env` values private on the host:
      `/remote-env` directory and no `--environment` flag.
    - A pooled account list uses [`AccountPool`](../lib/qa_runners/pool.py) with
      [`read_account_states`](../lib/qa_cloud.py) (`signed_in and not paused and
-     not limited`), ranking eligible accounts by headroom score, active lanes,
-     recent placements, last placement time and list order, failing over to the
-     next account on `UsageLimit`. Ambient Claude API/OAuth env vars are dropped
+     not limited`) and its usage forecast, ranking the accounts that fit by
+     headroom score, active lanes, recent placements, last placement time and
+     list order, failing over to the next account on `UsageLimit`. Ambient Claude API/OAuth env vars are dropped
      and Factory never reads files inside `CLAUDE_CONFIG_DIR`.
 
 ### Attended workspace trust and stop-on-ambiguity boundary

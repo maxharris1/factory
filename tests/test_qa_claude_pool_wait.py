@@ -16,7 +16,7 @@ def _held(lab, monkeypatch):
     lab.worker.pool_machines = lambda: None
     states = {"a": AccountState(signed_in=False), "b": AccountState(paused=True)}
 
-    def current(connection, machines, accounts, now):
+    def current(connection, machines, accounts, now, project=None):
         assert set(accounts) == set(states)
         return states.copy()
 

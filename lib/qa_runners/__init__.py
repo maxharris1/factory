@@ -41,6 +41,7 @@ class Launched:
     served_by: str | None = field(default=None, compare=False)
     # True when the runner returned a session an earlier launch call started, False on a fresh send.
     adopted: bool | None = field(default=None, compare=False)
+    served_account: str | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,10 @@ def keeping_uncertain(may_have_sent: bool) -> Iterator[None]:
 
 class UsageLimit(LaunchError):
     pass
+
+
+class ForecastFull(UsageLimit):
+    """No pooled account's usage forecast fits the job. Raised before anything is submitted."""
 
 
 class LaunchFailed(LaunchError):
