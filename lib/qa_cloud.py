@@ -47,6 +47,7 @@ from lib import (
     qa_exploration,
     qa_lane_investigation,
     telemetry,
+    usage_readings,
 )
 from lib.browser_stream import FrameStore
 from lib.brief.qa import (
@@ -81,8 +82,8 @@ from lib.qa_lane_progress import (
 )
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
-    AccountState, AccountStateReader, ActivityEntry, Lane, Launched, LaunchFailed, Runner, RunnerOutage, UsageLimit,
-    keeping_uncertain, pools, submission_uncertain,
+    AccountState, AccountStateReader, ActivityEntry, ForecastFull, Lane, Launched, LaunchFailed, Runner,
+    RunnerOutage, UsageLimit, keeping_uncertain, pools, submission_uncertain,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import (
@@ -196,6 +197,17 @@ class RequeueGate(TypedDict):
 class _Refusal(NamedTuple):
     reason: MoveReason
     gate: RequeueGate | None = None
+
+
+_FORECAST_REFUSAL = _Refusal("paused", RequeueGate(scope="account", until=None))
+# The reason on a launching lane that gave its runner slot back until the usage forecast has room.
+FORECAST_WAIT = "forecast-wait"
+
+PoolWait = Literal["signed-out", "forecast-full"]
+_POOL_WAITS: Mapping[PoolWait, str] = {
+    "signed-out": "claude: no signed-in unpaused QA account",
+    "forecast-full": "claude: every QA account's usage forecast is full until its reset",
+}
 
 
 @dataclass(frozen=True)
@@ -1745,8 +1757,37 @@ def placement_machines(connection: sqlite3.Connection, machines: MachinesConfig 
     return live.placement_config(machines) if live is not None and machines is not None else machines
 
 
+def _qa_costs(connection: sqlite3.Connection, account: str, repo: str, now: float) -> dict[str, usage_readings.Cost]:
+    return {
+        window: usage_readings.estimate(
+            connection, account=account, harness="claude", action="qa", project=repo, window=window, now=now
+        )
+        for window in usage_readings.WINDOWS
+    }
+
+
+def _commit_usage(connection: sqlite3.Connection, lane_id: str, account: str, repo: str, now: float) -> None:
+    costs = _qa_costs(connection, account, repo, now)
+    usage_readings.record_job_start(
+        connection,
+        job_id=lane_id,
+        kind="qa",
+        account=account,
+        harness="claude",
+        action="qa",
+        project=repo,
+        started_at=now,
+        estimate={window: cost.value for window, cost in costs.items()},
+        expected_seconds=usage_readings.expected_seconds(costs),
+    )
+
+
 def read_account_states(
-    connection: sqlite3.Connection, machines: MachinesConfig | None, accounts: Sequence[str], now: float
+    connection: sqlite3.Connection,
+    machines: MachinesConfig | None,
+    accounts: Sequence[str],
+    now: float,
+    project: str | None = None,
 ) -> dict[str, AccountState]:
     config = placement_machines(connection, machines)
     loads = device_pool.account_loads(connection, config, now)
@@ -1767,14 +1808,16 @@ def read_account_states(
             running=loads.running.get(account, 0),
             recent_placements=loads.recent_placements.get(account, 0),
             last_placed_at=loads.last_placed_at.get(account, (0.0, 0)),
+            admissible=project is None
+            or device_pool.forecast(loads, account, _qa_costs(connection, account, project, now), now).admissible,
         )
     return states
 
 
 def db_account_reader(queue: SQLiteJobQueue, machines: MachinesSource) -> AccountStateReader:
-    def read(accounts: Sequence[str]) -> dict[str, AccountState]:
+    def read(accounts: Sequence[str], project: str | None = None) -> dict[str, AccountState]:
         with queue.connect() as connection:
-            return read_account_states(connection, machines(), accounts, queue.now())
+            return read_account_states(connection, machines(), accounts, queue.now(), project)
 
     return read
 
@@ -1881,6 +1924,13 @@ def _mixed_target(
     if assignment is None or runner != assignment.selected:
         return None
     return assignment.mixed_lane
+
+
+def _environment(qa: QaConfig, runner: str, assignment: Assignment | None) -> str | None:
+    mixed = _mixed_target(assignment, runner)
+    if mixed is not None:
+        return mixed[0]
+    return next((item.environment for item in qa.runners if item.name == runner), None)
 
 
 @dataclass
@@ -2155,6 +2205,7 @@ class QaWorker:
         if not self.runners or self.storage is None or self.head is None:
             return
         waiting: Counter[str] = Counter()
+        self._charge_running_lanes()
         try:
             waiting = self._claim()
         except Exception as exc:
@@ -2328,6 +2379,35 @@ class QaWorker:
             self.log(f"qa claim paused for {repo}: {root} {reason}")
         return True
 
+    def _charge_running_lanes(self) -> None:
+        """Charge lanes an older worker accepted without a usage row, before anything picks an account."""
+        served = getattr(self.runners.get(CLAUDE_CLOUD_RUNNER), "served_account", None)
+        if not callable(served):
+            return
+        with self.queue.connect() as connection:
+            usage_readings.ensure_history_tables(connection)
+            rows = [
+                LaneRow.of(row)
+                for row in connection.execute(
+                    "SELECT * FROM qa_lanes WHERE runner = ? AND state = 'running' AND agent_id IS NOT NULL"
+                    f" AND lane_id NOT IN (SELECT job_id FROM {usage_readings.JOBS_TABLE} WHERE kind = 'qa')",
+                    (CLAUDE_CLOUD_RUNNER,),
+                )
+            ]
+        jobs = {job.id: job for job in self._active_jobs()} if rows else {}
+        for row in rows:
+            if (job := jobs.get(row.job_id)) is None:
+                continue
+            try:
+                plan = self._plan(job)
+                environment = _environment(plan.qa, row.runner, plan.detail.assignment)
+                account = served(row.lane_id, row.agent_id, environment)
+                if account is not None:
+                    with self.queue.connect() as connection:
+                        _commit_usage(connection, row.lane_id, account, job.request.repo, row.started_at)
+            except Exception as exc:
+                self.log(f"qa usage {row.lane_id}: {type(exc).__name__}")
+
     def _claim(self) -> Counter[str]:
         now = self.queue.now()
         waiting: Counter[str] = Counter()
@@ -2387,8 +2467,9 @@ class QaWorker:
                 continue
             with self.queue.connect() as connection:
                 reason = self._yields(connection, job.id, runner, plan.qa, now)
-                if reason is None and plan.slices and self._pool_unavailable(connection, runner, plan.qa, now):
-                    reason = "claude: no signed-in unpaused QA account"
+                if reason is None and plan.slices:
+                    pool = self._pool_unavailable(connection, runner, plan.qa, now, repo)
+                    reason = None if pool is None else _POOL_WAITS[pool]
                 if reason is not None:
                     _restart_wait(connection, job.id, now)
                     if _note_yield(connection, job, reason, now):
@@ -2541,6 +2622,10 @@ class QaWorker:
                     chosen = candidate
                     break
                 reasons[candidate] = ineligible
+                if candidate == assignment.selected and ineligible == "paused" and self._pool_unavailable(
+                    connection, candidate, plan.qa, now, repo, assignment
+                ) == "forecast-full":
+                    break
             if chosen is None:
                 for candidate, reason in reasons.items():
                     if reason == "capacity":
@@ -2608,8 +2693,9 @@ class QaWorker:
             self._cancel(job, detail)
             return
         plan = self._plan(job)
-        for row in self._lanes(detail.run_id):
-            if row.state == "launching" and self._launch(job, plan, row) == "requeued":
+        # An adopted lane must be charged before another lane picks an account.
+        for row in sorted(self._lanes(detail.run_id), key=lambda row: row.launch_called_at is None):
+            if row.state == "launching" and self._launch(job, plan, row, waiting) == "requeued":
                 return
         self._grant(job, plan, waiting)
         pending: list[tuple[LaneRow, _Close | None]] = []
@@ -2644,7 +2730,16 @@ class QaWorker:
             return
         self._finish(job, plan, rows)
 
-    def _launch(self, job: Job, plan: RunPlan, row: LaneRow) -> Literal["launched", "gap", "requeued", "deferred"]:
+    def _await_forecast(self, row: LaneRow) -> None:
+        with self.queue.connect() as connection:
+            connection.execute(
+                "UPDATE qa_lanes SET reason = ?, launch_called_at = NULL WHERE lane_id = ? AND state = 'launching'",
+                (FORECAST_WAIT, row.lane_id),
+            )
+
+    def _launch(
+        self, job: Job, plan: RunPlan, row: LaneRow, waiting: Counter[str],
+    ) -> Literal["launched", "gap", "requeued", "deferred"]:
         if plan.lane_drift:
             reason = LANE_DRIFT if row.launch_called_at is None else f"launch-unresolved:{LANE_DRIFT}"
             self._close(row, "gap", reason)
@@ -2660,17 +2755,33 @@ class QaWorker:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
                 return "deferred"
             # A prior launch may already have a remote receipt. Always let its runner reconcile.
-            if first and not replayed and self._pool_unavailable(
-                connection, runner, plan.qa, self.queue.now(), plan.detail.assignment,
+            pool = None if replayed else self._pool_unavailable(
+                connection, runner, plan.qa, self.queue.now(), job.request.repo, plan.detail.assignment,
+            )
+        if first and pool == "forecast-full":
+            full = ForecastFull("every QA account's usage forecast is full")
+            self._requeue(job, plan, runner, full, [], refusals={runner: _FORECAST_REFUSAL})
+            return "requeued"
+        if pool == "forecast-full":
+            self._await_forecast(row)
+            return "deferred"
+        if first and pool == "signed-out":
+            return "deferred"
+        with self.queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if row.reason == FORECAST_WAIT and (
+                self.max_cloud_lanes - _open_count(connection, runner) <= waiting[runner]
             ):
                 return "deferred"
             # Checked before launch intent is stored, so an interrupted check never looks like a submitted lane.
             prior = None if recovered else _unresolved_prior_launch(connection, job, plan.detail, self.queue.now())
             if not recovered and prior is None:
-                row = replace(row, launch_called_at=self.queue.now())
+                row = replace(row, launch_called_at=self.queue.now(), reason=None)
                 connection.execute(
-                    "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
+                    "UPDATE qa_lanes SET launch_called_at = ?, reason = NULL WHERE lane_id = ?",
+                    (row.launch_called_at, row.lane_id),
                 )
+            connection.commit()
         if prior is not None:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: {UNRESOLVED_PRIOR} on {runner} (prior on {prior})")
             self._close(row, "gap", UNRESOLVED_PRIOR)
@@ -2762,6 +2873,16 @@ class QaWorker:
                     connection.execute("UPDATE qa_lanes SET launch_called_at = NULL WHERE lane_id = ?", (row.lane_id,))
                 self._close(replace(row, launch_called_at=None), "gap", BRIEF_REFUSED)
                 return "gap"
+            except ForecastFull as exc:
+                self._withdraw_build(row)
+                if not first:
+                    self._await_forecast(row)
+                    return "deferred"
+                self._requeue(
+                    job, plan, runner, exc, limited, refusals={**launch_refusals, runner: _FORECAST_REFUSAL},
+                    spent=frozenset(self.shares_usage_with[name] for name in limited),
+                )
+                return "requeued"
             except (RunnerOutage, UsageLimit) as exc:
                 error = _launch_error_name(exc)
                 unresolved = submission_uncertain(exc) and not self._is_trial(runner)
@@ -2842,6 +2963,8 @@ class QaWorker:
                     0 if self._streams_activity(runner) else None, row.lane_id,
                 ),
             ).rowcount
+            if updated == 1 and launched.served_account is not None:
+                _commit_usage(connection, row.lane_id, launched.served_account, job.request.repo, accepted_at)
             shortfall = _upload_window_shortfall(row, accepted_at) if updated == 1 else None
             if shortfall is not None:
                 record_job_event(connection, row.job_id, "qa-upload-window-short", shortfall, accepted_at)
@@ -5322,7 +5445,7 @@ class QaWorker:
         limit = self._paused(connection, runner, qa, now)
         if limit is not None:
             return _Refusal("paused", RequeueGate(scope="account", until=limit.until))
-        if self._pool_unavailable(connection, runner, qa, now):
+        if self._pool_unavailable(connection, runner, qa, now, job.request.repo) is not None:
             return _Refusal("paused", RequeueGate(scope="account", until=None))
         if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
             return _Refusal("shared-account-limit", RequeueGate(scope="account", until=None))
@@ -5413,7 +5536,7 @@ class QaWorker:
             return pre
         if self._paused(connection, runner, qa, now, assignment) is not None:
             return "paused"
-        if self._pool_unavailable(connection, runner, qa, now, assignment):
+        if self._pool_unavailable(connection, runner, qa, now, job.request.repo, assignment) is not None:
             return "paused"
         recipient = self.shares_usage_with.get(runner)
         if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
@@ -5423,23 +5546,22 @@ class QaWorker:
         return None
 
     def _pool_unavailable(
-        self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float,
+        self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float, repo: str,
         assignment: Assignment | None = None,
-    ) -> bool:
-        """Consult the launcher's live login holds before reserving fresh pooled work."""
+    ) -> PoolWait | None:
+        """Consult the launcher's live login holds and usage forecast before reserving fresh pooled work."""
         if runner != CLAUDE_CLOUD_RUNNER or self.pool_machines is None:
-            return False
-        mixed = _mixed_target(assignment, runner)
-        environment = (
-            mixed[0] if mixed is not None
-            else next((item.environment for item in qa.runners if item.name == runner), None)
-        )
-        accounts = self.serving.get(runner, {}).get(environment)
+            return None
+        accounts = self.serving.get(runner, {}).get(_environment(qa, runner, assignment))
         if not accounts:
-            return False
-        states = read_account_states(connection, self.pool_machines(), sorted(accounts), now)
-        # Usage holds already have their own expiry and backoff accounting.
-        return all(states[name].paused or not states[name].signed_in for name in accounts)
+            return None
+        states = read_account_states(connection, self.pool_machines(), sorted(accounts), now, repo).values()
+        if all(state.paused or not state.signed_in for state in states):
+            return "signed-out"
+        if any(state.eligible and state.admissible for state in states):
+            return None
+        # Other usage holds already have their own expiry and backoff accounting.
+        return "forecast-full" if any(state.paced for state in states) else None
 
     def _paused(
         self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float,
@@ -5917,7 +6039,10 @@ class QaWorker:
             return [
                 job_from_row(row, connection)
                 for row in connection.execute(
-                    f"SELECT * FROM jobs WHERE {_ACTIVE_QA_JOB} ORDER BY created_at, id", (QA_RECIPIENT,)
+                    f"SELECT * FROM jobs WHERE {_ACTIVE_QA_JOB} ORDER BY NOT EXISTS ("
+                    "SELECT 1 FROM qa_lanes WHERE job_id = jobs.id AND state = 'launching'"
+                    " AND launch_called_at IS NOT NULL), created_at, id",
+                    (QA_RECIPIENT,),
                 )
             ]
 
@@ -6727,7 +6852,8 @@ def _upload_links(links: LaneLinks) -> list[UploadLink]:
 
 def _open_count(connection: sqlite3.Connection, runner: str) -> int:
     return connection.execute(
-        "SELECT COUNT(*) FROM qa_lanes WHERE runner = ? AND state IN ('launching', 'running')", (runner,)
+        "SELECT COUNT(*) FROM qa_lanes WHERE runner = ? AND state IN ('launching', 'running') AND reason IS NOT ?",
+        (runner, FORECAST_WAIT),
     ).fetchone()[0]
 
 

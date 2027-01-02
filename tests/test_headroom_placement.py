@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -10,7 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import device_pool, job_state, usage_readings
+from lib import device_pool, job_state, lane_limit, qa_cloud, qa_runners, usage_readings
+from lib.commands import cloud_dev as cloud_dev_command
 from lib.device_pool import (
     UNREAD_HEADROOM,
     UNREAD_RATE,
@@ -23,10 +25,17 @@ from lib.device_pool import (
 )
 from lib.dispatcher import Dispatcher
 from lib.machines_yml import MachinesConfig, load_machines_yml
+from lib.qa_runners import AccountState, ForecastFull, LaunchFailed, UsageLimit
+from lib.qa_runners.claude_cloud import ClaudeCloudRunner
+from lib.qa_runners.pool import AccountPool
 from lib.queue import JobRequest, SQLiteJobQueue, _ensure_job_events
 from lib.usage_readings import parse_get_usage
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 from tests.test_pair_placement import claims, local, remote
+from tests.test_qa_claude_cloud import (
+    _bot_transport, _calls, _fresh, _lane, _launch_accounts, _runner, _runner_ignoring_synthetic_commits, _ssh_runner,
+)
+from tests.test_qa_cloud import OTHER, REPO, Lab
 from tests.test_usage_readings import reply
 
 NOW = 1_800_000_000.0
@@ -994,9 +1003,9 @@ def test_a_running_job_counts_only_its_remaining_cost(tmp_path: Path) -> None:
         assert "claude-a" not in usage_readings.live_commitments(connection), "dead slot is ignored before sweep"
 
     with queue.connect() as connection:
-        connection.execute("CREATE TABLE qa_lanes (job_id TEXT NOT NULL, state TEXT NOT NULL)")
+        connection.execute("CREATE TABLE qa_lanes (lane_id TEXT NOT NULL, job_id TEXT NOT NULL, state TEXT NOT NULL)")
         connection.executemany(
-            "INSERT INTO qa_lanes (job_id, state) VALUES (?, ?)",
+            "INSERT INTO qa_lanes (lane_id, job_id, state) VALUES (?, 'qa-job', ?)",
             [("qa-live", "running"), ("qa-done", "done")],
         )
         for qa_id, est in (("qa-live", {"five_hour": 0.07, "seven_day": 0.04}), ("qa-done", {"five_hour": 0.50})):
@@ -1377,3 +1386,564 @@ def test_the_4538_case_is_unchanged_under_pacing(tmp_path: Path) -> None:
     seed_costs(queue, "claude-b", 0.02, 0.03, 0.03, 0.04, 0.05)
 
     assert claims(pool, queue, 1) == [("box", "claude-b")]
+
+
+CRM, OTHER_QA = "aut0-crm-qa", "other-qa"
+CLAUDE, CURSOR = "claude-cloud", "cursor-cloud"
+
+
+def qa_row(queue: SQLiteJobQueue, lane: str, account: str, state: str) -> None:
+    with queue.connect() as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS qa_lanes (lane_id TEXT, job_id TEXT, state TEXT)")
+        connection.execute("INSERT INTO qa_lanes VALUES (?, 'qa-job', ?)", (lane, state))
+        usage_readings.record_job_start(
+            connection, job_id=lane, kind="qa", account=account, harness="claude", action="qa",
+            project="owner/repo", started_at=NOW, estimate={"five_hour": 0.03, "seven_day": 0.03},
+        )
+
+
+def test_qa_pool_uses_the_same_forecast_as_device_placement(tmp_path: Path) -> None:
+    pool, queue, config, jobs = forecast_pool(tmp_path, 1)
+    set_remaining(queue, jobs, 0.008)
+    names = ("claude-default", "claude-max-2")
+    reader = qa_cloud.db_account_reader(queue, lambda: config)
+
+    def order() -> list[str]:
+        targets = [qa_runners.AccountTarget(name, name) for name in names]
+        return [target.account for target in AccountPool(targets, reader, "owner/repo").plan().order]
+
+    def admissible() -> dict[str, bool]:
+        states = reader(names, "owner/repo")
+        with queue.connect() as connection:
+            loads = account_loads(connection, config, NOW)
+            for name in names:
+                costs = {
+                    w: usage_readings.estimate(
+                        connection, account=name, harness="claude", action="qa", project="owner/repo", window=w, now=NOW
+                    )
+                    for w in usage_readings.WINDOWS
+                }
+                assert states[name].admissible == device_pool.forecast(loads, name, costs, NOW).admissible
+        assert states["claude-default"].eligible and not states["claude-default"].limited
+        return {name: state.admissible for name, state in states.items()}
+
+    assert admissible() == {"claude-default": True, "claude-max-2": True}
+    assert order() == ["claude-default", "claude-max-2"], "the burn-rate order stands while both fit"
+
+    qa_row(queue, "lane-1", "claude-default", "launching")
+    qa_row(queue, "lane-2", "claude-max-2", "running")
+    loads = loads_now(queue, config)
+    assert loads.committed["claude-default"]["seven_day"] == pytest.approx(0.038), "one device job and one QA lane"
+    assert loads.committed["claude-max-2"]["seven_day"] == pytest.approx(0.03)
+    assert admissible() == {"claude-default": False, "claude-max-2": True}
+    assert order() == ["claude-max-2"]
+    assert all(state.admissible for state in reader(names).values()), "no project, no pacing"
+    assert claims(pool, queue, 1) == [("box", "claude-max-2")], "a device claim counts the QA lane too"
+
+    with queue.connect() as connection:
+        connection.execute("UPDATE qa_lanes SET state = 'reported' WHERE lane_id = 'lane-1'")
+        usage_readings.sweep_ended_jobs(connection, NOW + 60)
+    assert rows(queue, "SELECT job_id FROM usage_jobs WHERE kind = 'qa' AND ended_at IS NULL") == [("lane-2",)]
+    assert order() == ["claude-default", "claude-max-2"]
+
+
+@pytest.mark.parametrize(
+    ("states", "error"),
+    [
+        ({"a": {"admissible": False}}, ForecastFull),
+        ({"a": {"admissible": False}, "b": {"limited": True}}, ForecastFull),
+        ({"a": {"admissible": False, "limited": True}}, ForecastFull),
+        ({"a": {"limited": True}}, UsageLimit),
+        ({"a": {"admissible": False, "paused": True}}, LaunchFailed),
+    ],
+)
+def test_qa_pool_says_why_no_account_took_the_job(states: dict[str, dict[str, bool]], error: type[Exception]) -> None:
+    targets = [qa_runners.AccountTarget(name, name) for name in states]
+    pool = AccountPool(
+        targets, lambda accounts, project=None: {name: AccountState(**states[name]) for name in accounts}, "owner/repo"
+    )
+    with pytest.raises(error) as raised:
+        pool.launch(lambda target: pytest.fail(f"launched on {target.account}"))
+    assert type(raised.value) is error
+
+
+class CrmLab:
+    def __init__(
+        self, tmp_path: Path, used: float, *, lanes: int = 1, backup: bool = False, cap: int = 10,
+        ssh: bool = False, shared_dir_over_ssh: bool = False,
+    ) -> None:
+        self.tmp_path = tmp_path
+        (tmp_path / "pool").mkdir()
+        _, _, self.machines = build(
+            tmp_path / "pool", [NOW],
+            TWO_ON_BOX.replace("claude-a", "claude-default").replace("id: claude-b", "id: claude-max-2"),
+        )
+        self.lab = Lab(
+            tmp_path / "lab", lanes=lanes, cap=cap, runners=(CLAUDE, CURSOR) if backup else (CLAUDE,),
+            shares_usage_with={CLAUDE: "claude"},
+        )
+        self.lab.silent.add((0, 1))
+        self.queue = self.lab.run.queue
+        with self.queue.connect() as connection:
+            usage_readings.ensure_history_tables(connection)
+        self.lab.run.now[0] = NOW
+        home = tmp_path / "claude-default"
+        home.mkdir()
+        self.home = str(home)
+        states = qa_cloud.db_account_reader(self.queue, lambda: self.machines)
+        if ssh or shared_dir_over_ssh:
+            transport, self.cli = _bot_transport(tmp_path)
+            runner = _ssh_runner(tmp_path, transport, environments={CRM: (
+                qa_runners.AccountTarget("claude-default", "ccpool_default"),
+                qa_runners.AccountTarget("claude-max-2", "ccpool_max2"),
+            ) if shared_dir_over_ssh else (qa_runners.AccountTarget("claude-default", self.home),)})
+            runner._account_states = states
+        else:
+            runner, self.cli = _runner(
+                tmp_path,
+                environments={
+                    CRM: (qa_runners.AccountTarget("claude-default", self.home),),
+                    OTHER_QA: (qa_runners.AccountTarget("claude-max-2", str(tmp_path / "claude-max-2")),),
+                },
+                account_states=states,
+            )
+        self.runner = _runner_ignoring_synthetic_commits(runner)
+        self.lab.fakes[CLAUDE] = self.runner
+        self.lab.worker = self.new_worker()
+        self.read(used, at=NOW - 60)
+        week(self.queue, "claude-max-2", 0.10, 30.6 * HOUR)
+
+    def new_worker(self) -> qa_cloud.QaWorker:
+        worker = self.lab.new_worker()
+        worker.pool_machines = lambda: self.machines
+        worker.serving = qa_cloud.serving_accounts_for({CLAUDE: self.runner})
+        base = self.lab.run.thread.base.factory
+        assert base.qa is not None
+        qa = base.qa
+
+        def factory(repo: str) -> object:
+            environment = OTHER_QA if repo.lower() == OTHER else CRM
+            return replace(base, qa=replace(qa, runners=tuple(
+                replace(item, environment=environment) if item.name == CLAUDE else item for item in qa.runners
+            )))
+
+        worker.factory = factory
+        return worker
+
+    def restart(self) -> None:
+        self.runner = _runner_ignoring_synthetic_commits(_fresh(self.runner))
+        self.lab.fakes[CLAUDE] = self.runner
+        self.lab.worker = self.new_worker()
+
+    def crash_before_the_commitment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def crash(*args: object) -> None:
+            raise SystemExit
+
+        with monkeypatch.context() as patch:
+            patch.setattr(qa_cloud, "_commit_usage", crash)
+            with pytest.raises(SystemExit):
+                self.lab.tick()
+
+    def forget_accounts(self) -> None:
+        """Leave the launch records as a worker from before accounts were recorded wrote them."""
+        for marker in (*self.tmp_path.glob("work/lanes/*.json"), *self.tmp_path.glob("work/sessions/*.json")):
+            record = json.loads(marker.read_text(encoding="utf-8"))
+            assert record.pop("account")
+            marker.write_text(json.dumps(record), encoding="utf-8")
+
+    def charged(self) -> list[tuple[object, ...]]:
+        return rows(self.queue, "SELECT l.slice, l.state, u.account FROM qa_lanes l "
+                                "LEFT JOIN usage_jobs u ON u.job_id = l.lane_id ORDER BY l.job_id, l.slice")
+
+    def read(self, used: float, at: float | None = None) -> None:
+        week(self.queue, "claude-default", used, 2.6 * HOUR, at=self.lab.run.now[0] if at is None else at)
+
+    def launches(self) -> list[str | None]:
+        return _launch_accounts(self.cli)
+
+    def job(self, job: str) -> tuple[object, ...]:
+        return rows(self.queue, "SELECT state, attempt FROM jobs WHERE id = ?", job)[0]
+
+    def events(self, job: str, event: str) -> list[object]:
+        return [d for (d,) in rows(
+            self.queue, "SELECT detail FROM job_events WHERE job_id = ? AND event = ? ORDER BY id", job, event
+        )]
+
+    def assert_nothing_backed_off(self, posted: int = 0) -> None:
+        assert rows(self.queue, "SELECT runner FROM qa_runner_backoff") == []
+        assert self.lab.worker._usage_limited_until == {}
+        assert len(self.lab.posted) == posted
+        with self.queue.connect() as connection:
+            now = self.lab.run.now[0]
+            assert lane_limit.account_limits(connection, now) == {}
+        assert not getattr(self.lab.fakes[CURSOR], "launched")
+
+
+def test_crm_qa_pinned_to_claude_default_launches_when_it_fits(tmp_path: Path) -> None:
+    crm = CrmLab(tmp_path, 0.94)
+    job = crm.lab.enqueue(ids=1)
+
+    crm.lab.tick()
+
+    assert crm.launches() == [crm.home]
+    [(lane, state)] = rows(crm.queue, "SELECT lane_id, state FROM qa_lanes WHERE job_id = ?", job)
+    assert state == "running"
+    assert crm.runner._by_lane[str(lane)].served_account == "claude-default"
+    [(project, repo)] = rows(crm.queue, "SELECT u.project, lower(j.repo) FROM usage_jobs u, jobs j WHERE j.id = ?", job)
+    assert project == repo
+    assert rows(
+        crm.queue, "SELECT job_id, kind, account, harness, action, started_at, ended_at, estimate FROM usage_jobs"
+    ) == [(lane, "qa", "claude-default", "claude", "qa", NOW, None, '{"five_hour": 0.02, "seven_day": 0.02}')]
+    with crm.queue.connect() as connection:
+        committed = account_loads(connection, crm.machines, NOW).committed
+    assert committed["claude-default"]["seven_day"] == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize("used", [0.98, 1.0], ids=["nearly full", "nothing left"])
+@pytest.mark.parametrize("policy", ["single", "ordered backup", "weighted"])
+def test_crm_qa_pinned_to_claude_default_waits_without_failing_or_switching_when_full(
+    tmp_path: Path, policy: str, used: float
+) -> None:
+    crm = CrmLab(tmp_path, used, backup=policy != "single")
+    assignment = None
+    if policy == "weighted":
+        assignment = {
+            "selected": {"runner": CLAUDE, "environment": CRM, "model": None},
+            "fallbacks": [{"runner": CURSOR, "environment": "full-stack", "model": None}],
+        }
+    job = crm.lab.enqueue(ids=1, assignment=assignment)
+
+    crm.lab.tick(5)
+
+    assert crm.job(job) == ("queued", 1)
+    assert rows(crm.queue, "SELECT COUNT(*) FROM qa_lanes") == [(0,)]
+    assert crm.launches() == []
+    if assignment is None:
+        assert crm.events(job, "qa-yielded") == ["claude: every QA account's usage forecast is full until its reset"]
+    else:
+        assert [json.loads(str(detail))["reasons"] for detail in crm.events(job, "qa-unserved")] == [{CLAUDE: "paused"}]
+    crm.assert_nothing_backed_off()
+    with crm.queue.connect() as connection:
+        loads = account_loads(connection, crm.machines, NOW)
+    assert ("claude-default" in loads.held) == (used == 1.0), "the forecast itself holds no account"
+    with pytest.raises(ForecastFull):
+        crm.runner.launch(_lane(repo="owner/repo", environment=CRM))
+    assert crm.launches() == []
+
+    crm.read(0.90)
+    crm.lab.tick()
+    assert crm.launches() == [crm.home]
+    assert crm.job(job) == ("running", 1)
+
+
+@pytest.mark.parametrize("stage", ["before launch", "at launch"])
+def test_crm_qa_pinned_to_claude_default_requeues_when_it_fills_after_the_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    crm = CrmLab(tmp_path, 0.94)
+    job = crm.lab.enqueue(ids=1)
+    worker = crm.lab.worker
+    check = worker._pool_unavailable
+    checks = {"before launch": 1, "at launch": 2}[stage]
+
+    def fills_after(*args: object) -> object:
+        nonlocal checks
+        found = check(*args)
+        checks -= 1
+        if checks == 0:
+            crm.read(0.98)
+        return found
+
+    monkeypatch.setattr(worker, "_pool_unavailable", fills_after)
+    crm.lab.tick(3)
+
+    assert crm.job(job) == ("queued", 1)
+    assert crm.events(job, "qa-requeued") == ["claude-cloud:ForecastFull"]
+    assert rows(crm.queue, "SELECT COUNT(*) FROM qa_lanes") == [(0,)]
+    assert crm.launches() == []
+    crm.assert_nothing_backed_off()
+    crm.read(0.90)
+    crm.lab.tick()
+    assert crm.launches() == [crm.home]
+
+
+@pytest.mark.parametrize("race", [False, True], ids=["pre-check", "at launch"])
+def test_crm_qa_pinned_to_claude_default_defers_a_later_lane_when_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: bool
+) -> None:
+    crm = CrmLab(tmp_path, 0.96, lanes=2)
+    if race:
+        monkeypatch.setattr(crm.lab.worker, "_pool_unavailable", lambda *args: None)
+    job = crm.lab.enqueue(ids=2)
+
+    crm.lab.tick(3)
+
+    lanes = "SELECT slice, state, launch_called_at IS NULL FROM qa_lanes WHERE job_id = ? ORDER BY slice"
+    assert len(crm.launches()) == 1
+    first, second = rows(crm.queue, lanes, job)
+    assert first[1] == "running" and second == (1, "launching", 1), "the first lane's commitment fills the account"
+    assert crm.job(job) == ("running", 1)
+
+    crm.read(1.0)
+    crm.lab.silent.clear()
+    crm.lab.tick(40)
+
+    first, second = rows(crm.queue, lanes, job)
+    assert first[1] == "reported" and second == (1, "launching", 1)
+    assert crm.job(job) == ("running", 1)
+    crm.assert_nothing_backed_off()
+
+    crm.read(0.90)
+    crm.lab.tick()
+    assert crm.launches() == [crm.home] * 2
+
+
+@pytest.mark.parametrize(
+    ("ssh", "lost"),
+    [
+        (False, ()), (False, ("lanes",)), (False, ("sessions",)),
+        (True, ()), (True, ("lanes",)), (True, ("sessions",)), (True, ("lanes", "sessions")),
+    ],
+)
+def test_a_lane_adopted_after_a_restart_counts_before_the_next_pick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ssh: bool, lost: tuple[str, ...]
+) -> None:
+    crm = CrmLab(tmp_path, 0.96, lanes=2, shared_dir_over_ssh=ssh)
+    if ssh:
+        week(crm.queue, "claude-max-2", 1.0, 100 * HOUR, at=NOW)
+    crm.lab.silent.add((1, 1))
+    crm.lab.enqueue(ids=2)
+    crm.crash_before_the_commitment(monkeypatch)
+    for folder in lost:
+        [marker] = (tmp_path / "work" / folder).glob("*.json")
+        marker.unlink()
+    crm.restart()
+
+    crm.lab.tick(3)
+
+    assert len(_calls(crm.cli)) == 1
+    assert crm.charged() == [(0, "running", "claude-default"), (1, "launching", None)]
+
+    crm.read(0.90)
+    crm.lab.tick()
+    assert crm.charged() == [(0, "running", "claude-default"), (1, "running", "claude-default")]
+
+
+@pytest.mark.parametrize("ssh", [False, True], ids=["local", "ssh"])
+@pytest.mark.parametrize("lost", [None, "lanes", "sessions"])
+@pytest.mark.parametrize("accepted", [False, True], ids=["launched", "accepted"])
+def test_a_lane_from_before_accounts_were_recorded_counts_after_an_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ssh: bool, lost: str | None, accepted: bool
+) -> None:
+    crm = CrmLab(tmp_path, 0.96, lanes=2, ssh=ssh)
+    crm.lab.silent.add((1, 1))
+    crm.lab.enqueue(ids=2)
+    if accepted:
+        with monkeypatch.context() as patch:
+            patch.setattr(qa_cloud, "_commit_usage", lambda *args: None)
+            crm.lab.tick()
+        assert crm.charged() == [(0, "running", None), (1, "launching", None)]
+    else:
+        crm.crash_before_the_commitment(monkeypatch)
+    crm.forget_accounts()
+    if lost is not None:
+        [marker] = (tmp_path / "work" / lost).glob("*.json")
+        marker.unlink()
+    crm.restart()
+    crm.lab.run.now[0] += 30
+
+    crm.lab.tick(3)
+
+    assert len(_calls(crm.cli)) == 1
+    assert crm.charged() == [(0, "running", "claude-default"), (1, "launching", None)]
+
+    crm.read(0.90)
+    crm.lab.tick()
+    assert crm.charged() == [(0, "running", "claude-default"), (1, "running", "claude-default")]
+
+
+def test_a_lane_from_before_accounts_were_recorded_counts_before_an_older_jobs_first_pick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crm = CrmLab(tmp_path, 0.96)
+    with monkeypatch.context() as patch:
+        patch.setattr(qa_cloud, "_commit_usage", lambda *args: None)
+        running = crm.lab.enqueue(ids=1)
+        crm.lab.tick()
+    crm.forget_accounts()
+    crm.restart()
+    waiting = crm.lab.enqueue(ids=1, ticket="785")
+
+    crm.lab.tick(3)
+
+    assert len(crm.launches()) == 1
+    assert crm.job(running) == ("running", 1) and crm.job(waiting) == ("queued", 1)
+    crm.assert_nothing_backed_off()
+
+
+def test_an_old_marker_in_a_shared_directory_names_no_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crm = CrmLab(tmp_path, 0.96, shared_dir_over_ssh=True)
+    crm.lab.enqueue(ids=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(qa_cloud, "_commit_usage", lambda *args: None)
+        crm.lab.tick()
+    crm.forget_accounts()
+    crm.restart()
+
+    crm.lab.tick()
+
+    assert len(_calls(crm.cli)) == 1
+    assert crm.charged() == [(0, "running", None)]
+
+
+def test_a_lane_adopted_after_a_restart_counts_before_an_older_jobs_waiting_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crm = CrmLab(tmp_path, 0.96, lanes=2)
+    crm.lab.silent.add((1, 1))
+    older = crm.lab.enqueue(ids=2)
+    crm.lab.tick(2)
+    crm.read(0.94)
+    crm.lab.run.now[0] += 30
+    younger = crm.lab.enqueue(ids=1, ticket="785")
+    with monkeypatch.context() as patch:
+        launch = crm.lab.worker._launch
+        patch.setattr(
+            crm.lab.worker, "_launch",
+            lambda job, *args: "deferred" if job.id == older else launch(job, *args),
+        )
+        crm.crash_before_the_commitment(monkeypatch)
+    crm.restart()
+
+    crm.lab.tick(2)
+
+    assert len(crm.launches()) == 2
+    assert rows(
+        crm.queue, "SELECT l.job_id, l.state, u.account FROM qa_lanes l LEFT JOIN usage_jobs u ON u.job_id = l.lane_id "
+                   "ORDER BY l.started_at, l.lane_no"
+    ) == [
+        (older, "running", "claude-default"), (older, "launching", None), (younger, "running", "claude-default"),
+    ]
+
+
+@pytest.mark.parametrize("observing", [False, True], ids=["observation off", "observation on"])
+def test_fresh_ssh_lanes_charge_the_member_that_served_them(tmp_path: Path, observing: bool) -> None:
+    crm = CrmLab(tmp_path, 0.96, lanes=2, shared_dir_over_ssh=True)
+    crm.runner.config = replace(crm.runner.config, pool_observation=observing)
+    week(crm.queue, "claude-max-2", 0.90, 100 * HOUR, at=NOW)
+    crm.lab.silent.add((1, 1))
+    crm.lab.enqueue(ids=2)
+
+    crm.lab.tick(2)
+
+    environments = [call["argv"][call["argv"].index("--environment") + 1] for call in _calls(crm.cli)]
+    assert environments == ["ccpool_default", "ccpool_max2"]
+    assert crm.charged() == [(0, "running", "claude-default"), (1, "running", "claude-max-2")]
+    served = [launched.served_by for launched in crm.runner._by_lane.values()]
+    assert len(set(served)) == 2 if observing else served == [None, None]
+
+
+@pytest.mark.parametrize("race", [False, True], ids=["pre-check", "at launch"])
+def test_a_forecast_wait_leaves_its_runner_slot_to_other_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: bool
+) -> None:
+    crm = CrmLab(tmp_path, 0.96, lanes=2, cap=1)
+    crm.lab.evidence[OTHER] = crm.lab.evidence[REPO]
+    if race:
+        monkeypatch.setattr(crm.lab.worker, "_pool_unavailable", lambda *args: None)
+    waiting = crm.lab.enqueue(ids=2)
+    crm.lab.tick()
+    crm.read(0.99)
+    crm.lab.silent.clear()
+    crm.lab.tick(8)
+    lanes = "SELECT slice, state, launch_called_at IS NULL FROM qa_lanes WHERE job_id = ? ORDER BY slice"
+    assert rows(crm.queue, lanes, waiting) == [(0, "reported", 0), (1, "launching", 1)]
+
+    crm.lab.silent.add((0, 1))
+    other = crm.lab.enqueue(ids=1, ticket="785", repo=OTHER)
+    crm.lab.tick(3)
+    assert crm.job(other) == ("running", 1) and len(crm.launches()) == 2
+
+    crm.read(0.90)
+    crm.lab.tick(3)
+    assert len(crm.launches()) == 2, "the waiting lane takes a slot again before it launches"
+    assert rows(crm.queue, lanes, waiting) == [(0, "reported", 0), (1, "launching", 1)]
+
+    crm.lab.silent.clear()
+    crm.lab.tick(6)
+    assert crm.launches() == [crm.home, str(tmp_path / "claude-max-2"), crm.home]
+    assert crm.job(other) == crm.job(waiting) == ("done", 1)
+    crm.assert_nothing_backed_off(posted=2)
+
+
+@pytest.mark.parametrize("limited", [False, True], ids=["first account", "fallback"])
+def test_remote_crm_qa_names_the_account_that_served_the_lane(tmp_path: Path, limited: bool) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    homes = {name: str(tmp_path / f"bot-{name}") for name in ("claude-default", "claude-max-2")}
+    environments = {CRM: tuple(qa_runners.AccountTarget(name, home) for name, home in homes.items())}
+    runner = _ssh_runner(tmp_path, transport, environments=environments)
+    if limited:
+        (bot_state / "mode.json").write_text(
+            json.dumps({"limited_config_dirs": [homes["claude-default"]]}), encoding="utf-8"
+        )
+
+    launched = runner.launch(_lane(environment=CRM))
+
+    assert launched.served_account == ("claude-max-2" if limited else "claude-default")
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["own directory", "shared directory"])
+def test_an_older_receipt_names_its_account_only_by_an_unshared_directory(tmp_path: Path, shared: bool) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    targets = ("ccpool_default", "ccpool_max2") if shared else (str(tmp_path / "bot-a"), str(tmp_path / "bot-b"))
+    runner = _ssh_runner(tmp_path, transport, environments={CRM: tuple(
+        qa_runners.AccountTarget(name, target) for name, target in zip(("claude-default", "claude-max-2"), targets)
+    )})
+    lane = _lane(environment=CRM)
+    launched = runner.launch(lane)
+    runner._lane_marker(lane.lane_id).unlink()
+    runner._session_marker(launched.agent_id).unlink()
+    [receipt] = (tmp_path / "bot-work" / "qa-claude" / "launches").glob("*.json")
+    record = json.loads(receipt.read_text(encoding="utf-8"))
+    assert record.pop("account") == "claude-default"
+    receipt.write_text(json.dumps(record), encoding="utf-8")
+
+    adopted = _fresh(runner).launch(lane)
+
+    assert adopted.adopted and adopted.agent_id == launched.agent_id and len(_calls(bot_state)) == 1
+    assert adopted.served_account == (None if shared else "claude-default")
+
+
+def test_remote_crm_qa_never_contacts_the_bot_while_the_forecast_is_full(tmp_path: Path) -> None:
+    transport, _ = _bot_transport(tmp_path)
+    targets = (qa_runners.AccountTarget("claude-default", str(tmp_path / "bot-claude")),)
+    runner = _ssh_runner(tmp_path, transport, environments={CRM: targets})
+    seen: list[str | None] = []
+
+    def full(accounts: Sequence[str], project: str | None = None) -> dict[str, AccountState]:
+        seen.append(project)
+        return {account: AccountState(admissible=False) for account in accounts}
+
+    runner._account_states = full
+    lane = _lane(environment=CRM)
+    with pytest.raises(ForecastFull):
+        runner.launch(lane)
+    assert seen == [lane.repo] and transport.calls == []
+
+    runner._account_states = None
+    assert runner.launch(lane).served_account == "claude-default"
+
+
+def test_cloud_dev_lanes_are_not_paced_by_the_qa_forecast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, queue, config, _ = forecast_pool(tmp_path, 2)
+    monkeypatch.setattr(cloud_dev_command, "_machines_config", lambda *args, **kwargs: config)
+    monkeypatch.setattr(cloud_dev_command, "_machines_path", lambda path: tmp_path / "machines.yml")
+    runner = cloud_dev_command._load_runners(queue)[CLAUDE]
+
+    assert isinstance(runner, ClaudeCloudRunner) and runner._account_states is not None
+    assert runner._account_states(["claude-default"], "owner/repo")["claude-default"].admissible
+    assert not qa_cloud.db_account_reader(queue, lambda: config)(["claude-default"], "owner/repo")[
+        "claude-default"
+    ].admissible

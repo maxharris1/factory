@@ -273,7 +273,7 @@ _HISTORY_DDL = (
 )
 _LIVE_JOBS = {
     "device": ("device_slots", "SELECT job_id FROM device_slots"),
-    "qa": ("qa_lanes", "SELECT job_id FROM qa_lanes WHERE state IN ('launching', 'running')"),
+    "qa": ("qa_lanes", "SELECT lane_id FROM qa_lanes WHERE state IN ('launching', 'running')"),
 }
 _ADD_JOB_WINDOW = f"""
 INSERT INTO {JOB_WINDOWS_TABLE} (usage_job_id, window, start_used, end_used, cost, crossed_reset)

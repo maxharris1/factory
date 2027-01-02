@@ -3222,7 +3222,7 @@ def _pool(**targets: Path | str) -> dict[str, tuple[AccountTarget[str], ...]]:
 
 def _states(**by_name: AccountState) -> AccountStateReader:
     states = {name.replace("_", "-"): state for name, state in by_name.items()}
-    return lambda accounts: {account: states[account] for account in accounts if account in states}
+    return lambda accounts, project=None: {account: states[account] for account in accounts if account in states}
 
 
 def _recording_run(log: list[tuple[list[str], Mapping[str, str] | None]]) -> RunCommand:
@@ -3487,7 +3487,7 @@ def test_remote_pooled_launch_replayed_while_every_account_is_paused_adopts_the_
     assert b"session_01TestClaude0001" in lost[0].stdout
 
     replay = _ssh_runner(tmp_path, transport, target=target, environments=pool)
-    replay._account_states = lambda ids: {i: AccountState(paused=True) for i in ids}
+    replay._account_states = lambda ids, project=None: {i: AccountState(paused=True) for i in ids}
     replayed = replay.launch(lane)
 
     assert replayed.agent_id == "session_01TestClaude0001"
@@ -3500,7 +3500,7 @@ def test_create_hands_the_account_state_reader_to_the_claude_cloud_runner(
 ) -> None:
     seen: list[tuple[str, ...]] = []
 
-    def reader(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+    def reader(accounts: Sequence[str], project: str | None = None) -> Mapping[str, AccountState]:
         seen.append(tuple(accounts))
         return {account: AccountState(paused=True) for account in accounts}
 
@@ -4652,7 +4652,7 @@ def test_remote_receipt_replay_keeps_the_proven_label_or_stays_unknown(
         pool = _pool(syn_a=account_a, syn_b=account_b, syn_c=tmp_path / "bot-claude-c")
 
     replay = _observing(pool)
-    replay._account_states = lambda ids: {i: AccountState(paused=True) for i in ids}
+    replay._account_states = lambda ids, project=None: {i: AccountState(paused=True) for i in ids}
     replayed = replay.launch(lane)
 
     assert replayed.agent_id == "session_01TestClaude0001"
@@ -5134,9 +5134,9 @@ def test_refusal_record_is_private_and_changes_nothing_else(
     assert states is not None
     reads: list[Sequence[str]] = []
 
-    def counted(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+    def counted(accounts: Sequence[str], project: str | None = None) -> Mapping[str, AccountState]:
         reads.append(accounts)
-        return states(accounts)
+        return states(accounts, project)
 
     observing._account_states = counted
     off = _fresh(observing)

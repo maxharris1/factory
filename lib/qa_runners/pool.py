@@ -5,9 +5,9 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar
 
-from lib.qa_runners import LaunchFailed, UsageLimit
+from lib.qa_runners import ForecastFull, LaunchFailed, UsageLimit
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -30,13 +30,22 @@ class AccountState:
     running: int = 0
     recent_placements: int = 0
     last_placed_at: tuple[float, int] = (0.0, 0)
+    admissible: bool = True
 
     @property
     def eligible(self) -> bool:
         return self.signed_in and not self.paused and not self.limited
 
+    @property
+    def paced(self) -> bool:
+        return self.signed_in and not self.paused and not self.admissible
 
-AccountStateReader = Callable[[Sequence[str]], Mapping[str, AccountState]]
+
+class AccountStateReader(Protocol):
+    def __call__(self, accounts: Sequence[str], project: str | None = None) -> Mapping[str, AccountState]:
+        """With a project, ``admissible`` says whether its next job fits the account's usage forecast."""
+
+
 EnvironmentMap = Mapping[str, str | tuple[AccountTarget[str], ...]]
 
 
@@ -108,7 +117,12 @@ def pools(environments: EnvironmentMap) -> dict[str, frozenset[str]]:
 
 
 class AccountPool(Generic[T]):
-    def __init__(self, targets: Sequence[AccountTarget[T]], account_states: AccountStateReader | None = None) -> None:
+    def __init__(
+        self,
+        targets: Sequence[AccountTarget[T]],
+        account_states: AccountStateReader | None = None,
+        project: str | None = None,
+    ) -> None:
         if not targets:
             raise LaunchFailed("an account pool needs at least one account")
         if not all(_valid_account(target.account) for target in targets):
@@ -117,17 +131,22 @@ class AccountPool(Generic[T]):
             raise LaunchFailed("an account pool names an account twice")
         self._targets = tuple(targets)
         self._account_states = account_states
+        self._project = project
 
     def plan(self) -> AccountPlan[T]:
         accounts = [target.account for target in self._targets]
-        read = self._account_states(accounts) if self._account_states is not None else {}
+        read = self._account_states(accounts, self._project) if self._account_states is not None else {}
         states = {account: read.get(account, AccountState()) for account in accounts}
         ranked = sorted(
             (_rank(states[target.account], index), target)
             for index, target in enumerate(self._targets)
-            if states[target.account].eligible
+            if states[target.account].eligible and states[target.account].admissible
         )
-        return AccountPlan(tuple(target for _, target in ranked), any(state.limited for state in states.values()))
+        return AccountPlan(
+            tuple(target for _, target in ranked),
+            limited=any(state.limited for state in states.values()),
+            paced=any(state.paced for state in states.values()),
+        )
 
     def launch(self, attempt: Callable[[AccountTarget[T]], R]) -> R:
         plan = self.plan()
@@ -144,8 +163,11 @@ class AccountPool(Generic[T]):
 class AccountPlan(Generic[T]):
     order: tuple[AccountTarget[T], ...]
     limited: bool
+    paced: bool = False
 
     def exhausted(self, last_limit: UsageLimit | None) -> UsageLimit | LaunchFailed:
+        if self.paced and last_limit is None:
+            return ForecastFull("no pooled account has room for this job in its usage forecast")
         if self.limited or last_limit is not None:
             return UsageLimit("every pooled account is at its usage limit or unavailable")
         return LaunchFailed("no pooled account is signed in and unpaused")

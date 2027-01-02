@@ -148,7 +148,7 @@ def test_create_passes_account_states_only_to_runners_that_accept_them() -> None
         seen.append(account_states)
         return FakeRunner("pooled")
 
-    def reader(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+    def reader(accounts: Sequence[str], project: str | None = None) -> Mapping[str, AccountState]:
         return {}
 
     qa_runners.register("test-pooled", pooled_factory, accepts_account_states=True)
@@ -200,7 +200,7 @@ TWO_ACCOUNTS = (AccountTarget("acct-a", "CURSOR_KEY_A"), AccountTarget("acct-b",
 
 def _reader(**by_name: AccountState) -> AccountStateReader:
     states = {name.replace("_", "-"): state for name, state in by_name.items()}
-    return lambda accounts: {account: states[account] for account in accounts if account in states}
+    return lambda accounts, project=None: {account: states[account] for account in accounts if account in states}
 
 
 def test_pool_picks_the_account_with_the_most_headroom() -> None:
@@ -304,7 +304,7 @@ def test_pool_without_a_reader_tries_accounts_in_config_order() -> None:
 
 
 class EmptyCacheReader(dict[str, AccountState]):
-    def __call__(self, accounts: Sequence[str]) -> Mapping[str, AccountState]:
+    def __call__(self, accounts: Sequence[str], project: str | None = None) -> Mapping[str, AccountState]:
         return {"acct-a": AccountState(paused=True), "acct-b": AccountState(score=0.9)}
 
 
@@ -334,7 +334,7 @@ def test_create_for_host_hands_the_account_state_reader_to_the_claude_cloud_runn
 ) -> None:
     seen: list[tuple[str, ...]] = []
 
-    def reader(accounts: Sequence[str]) -> Mapping[str, AccountState]:
+    def reader(accounts: Sequence[str], project: str | None = None) -> Mapping[str, AccountState]:
         seen.append(tuple(accounts))
         return {account: AccountState(paused=True) for account in accounts}
 

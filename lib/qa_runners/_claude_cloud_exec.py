@@ -241,6 +241,7 @@ class LaunchAccount:
     config_dir: str | None = None
     cli_environment: str | None = None
     member: str | None = None
+    account: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1263,7 +1264,10 @@ def _parse_launch_accounts(raw: object) -> tuple[LaunchAccount, ...]:
         member = entry.get("member")
         if member is not None and not (isinstance(member, str) and POOL_MEMBER.fullmatch(member)):
             raise _ExecError("invalid_request", "member must be an opaque pool label")
-        accounts.append(LaunchAccount(config_dir=config_dir, cli_environment=cli_environment, member=member))
+        account = _validate_optional_single_line_str(entry.get("account"), "account")
+        accounts.append(
+            LaunchAccount(config_dir=config_dir, cli_environment=cli_environment, member=member, account=account)
+        )
     return tuple(accounts)
 
 
@@ -1366,10 +1370,11 @@ def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str | None] | No
         return None
     if "config_dir" not in data or not isinstance(data["config_dir"], (str, type(None))):
         return None
-    member = data.get("member")
+    member, account = data.get("member"), data.get("account")
     return {
         **{key: data[key] for key in (*fields, "config_dir")},
         "member": member if isinstance(member, str) and POOL_MEMBER.fullmatch(member) else None,
+        "account": account if isinstance(account, str) else None,
     }
 
 
@@ -1415,6 +1420,7 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                 "checkout": receipt["checkout"],
                 "config_dir": receipt["config_dir"],
                 "member": receipt["member"],
+                "account": receipt["account"],
                 "adopted": True,
             }
         if submitting.exists():
@@ -1447,11 +1453,14 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                         "checkout": str(reply["checkout"]),
                         "config_dir": account.config_dir,
                         "member": account.member,
+                        "account": account.account,
                     },
                 )
             except _ExecError as exc:
                 raise _ExecError("unresolved", exc.error) from None
-        return {**reply, "config_dir": account.config_dir, "member": account.member}
+        return {
+            **reply, "config_dir": account.config_dir, "member": account.member, "account": account.account,
+        }
 
 
 def _launch_session(
