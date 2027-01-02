@@ -283,8 +283,16 @@ waits even if that PR's source issue was abandoned. The [feeder](../lib/feeder/r
 checks every source mapped to the PR in `feeder_items`. Only fresh GitHub reads
 confirming that all sources closed as `not_planned` trigger a decision wake.
 Grok gets one per dependent ticket and set of abandoned PRs, even after a
-generic stack wake. A merged or closed PR stops blocking the branch
+generic stack wake. A merged or closed PR stops blocking the branch. The check also
+runs while CI is pending when `start_before_ci` is on
 ([stack hold tests](../tests/test_feeder_holds.py)).
+
+When the ticket replaces every blocker and all are abandoned, the
+[dispatcher](../lib/dispatch/rebase.py) queues one `rebase.port` fix per ticket, even if
+the blocker set changes later. It waits while a job runs, a question waits on Max or the
+label events are unread, and refuses while the [hold label](../lib/hold.py) counts as on.
+The rebuilt head passes the same stack check, then gets a full review whatever its round.
+The old PRs are never closed ([recovery tests](../tests/test_feeder_holds.py)).
 
 When a poll cannot read a repository's `factory.md` or list its intake, the
 [feeder](../lib/feeder/runner.py) keeps that repository's `feeder_items` rows as they

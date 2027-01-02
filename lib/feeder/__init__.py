@@ -168,7 +168,10 @@ replaces. Only a visible sentence whose subject is the ticket itself counts
 (`This replaces #n`, `This ticket (#own) replaces #n`, `Replaces: #n`). A
 `feeder_stack_recovery` row records each attempt before the hook runs, so the
 hook gets a blocker set once, even if it refuses, fails or its wake is lost; a
-later head that still carries the set needs a decision.
+later head that still carries the set needs a decision. The dispatcher's hook
+queues one `rebase.port` fix per ticket and refuses a second or one under the hold
+label. It returns None while a job runs, a question waits on Max or the label is
+unread, which drops the row so the next poll asks again.
 
 Priority order (#258, #1050, lib/queue.py rank): a ticket's tier first, then
 urgent, then bug, then how many of this poll's candidates it unblocks

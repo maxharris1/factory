@@ -854,6 +854,31 @@ class HoldCoordinator:
     def decision(self, ticket: TrackedTicket, head: str) -> HoldDecision:
         return self._read_hold(ticket, head)[0]
 
+    def label_holds(self, ticket: TrackedTicket) -> bool | None:
+        """Whether the hold label is on by lib/hold.py's event rule, or None while that is
+        unread. An ok clears a hold for the head it names, so it does not count here."""
+        if ticket.factory.gate_faults:
+            return None
+        hold = ticket.factory.effective_hold or HoldConfig()
+        if hold.label.casefold() in {name.casefold() for name in ticket.labels or ()}:
+            return True
+        if not ticket.factory.configured_hold_applies:
+            return False
+        hold, approvers = self._effective_hold_and_approvers(ticket)
+        allowed = tuple(login for login in approvers if self.may_approve(login))
+        decision = decide(
+            replace(hold, paths=()),
+            labels=ticket.labels,
+            changed_files=(),
+            label_events=ticket.label_events,
+            factory_md_trust_changed=None,
+            comments=(),
+            approver_allowed=bool(allowed),
+            covers=lambda _head: False,
+            approvers=allowed,
+        )
+        return None if decision.unread is not None else decision.blocks
+
     def _read_hold(
         self, ticket: TrackedTicket, head: str, ok_head: str | None = None
     ) -> tuple[HoldDecision, bool, bool]:

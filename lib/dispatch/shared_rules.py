@@ -21,7 +21,7 @@ from lib.dispatch.helpers import (
 from lib.dispatch.retry import _newest_harness_job
 from lib.dispatch.types import TrackedTicket
 from lib.feeder_gates import path_matches
-from lib.job_detail import as_object
+from lib.job_detail import as_object, load_row
 from lib.update_check import RetargetDelta
 
 # --- Rebase & retarget helpers (re-exported by lib/dispatch/rebase.py) --------
@@ -97,6 +97,21 @@ def newest_rebase(connection: sqlite3.Connection, key: tuple[str, str]) -> Rebas
     if detail.get("kind") != "rebase":
         return None
     return RebaseStep(**detail["rebase"])
+
+
+def first_review_after_port(connection: sqlite3.Connection, key: tuple[str, str], round_number: int) -> bool:
+    row = connection.execute(
+        """
+        SELECT id, detail FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND dedupe_key LIKE 't-port:%'
+        ORDER BY rowid DESC LIMIT 1
+        """,
+        key,
+    ).fetchone()
+    if row is None:
+        return False
+    detail = as_object(load_row(connection, row["id"], row["detail"])) or {}
+    return RebaseStep(**detail["rebase"]).review_round == round_number
 
 
 def carries(delta: RetargetDelta | None, shared: tuple[str, ...]) -> bool:
