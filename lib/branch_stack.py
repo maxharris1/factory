@@ -23,11 +23,19 @@ _REFS = re.compile(rf"{_REF}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_REF})*", re.IGN
 _BRACKET_ASIDE = re.compile(r"(?<=\d)\s*(?:\((?:[^()]|\([^()]*\))*\)|\[[^\[\]]*\])")
 _TYPED_DASH = re.compile(r"\s-\s|-{2,3}")
 _DASH_ASIDE = re.compile(r"(?<=\d)\s*([—–]).*?\1")
-_COMMA_ASIDE_START = r",\s+(?:whose|which|with|because|since|as|both|all|each|an?|the|now)\b"
-_COMMA_ASIDE = re.compile(rf"(?<=\d)(?:{_COMMA_ASIDE_START}[^,#]*)+(?=,)", re.IGNORECASE)
-# What may follow a list of refs once its asides are gone. Otherwise its last refs may be the subject of a new clause.
+_ASIDE_WORD = r"whose|which|because|both|all|each|an?|the"
+_COMMA_ASIDE = re.compile(
+    rf"(?<=\d)(?:,\s+(?:{_ASIDE_WORD}|with|since|as|now)\b[^,#]*)+(?=,\s*(?:and\s+)?{_REF})", re.IGNORECASE
+)
+# What may follow a list of refs. Otherwise its last refs may be the subject of a new clause.
 _LIST_END = re.compile(
-    rf"\s*(?:$|[.!?;:)]|[—–][^—–]*$|(?:{_COMMA_ASIDE_START}|,\s+and\b)[^,]*$|,?\s+(?:because|but)\b)",
+    r"\s*(?:$|[.!?;:)]|[—–][^—–]*$|\s+(?:because|but)\b"
+    rf"|(?:,\s+(?:{_ASIDE_WORD}|but|with|since|as|now\s+\w+ed)\b[^,]*)*(?:$|,\s+and\b[^,]*$))",
+    re.IGNORECASE,
+)
+# The same after `, and #n`, where #n reads as a subject: leave out every word that could also open its predicate.
+_LIST_END_AFTER_NEW_CLAUSE = re.compile(
+    rf"\s*(?:$|[.!?;:)]|[—–][^,—–]*$|(?:\s+because\b[^,—–]*)?(?:,\s+(?:{_ASIDE_WORD}|but)\b[^,—–]*)*$)",
     re.IGNORECASE,
 )
 _NEW_CLAUSE = re.compile(r",\s*and\s", re.IGNORECASE)
@@ -126,9 +134,9 @@ def _listed_refs(text: str) -> list[int]:
     if match is None:
         return []
     refs = [int(number) for number in _NUMBER.findall(match[0])]
-    if _LIST_END.match(text, match.end()):
-        return refs
     new_clause = _NEW_CLAUSE.search(match[0])
+    if (_LIST_END_AFTER_NEW_CLAUSE if new_clause else _LIST_END).match(text, match.end()):
+        return refs
     return refs[:match[0].count("#", 0, new_clause.start()) if new_clause else 1]
 
 

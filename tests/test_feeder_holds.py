@@ -875,6 +875,23 @@ def test_abandoned_blocker_wake_is_distinct_sent_once_and_after_a_generic_wake(
     ("This replaces #1234 (old form), and #980 (unrelated) — see #925 — stays open.", (1234,)),
     ("This replaces #1234, which needed #925, and #980.", (1234,)),
     ("This replaces #925 (not #980).", (925,)),
+    ("This replaces #1234, and #980, an unrelated issue, now needs review.", (1234,)),
+    ("This replaces #1234 and #980, an unrelated issue, now needs review.", (1234,)),
+    ("This replaces #1234, and #980 (an unrelated issue), now needs review.", (1234,)),
+    ("This replaces #1234, and #980, now needs review.", (1234,)),
+    ("This replaces #1234, and #980 — an unrelated issue, now needs review.", (1234,)),
+    ("This replaces #1234, and #980, an unrelated issue — now needs review.", (1234,)),
+    ("This replaces #1234, and #980, an unrelated issue, as of today needs review.", (1234,)),
+    ("This replaces #1234, and #980, an unrelated issue, and its tests need review.", (1234,)),
+    ("This replaces #1234, and #980 (unrelated), and its tests need review.", (1234,)),
+    ("This replaces #1234, and #980, because #925 was late, needs review.", (1234,)),
+    ("This replaces #464, #757, and #980, an unrelated issue, now needs review.", (464, 757)),
+    ("This replaces #925 and #980, now closed.", (925, 980)),
+    ("This replaces #925, now closed, and #980.", (925, 980)),
+    ("This replaces #925 and #980, both abandoned, and the form now lines up.", (925, 980)),
+    ("This replaces #925 and #980, both abandoned, since their reviews ran out.", (925, 980)),
+    ("This replaces #464, #757, and #308 (all abandoned), because reviews ran out.", (464, 757, 308)),
+    ("This replaces #925, and #980, both abandoned.", (925, 980)),
 ])
 def test_replaces_refs_reads_only_what_the_ticket_itself_replaces(body: str, refs: tuple[int, ...]) -> None:
     assert replaces_refs(body, 1007) == refs
@@ -1097,12 +1114,13 @@ def test_abandoned_plus_active_blocker_is_a_decision(tmp_path: Path) -> None:
     {"body": "PR [#1234](https://github.com/owner/app/pull/1234) replaces #980."},
     {"body": "This replaces #925, and #980 is unrelated."},
     {"body": "This replaces #1234, and #980 — an unrelated issue — was abandoned separately."},
+    {"body": "This replaces #1234, and #980, an unrelated issue, now needs review."},
     {"body": "Fix form spacing.\n\n<!-- Historical example:\nSplit from #1009 (plan x).\n-->"},
     {"body": "Fix form <!--\nSplit from #1009 (plan x).\n--> spacing."},
     {"body": "This form was\nSplit from #1009 by hand."},
 ], ids=[
     "none", "quoted", "one-of-two", "untrusted", "linked-subject", "other-clause", "other-clause-aside",
-    "hidden-split", "inline-hidden-split", "mid-sentence-split",
+    "other-clause-now", "hidden-split", "inline-hidden-split", "mid-sentence-split",
 ])
 def test_unrelated_branch_sharing_abandoned_commit_keeps_hold(tmp_path: Path, ticket_text: dict) -> None:
     feeder, queue, github, ticket = pr_1008_carrying_abandoned_982_and_939(tmp_path, **ticket_text)
