@@ -10,6 +10,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
+from functools import partial
 from typing import TYPE_CHECKING
 
 from lib import draft_ci, job_detail, merge_queue_status
@@ -453,9 +454,11 @@ class ReadyMixin:
         elif result.clears and covering is not None:
             handled, shipped = self._ship_covered(ticket, *covering, head)
             return handled, f"approval-covers:{shipped}"
-        elif result.clears and self.feeder is not None:
-            base = self.feeder.review_base_unless_stacked(ticket, head)
-            if base is None:
+        if self.feeder is not None and (pending or result.clears):
+            base = self.feeder.review_base_unless_stacked(
+                ticket, head, recover=partial(self._queue_port_recovery, ticket, head)
+            )
+            if base is None or self._port_running(ticket, head):
                 return False, "stacked-held"
             ticket = replace(ticket, factory=replace(ticket.factory, base_branch=base))
         retarget = rebase if rebase is not None and rebase.onto_from is not None else None
@@ -925,10 +928,13 @@ class ReadyMixin:
                 ),
             )
 
+    def _shipped_round(self, ticket: TrackedTicket, completed: int) -> int:
+        return _approved_round(self._shipped_approval(ticket), completed)
+
     def _completed_round(self, ticket: TrackedTicket) -> int:
         state, completed = self._review_context(ticket)
         if state in ("handed-off", "merge-queue"):
-            return _approved_round(self._shipped_approval(ticket), completed)
+            return self._shipped_round(ticket, completed)
         return completed
 
     def _watch_ci_silence(self, ticket: TrackedTicket) -> None:
@@ -2693,7 +2699,7 @@ class ReadyMixin:
         if queued:
             if approved is None:
                 return
-            completed = _approved_round(self._shipped_approval(ticket), completed)
+            completed = self._shipped_round(ticket, completed)
         source = self._latest_trusted_comment(ticket, kinds=("ready", "go"))
         if source is None:
             return
@@ -2704,7 +2710,9 @@ class ReadyMixin:
         if result is None or result.status not in cleared:
             return
         if self.feeder is not None:
-            base = self.feeder.review_base_unless_stacked(ticket, head)
+            base = self.feeder.review_base_unless_stacked(
+                ticket, head, recover=partial(self._queue_port_recovery, ticket, head)
+            )
             if base is None:
                 return
             ticket = replace(ticket, factory=replace(ticket.factory, base_branch=base))
@@ -3051,10 +3059,21 @@ class ReadyMixin:
             )
         return changed == 1
 
+    def _port_running(self, ticket: TrackedTicket, head: str) -> bool:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            step = newest_rebase(connection, key)
+            return (
+                step is not None
+                and step.port is True
+                and _matching_head(head, step.from_head) is not None
+                and _harness_job_active(connection, key)
+            )
+
     def _reviewed_rebase(self, ticket: TrackedTicket) -> RebaseStep | None:
         with self._connect() as connection:
             rebase = newest_rebase(connection, (ticket.repo.lower(), ticket.ticket_id))
-        if rebase is None:
+        if rebase is None or rebase.port:
             return None
         reviewed = self._latest_review_head(ticket)
         if reviewed is None or _matching_head(rebase.from_head, reviewed) is None:

@@ -1521,6 +1521,8 @@ def feed_main_fix(
             "base": "main",
             "state": "open",
         }
+    for pr in board.prs.values():
+        github.pulls.setdefault((pr.repo, int(pr.number)), {"head": "pr", "base": "main", "state": "open"})
     feeder = Feeder(
         board.queue,
         orch_config(tmp_path, GITHUB_ORCH),

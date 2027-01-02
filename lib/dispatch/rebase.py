@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
+from lib.branch_stack import Blocker
 from lib.dispatch.constants import STACK_PARENT_CLOSED
 from lib.dispatch.decisions import Decision, record_decisions
 from lib.dispatch.helpers import (
@@ -284,6 +285,61 @@ class RebaseMixin:
                 f"retarget: {ticket.repo}#{ticket.ticket_id} rebase --onto "
                 f"origin/{ticket.factory.base_branch} {onto_from[:12]} queued"
             )
+        return True
+
+    def _queue_port_recovery(
+        self, ticket: TrackedTicket, head: str, blockers: Sequence[Blocker]
+    ) -> bool | None:
+        if ticket.merged or ticket.closed:
+            return False
+        labeled = self.holds.label_holds(ticket)
+        if labeled is None:
+            return None
+        if labeled:
+            return False
+        generation = self._generation(ticket.repo, ticket.ticket_id)
+        state, completed = self._review_context(ticket)
+        approved = state == "handed-off" or state in LEAVES_MERGE_QUEUE
+        if approved:
+            completed = self._shipped_round(ticket, completed)
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        pulls = ",".join(str(blocker.pr) for blocker in blockers)
+        dedupe_key = f"t-port:{_scope(ticket.repo, ticket.ticket_id)}"
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if _harness_job_active(connection, key):
+                return None
+            if connection.execute(
+                "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
+            ).fetchone() is not None:
+                return False
+            if connection.execute(
+                "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'waiting-max'",
+                key,
+            ).fetchone() is not None:
+                return None
+            if approved:
+                self._clear_approval(connection, ticket, "port")
+                connection.execute(
+                    "UPDATE ticket_state SET review_round = ? WHERE repo = ? AND ticket_id = ?",
+                    (completed, *key),
+                )
+            self._queue_rebase_fix(
+                connection,
+                ticket,
+                generation,
+                RebaseStep(state or "building", head, completed, port=True),
+                f"port:{pulls}",
+                lambda request: self.queue.enqueue_in_transaction(
+                    connection, request, dedupe_key=dedupe_key
+                ),
+            )
+            connection.commit()
+        self._polled[key] = ticket
+        try:
+            self._write_state_label(ticket, "fixing")
+        except Exception as exc:
+            self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
         return True
 
     def _queue_rebase_fix(

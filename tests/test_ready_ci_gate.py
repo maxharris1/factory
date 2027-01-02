@@ -327,7 +327,7 @@ def test_a_green_ready_held_for_its_stack_is_no_longer_waiting_on_ci(tmp_path: P
         def feed_once(self):
             return None
 
-        def review_base_unless_stacked(self, ticket, head):
+        def review_base_unless_stacked(self, ticket, head, recover=None):
             return None
 
         def stacked_parent_facts(self, ticket):

@@ -1008,7 +1008,7 @@ class Feeder(Protocol):
     returns the base the review runs against, the open PR's own base. It calls
     recover with the blockers when the ticket replaces every one and all are
     abandoned, once per set of blockers; recover returns whether it queued a
-    recovery. The hold stays.
+    recovery, or None to be asked again on the next poll. The hold stays.
     """
 
     ledger: LockLedger | None
@@ -1019,7 +1019,7 @@ class Feeder(Protocol):
         self,
         ticket: TrackedTicket,
         head: str,
-        recover: Callable[[tuple[Blocker, ...]], bool] | None = None,
+        recover: Callable[[tuple[Blocker, ...]], bool | None] | None = None,
     ) -> str | None: ...
 
     def stacked_parent_facts(self, ticket: TrackedTicket) -> ParentFacts | None: ...
