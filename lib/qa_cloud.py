@@ -1926,6 +1926,13 @@ def _mixed_target(
     return assignment.mixed_lane
 
 
+def _environment(qa: QaConfig, runner: str, assignment: Assignment | None) -> str | None:
+    mixed = _mixed_target(assignment, runner)
+    if mixed is not None:
+        return mixed[0]
+    return next((item.environment for item in qa.runners if item.name == runner), None)
+
+
 @dataclass
 class QaWorker:
     queue: SQLiteJobQueue
@@ -2198,6 +2205,7 @@ class QaWorker:
         if not self.runners or self.storage is None or self.head is None:
             return
         waiting: Counter[str] = Counter()
+        self._charge_running_lanes()
         try:
             waiting = self._claim()
         except Exception as exc:
@@ -2370,6 +2378,35 @@ class QaWorker:
             self._low_disk.add(repo)
             self.log(f"qa claim paused for {repo}: {root} {reason}")
         return True
+
+    def _charge_running_lanes(self) -> None:
+        """Charge lanes an older worker accepted without a usage row, before anything picks an account."""
+        served = getattr(self.runners.get(CLAUDE_CLOUD_RUNNER), "served_account", None)
+        if not callable(served):
+            return
+        with self.queue.connect() as connection:
+            usage_readings.ensure_history_tables(connection)
+            rows = [
+                LaneRow.of(row)
+                for row in connection.execute(
+                    "SELECT * FROM qa_lanes WHERE runner = ? AND state = 'running' AND agent_id IS NOT NULL"
+                    f" AND lane_id NOT IN (SELECT job_id FROM {usage_readings.JOBS_TABLE} WHERE kind = 'qa')",
+                    (CLAUDE_CLOUD_RUNNER,),
+                )
+            ]
+        jobs = {job.id: job for job in self._active_jobs()} if rows else {}
+        for row in rows:
+            if (job := jobs.get(row.job_id)) is None:
+                continue
+            try:
+                plan = self._plan(job)
+                environment = _environment(plan.qa, row.runner, plan.detail.assignment)
+                account = served(row.lane_id, row.agent_id, environment)
+                if account is not None:
+                    with self.queue.connect() as connection:
+                        _commit_usage(connection, row.lane_id, account, job.request.repo, row.started_at)
+            except Exception as exc:
+                self.log(f"qa usage {row.lane_id}: {type(exc).__name__}")
 
     def _claim(self) -> Counter[str]:
         now = self.queue.now()
@@ -5515,12 +5552,7 @@ class QaWorker:
         """Consult the launcher's live login holds and usage forecast before reserving fresh pooled work."""
         if runner != CLAUDE_CLOUD_RUNNER or self.pool_machines is None:
             return None
-        mixed = _mixed_target(assignment, runner)
-        environment = (
-            mixed[0] if mixed is not None
-            else next((item.environment for item in qa.runners if item.name == runner), None)
-        )
-        accounts = self.serving.get(runner, {}).get(environment)
+        accounts = self.serving.get(runner, {}).get(_environment(qa, runner, assignment))
         if not accounts:
             return None
         states = read_account_states(connection, self.pool_machines(), sorted(accounts), now, repo).values()

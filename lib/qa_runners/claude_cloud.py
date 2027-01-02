@@ -1091,11 +1091,11 @@ def _recorded_account(record: Mapping[str, object]) -> str | None:
     return account if isinstance(account, str) and ACCOUNT_ID.fullmatch(account) else None
 
 
-def _served_account(reply: Mapping[str, object], pool: Sequence[AccountTarget[_Account]]) -> str | None:
-    if (account := _recorded_account(reply)) is not None:
+def _served_account(record: Mapping[str, object], pool: Sequence[AccountTarget[_Account]]) -> str | None:
+    if (account := _recorded_account(record)) is not None:
         return account
-    # A receipt from before accounts were recorded names only its config directory.
-    in_dir = [member.account for member in pool if member.target.config_dir == reply.get("config_dir")]
+    # A record from before accounts were recorded names only its config directory.
+    in_dir = [member.account for member in pool if member.target.config_dir == record.get("config_dir")]
     return in_dir[0] if len(in_dir) == 1 else None
 
 
@@ -1438,12 +1438,12 @@ class ClaudeCloudRunner:
             f"invalid {ENVIRONMENTS_ENV} target for {name!r}: expected a ccpool_... id or absolute config directory path"
         )
 
-    def _resolve_environment(self, lane: Lane) -> _Account | tuple[AccountTarget[_Account], ...]:
-        name = (lane.environment_name or "").strip()
+    def _resolve_environment(self, environment: str | None) -> _Account | tuple[AccountTarget[_Account], ...]:
+        name = (environment or "").strip()
         if not name:
             raise LaunchFailed("qa.claude_cloud.environment is empty")
         if not _SAFE_OPTION_VALUE.fullmatch(name):
-            raise LaunchFailed(f"unsafe environment name: {lane.environment_name!r}")
+            raise LaunchFailed(f"unsafe environment name: {environment!r}")
         mapped = self.config.environments.get(name)
         if isinstance(mapped, str):
             return self._resolve_target(name, mapped)
@@ -1633,6 +1633,17 @@ class ClaudeCloudRunner:
             "json",
         ]
 
+    def served_account(self, lane_id: str, agent_id: str, environment: str | None) -> str | None:
+        """Return the pooled account a launched lane runs on, or None if its markers do not prove one."""
+        record = _read_json(self._lane_marker(lane_id)) or _read_json(self._session_marker(agent_id))
+        if record.get("agent_id") != agent_id:
+            return None
+        try:
+            pool = self._resolve_environment(environment)
+        except LaunchFailed:
+            pool = ()
+        return _served_account(record, () if isinstance(pool, _Account) else pool)
+
     def _saved_lane(self, lane_id: str) -> Launched | None:
         observing = self.config.pool_observation
         saved = _read_json(self._lane_marker(lane_id))
@@ -1719,6 +1730,8 @@ class ClaudeCloudRunner:
             with keeping_uncertain(sent_before):
                 saved = self._saved_lane(lane.lane_id)
                 if saved is not None:
+                    account = self.served_account(lane.lane_id, saved.agent_id, lane.environment_name)
+                    saved = replace(saved, served_account=account)
                     self._by_lane[lane.lane_id] = saved
                     return saved
 
@@ -1734,7 +1747,7 @@ class ClaudeCloudRunner:
                     check_brief(lane.brief)
                 try:
                     remote_url = self._validate_lane(lane)
-                    accounts = self._resolve_environment(lane)
+                    accounts = self._resolve_environment(lane.environment_name)
                 except LaunchFailed as exc:
                     _attributed(exc, LaunchFailureClass.CONFIG)
                     raise
@@ -1850,7 +1863,7 @@ class ClaudeCloudRunner:
         lane = Lane(lane_id, "", repo, base_ref, environment, None)
         try:
             key = _read_observation_key(self._work_root())
-            pool = self._resolve_environment(lane)
+            pool = self._resolve_environment(environment)
             if key is None or isinstance(pool, _Account) or self._has_session_marker(lane_id):
                 return None
             record = _read_refusal(self._refusal_path(lane_id))

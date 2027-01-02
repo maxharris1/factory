@@ -441,7 +441,9 @@ that, and nothing is backed off. A later lane of a run already going gives its
 runner slot back while it waits and takes one again before it launches. Each
 accepted pooled lane counts as a running job on its account. The launch receipts
 on the worker and bot hosts record that account, so a lane adopted after a restart
-counts before the next lane picks. Only
+counts before the next lane picks. A lane launched before receipts named accounts
+counts on the pool member whose config directory it used. It is not counted if
+several members share that directory. Only
 environments written as an account list are paced: a bare path or `ccpool_...`
 ID names no account ([forecast tests](../tests/test_headroom_placement.py)).
 

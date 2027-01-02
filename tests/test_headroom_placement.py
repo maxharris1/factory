@@ -1470,8 +1470,9 @@ def test_qa_pool_says_why_no_account_took_the_job(states: dict[str, dict[str, bo
 class CrmLab:
     def __init__(
         self, tmp_path: Path, used: float, *, lanes: int = 1, backup: bool = False, cap: int = 10,
-        shared_dir_over_ssh: bool = False,
+        ssh: bool = False, shared_dir_over_ssh: bool = False,
     ) -> None:
+        self.tmp_path = tmp_path
         (tmp_path / "pool").mkdir()
         _, _, self.machines = build(
             tmp_path / "pool", [NOW],
@@ -1483,17 +1484,19 @@ class CrmLab:
         )
         self.lab.silent.add((0, 1))
         self.queue = self.lab.run.queue
+        with self.queue.connect() as connection:
+            usage_readings.ensure_history_tables(connection)
         self.lab.run.now[0] = NOW
         home = tmp_path / "claude-default"
         home.mkdir()
         self.home = str(home)
         states = qa_cloud.db_account_reader(self.queue, lambda: self.machines)
-        if shared_dir_over_ssh:
+        if ssh or shared_dir_over_ssh:
             transport, self.cli = _bot_transport(tmp_path)
             runner = _ssh_runner(tmp_path, transport, environments={CRM: (
                 qa_runners.AccountTarget("claude-default", "ccpool_default"),
                 qa_runners.AccountTarget("claude-max-2", "ccpool_max2"),
-            )})
+            ) if shared_dir_over_ssh else (qa_runners.AccountTarget("claude-default", self.home),)})
             runner._account_states = states
         else:
             runner, self.cli = _runner(
@@ -1540,6 +1543,13 @@ class CrmLab:
             patch.setattr(qa_cloud, "_commit_usage", crash)
             with pytest.raises(SystemExit):
                 self.lab.tick()
+
+    def forget_accounts(self) -> None:
+        """Leave the launch records as a worker from before accounts were recorded wrote them."""
+        for marker in (*self.tmp_path.glob("work/lanes/*.json"), *self.tmp_path.glob("work/sessions/*.json")):
+            record = json.loads(marker.read_text(encoding="utf-8"))
+            assert record.pop("account")
+            marker.write_text(json.dumps(record), encoding="utf-8")
 
     def charged(self) -> list[tuple[object, ...]]:
         return rows(self.queue, "SELECT l.slice, l.state, u.account FROM qa_lanes l "
@@ -1717,6 +1727,75 @@ def test_a_lane_adopted_after_a_restart_counts_before_the_next_pick(
     crm.read(0.90)
     crm.lab.tick()
     assert crm.charged() == [(0, "running", "claude-default"), (1, "running", "claude-default")]
+
+
+@pytest.mark.parametrize("ssh", [False, True], ids=["local", "ssh"])
+@pytest.mark.parametrize("lost", [None, "lanes", "sessions"])
+@pytest.mark.parametrize("accepted", [False, True], ids=["launched", "accepted"])
+def test_a_lane_from_before_accounts_were_recorded_counts_after_an_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ssh: bool, lost: str | None, accepted: bool
+) -> None:
+    crm = CrmLab(tmp_path, 0.96, lanes=2, ssh=ssh)
+    crm.lab.silent.add((1, 1))
+    crm.lab.enqueue(ids=2)
+    if accepted:
+        with monkeypatch.context() as patch:
+            patch.setattr(qa_cloud, "_commit_usage", lambda *args: None)
+            crm.lab.tick()
+        assert crm.charged() == [(0, "running", None), (1, "launching", None)]
+    else:
+        crm.crash_before_the_commitment(monkeypatch)
+    crm.forget_accounts()
+    if lost is not None:
+        [marker] = (tmp_path / "work" / lost).glob("*.json")
+        marker.unlink()
+    crm.restart()
+    crm.lab.run.now[0] += 30
+
+    crm.lab.tick(3)
+
+    assert len(_calls(crm.cli)) == 1
+    assert crm.charged() == [(0, "running", "claude-default"), (1, "launching", None)]
+
+    crm.read(0.90)
+    crm.lab.tick()
+    assert crm.charged() == [(0, "running", "claude-default"), (1, "running", "claude-default")]
+
+
+def test_a_lane_from_before_accounts_were_recorded_counts_before_an_older_jobs_first_pick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crm = CrmLab(tmp_path, 0.96)
+    with monkeypatch.context() as patch:
+        patch.setattr(qa_cloud, "_commit_usage", lambda *args: None)
+        running = crm.lab.enqueue(ids=1)
+        crm.lab.tick()
+    crm.forget_accounts()
+    crm.restart()
+    waiting = crm.lab.enqueue(ids=1, ticket="785")
+
+    crm.lab.tick(3)
+
+    assert len(crm.launches()) == 1
+    assert crm.job(running) == ("running", 1) and crm.job(waiting) == ("queued", 1)
+    crm.assert_nothing_backed_off()
+
+
+def test_an_old_marker_in_a_shared_directory_names_no_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crm = CrmLab(tmp_path, 0.96, shared_dir_over_ssh=True)
+    crm.lab.enqueue(ids=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(qa_cloud, "_commit_usage", lambda *args: None)
+        crm.lab.tick()
+    crm.forget_accounts()
+    crm.restart()
+
+    crm.lab.tick()
+
+    assert len(_calls(crm.cli)) == 1
+    assert crm.charged() == [(0, "running", None)]
 
 
 def test_a_lane_adopted_after_a_restart_counts_before_an_older_jobs_waiting_lane(
